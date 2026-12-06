@@ -569,6 +569,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         ? validateKoanCache(loadCache(raw))
         : null;
       const next = merge(shared ?? dataRef.current);
+      if (shared != null && raw != null) cacheRaw.current[KOAN_CACHE_KEY] = raw;
       const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
       dataRef.current = next;
       setData(next);

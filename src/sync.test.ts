@@ -81,6 +81,24 @@ describe("sync coordination", () => {
     expect(sync.syncRetryAt("grades") - Date.now()).toBeGreaterThan(119_000);
   });
 
+  it.each(["{", "null", "[]", "false", "123", '"invalid"'])(
+    "repairs the shared sync state when stored as %s",
+    async (raw) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-09-05T00:00:00Z"));
+      const sync = await import("./sync");
+      localStorage.setItem(sync.SYNC_STATE_KEY, raw);
+      vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("quota"); });
+      sync.finishSyncAttempt("reference", false);
+      sync.startSyncAttempt("grades");
+
+      vi.resetModules();
+      const reloaded = await import("./sync");
+      expect(reloaded.syncRetryAt("reference")).toBe(Date.now() + 120_000);
+      expect(reloaded.syncRetryAt("grades")).toBe(Date.now() + 60_000);
+    },
+  );
+
   it("reads newer state from other tabs after a transient write failure", async () => {
     vi.useFakeTimers();
     const now = new Date("2026-09-05T00:00:00Z").getTime();
@@ -136,11 +154,14 @@ describe("sync coordination", () => {
     readItem.mockImplementationOnce(failRead).mockImplementationOnce(failRead);
     startSyncAttempt("grades");
     expect(localStorage.getItem(SYNC_STATE_KEY)).toBe(updatedRaw);
-    expect(syncRetryAt("grades")).toBeGreaterThan(Date.now());
-    finishSyncAttempt("grades", true);
-    expect(read()).toMatchObject({ dashboardSources: updated, reference: { failures: 1, retryAt: pendingRetry } });
-    expect(read().dashboardSources).toEqual(updated);
-    expect(read().grades.failures).toBe(0);
+    const pendingGradesRetry = syncRetryAt("grades");
+    expect(pendingGradesRetry).toBeGreaterThan(Date.now());
+    startSyncAttempt("dashboard");
+    expect(read()).toMatchObject({
+      dashboardSources: updated,
+      reference: { failures: 1, retryAt: pendingRetry },
+      grades: { failures: 0, retryAt: pendingGradesRetry },
+    });
   });
 
   it("expires at the boundary and rejects future and invalid timestamps", async () => {

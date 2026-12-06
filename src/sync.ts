@@ -20,23 +20,31 @@ function attemptTime(attempt: Attempt) {
 }
 
 function readState(): SyncState | undefined {
+  let raw: string | null;
   try {
-    const parsed = JSON.parse(localStorage.getItem(SYNC_STATE_KEY) || "{}");
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const state: SyncState = parsed;
-      for (const target of failedWrites) {
-        const local = memory[target]!;
-        const shared = state[target];
-        if (!shared || !Number.isFinite(shared.retryAt) || attemptTime(local) > attemptTime(shared)) {
-          state[target] = local;
-        } else {
-          failedWrites.delete(target);
-        }
-      }
-      memory = state;
-      return state;
+    raw = localStorage.getItem(SYNC_STATE_KEY);
+  } catch {
+    return undefined;
+  }
+
+  let state: SyncState = {};
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) state = parsed;
+    } catch { /* Treat invalid JSON as an empty shared state. */ }
+  }
+  for (const target of failedWrites) {
+    const local = memory[target]!;
+    const shared = state[target];
+    if (!shared || !Number.isFinite(shared.retryAt) || attemptTime(local) > attemptTime(shared)) {
+      state[target] = local;
+    } else {
+      failedWrites.delete(target);
     }
-  } catch { /* Keep the in-memory retry guard when storage is unavailable. */ }
+  }
+  memory = state;
+  return state;
 }
 
 function readAttempt(target: SyncTarget): Attempt {
