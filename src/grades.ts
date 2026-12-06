@@ -1,4 +1,44 @@
-import type { TermGpa } from "./koan";
+import type { CreditCourse, CreditGroup, GradeData, TermGpa } from "./koan";
+
+export function groupCredits(courses: CreditCourse[]): CreditGroup[] {
+  const groups = new Map<string, CreditGroup>();
+  for (const course of courses) {
+    let group = groups.get(course.minorCategory);
+    if (!group) {
+      group = { name: course.minorCategory, credits: 0, courses: [] };
+      groups.set(course.minorCategory, group);
+    }
+    group.courses.push(course);
+    group.credits += course.credits;
+  }
+  return [...groups.values()]
+    .sort((a, b) => b.credits - a.credits || a.name.localeCompare(b.name, "ja"));
+}
+
+export function serializeGradeData(data: GradeData): Omit<GradeData, "groups"> & { groups?: CreditGroup[] } {
+  // Older records can carry credits solely in groups. Only omit groups when
+  // the flat list supplies the data needed to rebuild them.
+  if (!data.courses.length) return data;
+  const { groups: _groups, ...stored } = data;
+  return stored;
+}
+
+function isCreditCourse(value: unknown): value is CreditCourse {
+  if (!value || typeof value !== "object") return false;
+  const course = value as Partial<CreditCourse>;
+  return typeof course.minorCategory === "string" &&
+    typeof course.majorCategory === "string" &&
+    typeof course.course === "string" &&
+    typeof course.credits === "number" && Number.isFinite(course.credits) &&
+    typeof course.year === "string" && typeof course.term === "string" &&
+    typeof course.grade === "string" && typeof course.pass === "string";
+}
+
+export function hydrateGradeGroups(data: unknown): unknown {
+  if (!data || typeof data !== "object" || "groups" in data || !("courses" in data) ||
+      !Array.isArray(data.courses) || !data.courses.every(isCreditCourse)) return data;
+  return { ...data, groups: groupCredits(data.courses) };
+}
 
 export type GpaTrendPoint = {
   key: string;
