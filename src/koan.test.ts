@@ -484,19 +484,41 @@ describe("light refresh parsing", () => {
     expect(parse.mock.calls).toEqual([[portalHtml, "text/html"]]);
   });
 
+  it.each([false, true])("accepts genuine portal markup with credential widget fields (DOM fallback %s)", async (fallback) => {
+    stubLocalStorage();
+    const id = fallback ? "portal&#45;body" : "portal-body";
+    const html = `<div id="${id}"><input id="USER_ID" type="hidden"><input id="USER_PASSWORD" type="password"></div>`;
+    const doc = {
+      ...emptyPage(),
+      getElementById: (id: string) => id === "portal-body" ? {} : null,
+      querySelector: () => ({}),
+    } as unknown as Document;
+    const { parse, fetch } = stubKoanPages({ [html]: doc });
+    await expect(refreshLight({ ...freshKoanData(), schedule: savedSchedule }, { portalHtml: html }))
+      .resolves.toMatchObject({ schedule: savedSchedule });
+    expect(parse).toHaveBeenCalledTimes(fallback ? 1 : 0);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     '<form><input id="USER_PASSWORD" type="password"></form>',
+    '<form><input name="OTP_CODE"></form>',
+    '<main id="error-page">合成エラー</main>',
     '<!-- <div id="portal-body"> -->',
     '<script>const marker = \'<div id="portal-body">\';</script>',
     '<div data-marker=\'id="portal-body"\'></div>',
     '<template><div id="portal-body"></div></template>',
+    '<noembed><div id="portal-body"></div></noembed>',
+    '<noframes><div id="portal-body"></div></noframes>',
     '<div id="wrong" id="portal-body"></div>',
-    '<div id="portal-body"><input type="password"></div>',
   ])("rejects misleading login markup before fetching (%s)", async (html) => {
     stubLocalStorage();
-    const { fetch } = stubKoanPages({});
+    const { fetch, parse } = stubKoanPages({});
     const data = { ...freshKoanData(), schedule: savedSchedule, noticesUpdatedAt: null };
-    await expect(refreshLight(data, { portalHtml: html })).rejects.toThrow("KOANにログインしてから更新してください。");
+    await expect(refreshLight(data, { portalHtml: html })).rejects.toMatchObject({
+      message: "KOANにログインしてから更新してください。",
+    });
+    expect(parse).toHaveBeenCalledWith(html, "text/html");
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -742,6 +764,69 @@ describe("notice URL cache", () => {
     expect(stored).not.toHaveProperty("foreign");
     expect(stored).not.toHaveProperty("prior-0");
     expect(stored).toHaveProperty("prior-199");
+  });
+
+  it.each([true, false])("reserves old negatives and the requested result during a 12-page crawl (found %s)", async (found) => {
+    vi.useFakeTimers();
+    const values = stubLocalStorage();
+    const cacheKey = "koan-plus-notice-url-cache-v1";
+    const target = notice("target", { href: detailHref("target") });
+    const negative = notice("previous-miss", { href: detailHref("previous-miss") });
+    const expired = notice("expired-miss", { href: detailHref("expired-miss") });
+    const expiresAt = Date.now() + 60_000;
+    const previous = { url: null, expiresAt };
+    values.set(cacheKey, JSON.stringify({
+      [noticeKey(negative)]: previous,
+      ...Object.fromEntries(Array.from({ length: 199 }, (_, index) => [
+        noticeKey(notice(`old-${index}`, { href: detailHref(`old-${index}`) })),
+        { url: detailHref(`old-${index}`), expiresAt },
+      ])),
+      [noticeKey(expired)]: { url: null, expiresAt: Date.now() - 1 },
+    }));
+    const root = boardPage(unreadHeaders, [], 0, genreLinks());
+    const pageUrls = Array.from({ length: 12 }, (_, index) => index ? `${genreUrl(0)}&page=${index + 1}` : genreUrl(0));
+    const pages = Object.fromEntries(pageUrls.map((url, index) => {
+      const rows = Array.from({ length: 24 }, (_, row) => genreRow(`sibling-${index}-${row}`));
+      if (found && index === pageUrls.length - 1) rows.unshift(genreRow("target"));
+      const links = index < pageUrls.length - 1 ? [anchor("次へ >>", pageUrls[index + 1])] : [];
+      return [url, boardPage(genreHeaders, rows, 1, links).doc];
+    }));
+    const { requests } = stubKoanPages({ [BOARD_URL]: root.doc, ...pages });
+    const expected = found ? detailHref("target", "fixture-live") : null;
+    const pending = resolveNoticeUrl(target);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toBe(expected);
+    const stored = JSON.parse(values.get(cacheKey)!);
+    expect(Object.keys(stored)).toHaveLength(200);
+    expect(Object.keys(stored).filter((key) => key.startsWith("1:2:sibling-"))).toHaveLength(175);
+    expect(stored[noticeKey(target)].url).toBe(expected);
+    expect(stored[noticeKey(negative)]).toEqual(previous);
+    expect(stored[noticeKey(expired)]).toBeUndefined();
+    const previousTarget = notice("old-198", { href: detailHref("old-198") });
+    expect(getKnownNoticeUrl(previousTarget)).toBe(previousTarget.href);
+    await expect(resolveNoticeUrl(negative)).resolves.toBeNull();
+    await expect(resolveNoticeUrl(target)).resolves.toBe(expected);
+    expect(requests.map(({ url }) => url)).toEqual([BOARD_URL, ...pageUrls]);
+  });
+
+  it("uses one slot for the requested link when the cache is full of negatives", async () => {
+    const values = stubLocalStorage();
+    const cacheKey = "koan-plus-notice-url-cache-v1";
+    const expiresAt = Date.now() + 60_000;
+    const negatives = Array.from({ length: 200 }, (_, index) => notice(`missing-${index}`));
+    values.set(cacheKey, JSON.stringify(Object.fromEntries(negatives.map((entry) => [
+      noticeKey(entry), { url: null, expiresAt },
+    ]))));
+    const target = notice("target", { href: detailHref("target") });
+    const root = boardPage(unreadHeaders, [unreadRow("target"), unreadRow("sibling")], 0, genreLinks());
+    const { fetch } = stubKoanPages({ [BOARD_URL]: root.doc });
+    await expect(resolveNoticeUrl(target)).resolves.toBe(detailHref("target", "fixture-live"));
+    const stored = JSON.parse(values.get(cacheKey)!);
+    expect(Object.keys(stored)).toHaveLength(200);
+    expect(stored[noticeKey(negatives[0])]).toBeUndefined();
+    for (const entry of negatives.slice(1)) expect(stored[noticeKey(entry)]).toEqual({ url: null, expiresAt });
+    expect(getKnownNoticeUrl(target)).toBe(detailHref("target", "fixture-live"));
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a detail link masquerading as page navigation without losing already observed URLs", async () => {

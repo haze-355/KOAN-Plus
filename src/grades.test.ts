@@ -40,11 +40,26 @@ describe("grade cache groups", () => {
     expect(hydrateGradeGroups(JSON.parse(JSON.stringify(serializeGradeData(groupOnly))))).toEqual(groupOnly);
   });
 
-  it("restores empty groups only from a valid course array", () => {
+  it.each([
+    { groups: null },
+    { groups: {} },
+    { groups: [{ name: "旧区分", credits: 2, courses: [null] }] },
+    { groups: [{ name: {}, credits: 2, courses: [] }] },
+  ])(
+    "restores malformed groups from a complete course array ($groups)", ({ groups }) => {
+      const data = gradeData([creditCourse("合成科目", "現行", 2)]);
+      const damaged = { ...data, groups };
+      expect(hydrateGradeGroups(damaged)).toEqual(data);
+      expect(damaged.groups).toBe(groups);
+    },
+  );
+
+  it("restores empty groups and rejects a partially malformed course list", () => {
     const { groups: _groups, ...empty } = gradeData([]);
     expect(hydrateGradeGroups(empty)).toEqual({ ...empty, groups: [] });
-    const malformed = { ...empty, courses: [null] };
-    expect(hydrateGradeGroups(malformed)).toBe(malformed);
+    const course = creditCourse("合成科目", "現行", 2);
+    expect(hydrateGradeGroups({ ...empty, courses: [course, { ...course, credits: "3" }] })).toBeNull();
+    expect(hydrateGradeGroups({ ...empty, courses: [course, null], groups: [null] })).toBeNull();
     expect(hydrateGradeGroups(null)).toBeNull();
   });
 });

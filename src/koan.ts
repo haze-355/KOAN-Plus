@@ -44,6 +44,7 @@ const GRADES_ATTEMPT_KEY = "koan-plus-grades-attempt-v1";
 const NOTICE_URL_TTL_MS = 6 * 60 * 60 * 1000;
 const NOTICE_URL_FAILURE_TTL_MS = 10 * 60 * 1000;
 const NOTICE_URL_CACHE_MAX_ITEMS = 200;
+const NOTICE_URL_CACHE_MAX_SIBLINGS = 175;
 const NOTICE_RESOLVE_ATTEMPT_TTL_MS = 10 * 1000;
 const KOAN_LOGIN_REQUIRED = "KOANにログインしてから更新してください。";
 
@@ -649,19 +650,15 @@ function parseNumber(value: string) {
 }
 
 function requireLogin(doc: Document) {
-  if (!doc.getElementById("portal-body") ||
-      doc.querySelector('#USER_ID, #USER_PASSWORD, input[name="OTP_CODE"], input[type="password" i], #error-page')) {
-    throw new Error(KOAN_LOGIN_REQUIRED);
-  }
+  if (!doc.getElementById("portal-body")) throw new Error(KOAN_LOGIN_REQUIRED);
 }
 
 function hasPortalBodyMarkup(html: string) {
-  if (/USER_ID|USER_PASSWORD|OTP_CODE|password|error-page/i.test(html)) return false;
   // Skip comments, raw text elements and quoted attributes. Let the DOM parser
   // decide when the marker is in an unusual or ambiguous HTML context.
   const tags = /<!--[\s\S]*?(?:-->|$)|<!doctype\b[^>]*>|<(script|style|title|textarea)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<(\/?[a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>|</gi;
   for (const [token, , tag, attributes] of html.matchAll(tags)) {
-    if (token === "<" || /^(?:script|style|title|textarea|template|noscript|iframe|xmp|plaintext|select|frameset|svg|math)\b/i.test(tag || "")) return false;
+    if (token === "<" || /^(?:script|style|title|textarea|template|noscript|iframe|noembed|noframes|xmp|plaintext|select|frameset|svg|math)\b/i.test(tag || "")) return false;
     if (!tag || !/^(?:body|div|main|section)$/i.test(tag)) continue;
     const names = /\s+([^\s=\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
     for (const [, name, double, single, bare] of attributes.matchAll(names)) {
@@ -1954,20 +1951,42 @@ function validatedNoticeUrl(url: unknown) {
   }
 }
 
-function cacheNoticeUrls(updates: ReadonlyMap<string, string | null>) {
+function cacheNoticeUrls(target: string, updates: ReadonlyMap<string, string | null>) {
   const now = Date.now();
-  const cache = new Map<string, NoticeUrlCacheEntry>();
+  const protectedEntries = new Map<string, NoticeUrlCacheEntry>();
+  const otherEntries = new Map<string, NoticeUrlCacheEntry>();
   for (const [key, entry] of Object.entries(readNoticeUrlCache())) {
     const expiresAt = Number(entry?.expiresAt);
-    if (updates.has(key) || !Number.isFinite(expiresAt) || expiresAt <= now) continue;
-    if (entry.url === null || validatedNoticeUrl(entry.url)) cache.set(key, { url: entry.url, expiresAt });
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
+    if (entry.url === null) {
+      protectedEntries.set(key, { url: null, expiresAt });
+    } else if (validatedNoticeUrl(entry.url)) {
+      otherEntries.set(key, { url: entry.url, expiresAt });
+    }
   }
+  const fresh = new Map<string, NoticeUrlCacheEntry>();
   for (const [key, url] of updates) {
     if (url !== null && !validatedNoticeUrl(url)) continue;
-    cache.set(key, { url, expiresAt: now + (url ? NOTICE_URL_TTL_MS : NOTICE_URL_FAILURE_TTL_MS) });
+    fresh.set(key, { url, expiresAt: now + (url ? NOTICE_URL_TTL_MS : NOTICE_URL_FAILURE_TTL_MS) });
   }
-  const newest = [...cache].slice(-NOTICE_URL_CACHE_MAX_ITEMS);
-  safeStorageSet(NOTICE_URL_CACHE_KEY, JSON.stringify(Object.fromEntries(newest)));
+  const requested = fresh.get(target);
+  fresh.delete(target);
+  for (const [key, entry] of [...fresh].slice(-NOTICE_URL_CACHE_MAX_SIBLINGS)) {
+    // New evidence can replace a negative entry in its reserved slot.
+    const entries = protectedEntries.has(key) ? protectedEntries : otherEntries;
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+  if (requested) {
+    otherEntries.delete(target);
+    protectedEntries.delete(target);
+    protectedEntries.set(target, requested);
+  }
+  // If negatives alone fill the cache, the requested entry takes the oldest slot.
+  const priority = [...protectedEntries].slice(-NOTICE_URL_CACHE_MAX_ITEMS);
+  const remaining = NOTICE_URL_CACHE_MAX_ITEMS - priority.length;
+  const recent = [...otherEntries].slice(Math.max(0, otherEntries.size - remaining));
+  safeStorageSet(NOTICE_URL_CACHE_KEY, JSON.stringify(Object.fromEntries([...recent, ...priority])));
 }
 
 function collectNoticeUrls(notices: Notice[], urls: Map<string, string | null>) {
@@ -2014,8 +2033,6 @@ async function findNoticeUrl(
       nextUrl = next && boardNavigationUrl(next, page.url);
     }
     const url = urls.get(target) ?? null;
-    // Keep the requested link even when scanning more than a cacheful of rows.
-    urls.delete(target);
     urls.set(target, url);
     safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
     return url;
@@ -2023,7 +2040,7 @@ async function findNoticeUrl(
     recordFailure(NOTICE_RESOLVE_FAILURE_KEY);
     throw error;
   } finally {
-    if (urls.size) cacheNoticeUrls(urls);
+    if (urls.size) cacheNoticeUrls(target, urls);
     release();
   }
 }

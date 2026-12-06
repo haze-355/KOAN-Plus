@@ -34,10 +34,22 @@ function isCreditCourse(value: unknown): value is CreditCourse {
     typeof course.grade === "string" && typeof course.pass === "string";
 }
 
+function isCreditGroup(value: unknown): value is CreditGroup {
+  if (!value || typeof value !== "object") return false;
+  const group = value as Partial<CreditGroup>;
+  return typeof group.name === "string" &&
+    typeof group.credits === "number" && Number.isFinite(group.credits) &&
+    Array.isArray(group.courses) && group.courses.every(isCreditCourse);
+}
+
+/** Restore the duplicated field before the caller validates the whole grade record. */
 export function hydrateGradeGroups(data: unknown): unknown {
-  if (!data || typeof data !== "object" || "groups" in data || !("courses" in data) ||
-      !Array.isArray(data.courses) || !data.courses.every(isCreditCourse)) return data;
-  return { ...data, groups: groupCredits(data.courses) };
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const { groups, courses } = data as { groups?: unknown; courses?: unknown };
+  if (Array.isArray(groups) && groups.every(isCreditGroup)) return data;
+  // A partial course list cannot supply accurate credit totals.
+  if (!Array.isArray(courses) || !courses.every(isCreditCourse)) return null;
+  return { ...data, groups: groupCredits(courses) };
 }
 
 export type GpaTrendPoint = {
