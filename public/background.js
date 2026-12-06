@@ -288,6 +288,7 @@ function credentialSummary({ id, password }) {
   return { configured: true, idHint };
 }
 
+const AUTH_READ_FAILED_HINT = "読み込み失敗";
 let legacySummary;
 
 async function authSummary(record) {
@@ -295,7 +296,8 @@ async function authSummary(record) {
     legacySummary = undefined;
     return { configured: false, idHint: "" };
   }
-  if (typeof record.configured === "boolean" && typeof record.idHint === "string") {
+  if (typeof record.configured === "boolean" && typeof record.idHint === "string" &&
+      record.idHint !== AUTH_READ_FAILED_HINT) {
     legacySummary = undefined;
     return { configured: record.configured, idHint: record.idHint };
   }
@@ -307,7 +309,7 @@ async function authSummary(record) {
   // the current ciphertext, and write it to disk with the next settings change.
   const result = decryptCredentials(record).then(credentialSummary).catch(() => {
     if (legacySummary?.result === result) legacySummary = undefined;
-    return { configured: false, idHint: "読み込み失敗" };
+    return null;
   });
   if (typeof iv === "string" && typeof encrypted === "string") legacySummary = { iv, encrypted, result };
   return result;
@@ -315,7 +317,7 @@ async function authSummary(record) {
 
 function authSettings(record, summary = { configured: false, idHint: "" }) {
   return {
-    ...summary,
+    ...(summary ?? { configured: false, idHint: AUTH_READ_FAILED_HINT }),
     enabled: Boolean(record?.enabled),
     autoSubmit: record?.autoSubmit !== false,
     mfaEnabled: Boolean(record?.mfaEnabled),
@@ -768,6 +770,7 @@ const CAN_TRACK_DOWNLOAD_UI = typeof chrome.downloads?.setUiOptions === "functio
   Boolean(chrome.downloads.onChanged && chrome.storage?.session);
 let downloadUiTask = Promise.resolve();
 let batchDownloadState;
+let batchDownloadTimer;
 let launchingDownloadBatches = 0;
 const earlyCompletedDownloads = new Set();
 
@@ -784,15 +787,29 @@ async function persistBatchDownloads() {
 
 async function restoreDownloadUi() {
   await chrome.downloads.setUiOptions({ enabled: true });
+  clearTimeout(batchDownloadTimer);
+  batchDownloadTimer = undefined;
   batchDownloadState = undefined;
   await chrome.storage.session.remove(BATCH_DOWNLOADS_KEY);
 }
 
+function scheduleBatchDownloadExpiry() {
+  clearTimeout(batchDownloadTimer);
+  const delay = Math.max(0, batchDownloadState.expiresAt - Date.now());
+  batchDownloadTimer = setTimeout(() => {
+    batchDownloadTimer = undefined;
+    // Check the current deadline inside the queue in case a new batch extended it.
+    void updateDownloadUi(updateBatchDownloadState).catch(() => {});
+  }, delay);
+}
+
 async function updateBatchDownloadState() {
   if (!batchDownloadState) return;
-  if (!launchingDownloadBatches && !batchDownloadState.ids.size) {
+  const expired = !(Date.now() < batchDownloadState.expiresAt);
+  if (expired || (!launchingDownloadBatches && !batchDownloadState.ids.size)) {
     await restoreDownloadUi();
   } else {
+    scheduleBatchDownloadExpiry();
     await persistBatchDownloads();
   }
 }
@@ -1665,7 +1682,8 @@ async function authResponse(message, sender) {
     if (!values.enabled) {
       if (!record?.payload) return { ok: true, ...authSettings(null) };
       const summary = await authSummary(record);
-      const next = { ...record, ...summary, enabled: false, autoSubmit: true };
+      const { configured, idHint, ...savedFields } = record;
+      const next = { ...savedFields, ...summary, enabled: false, autoSubmit: true };
       await writeAuthRecord(next);
       return { ok: true, ...authSettings(next, summary) };
     }
@@ -1850,22 +1868,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }));
       if (!prepared.length) return { ok: true, started: 0, failed: [] };
       // Hide the download bubble while the batch runs so it doesn't pop up
-      // once per file; restored after every started download settles.
+      // once per file. Restore it when downloads settle or the deadline expires.
       let trackUi = CAN_TRACK_DOWNLOAD_UI;
       let started = 0;
       const failed = [];
       if (trackUi) {
         launchingDownloadBatches += 1;
         await updateDownloadUi(async () => {
-          if (batchDownloadState) {
-            batchDownloadState.expiresAt = Date.now() + BATCH_DOWNLOAD_TTL_MS;
-            await persistBatchDownloads();
-            return;
-          }
-          batchDownloadState = { ids: new Set(), expiresAt: Date.now() + BATCH_DOWNLOAD_TTL_MS };
+          const alreadyTracking = Boolean(batchDownloadState);
+          const expiresAt = Date.now() + BATCH_DOWNLOAD_TTL_MS;
+          batchDownloadState ??= { ids: new Set(), expiresAt };
+          batchDownloadState.expiresAt = expiresAt;
+          scheduleBatchDownloadExpiry();
           // Persist the marker before hiding UI so worker interruption is recoverable.
           await persistBatchDownloads();
-          await chrome.downloads.setUiOptions({ enabled: false });
+          if (!alreadyTracking) await chrome.downloads.setUiOptions({ enabled: false });
         }).catch(() => { trackUi = false; });
       }
       try {

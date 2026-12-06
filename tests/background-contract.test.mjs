@@ -131,6 +131,32 @@ describe("auth vault summaries", () => {
     expect(record).toMatchObject({ configured: false, idHint: "", payload: { encrypted: expect.any(String) } });
   });
 
+  it.each([{}, { configured: false, idHint: "読み込み失敗" }])(
+    "keeps a legacy record retryable when disabling it after a decryption failure (%j)",
+    async summary => {
+      const { context, request } = harness();
+      const payload = { iv: "synthetic-iv", encrypted: "synthetic-ciphertext" };
+      let record = { ...summary, payload, enabled: true };
+      context.readAuthRecord = vi.fn(async () => record);
+      context.writeAuthRecord = vi.fn(async value => { record = value; });
+      const decrypt = vi.fn()
+        .mockRejectedValueOnce(new Error("synthetic temporary decryption failure"))
+        .mockResolvedValue({ id: "demo", password: "synthetic-password" });
+      context.decryptCredentials = decrypt;
+      const disable = () => request({ type: "auth-save", values: { enabled: false } });
+
+      expect(await disable()).toMatchObject({ ok: true, enabled: false, configured: false, idHint: "読み込み失敗" });
+      expect(record).toMatchObject({ enabled: false, payload });
+      expect(record).not.toHaveProperty("configured");
+      expect(record).not.toHaveProperty("idHint");
+      expect(await request({ type: "auth-settings" }))
+        .toMatchObject({ enabled: false, configured: true, idHint: "****" });
+      expect(await disable()).toMatchObject({ enabled: false, configured: true, idHint: "****" });
+      expect(record).toMatchObject({ enabled: false, configured: true, idHint: "****", payload });
+      expect(decrypt).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("round-trips pending MFA after a worker restart without storing plaintext", async () => {
     const { context, stored, restart } = harness();
     const pending = {
@@ -166,10 +192,12 @@ describe("worker restart and downloads", () => {
     expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false]);
     expect(stored.cleBatchDownloads.ids).toEqual([1, 2]);
     expect(search).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
 
+    vi.clearAllTimers(); // Restart discards in-memory timers along with the old worker.
     restart();
     await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
     expect(search.mock.calls.map(([query]) => query.id)).toEqual([1, 2]);
     states.set(1, "complete");
     onChanged.emit({ id: 1, state: { current: "complete" } });
@@ -182,6 +210,41 @@ describe("worker restart and downloads", () => {
     expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false, true]);
     expect(stored.cleBatchDownloads).toBeUndefined();
     expect(search).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("restores download UI at the ten-minute deadline even when a download stalls", async () => {
+    vi.useFakeTimers();
+    const ui = vi.fn(async () => {});
+    const download = vi.fn(async () => 1);
+    const search = vi.fn(async () => [{ state: "in_progress", paused: true }]);
+    const { stored, request } = harness({ downloads: { onChanged: mockEvent(), download, search, setUiOptions: ui } });
+    await request(batchMessage);
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(stored.cleBatchDownloads.ids).toEqual([1]);
+    expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stored.cleBatchDownloads).toBeUndefined();
+    expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false, true]);
+    expect(search).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("moves the safety deadline when a new batch starts", async () => {
+    vi.useFakeTimers();
+    const ui = vi.fn(async () => {});
+    const download = vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2);
+    const { stored, request } = harness({ downloads: { onChanged: mockEvent(), download, setUiOptions: ui } });
+    await request(batchMessage);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await request(batchMessage);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(540_000);
+    expect(stored.cleBatchDownloads.ids).toEqual([1, 2]);
+    expect(ui).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stored.cleBatchDownloads).toBeUndefined();
+    expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false, true]);
   });
 
   it("handles downloads that complete before their ID returns and reconciles a missed terminal event", async () => {
@@ -202,6 +265,7 @@ describe("worker restart and downloads", () => {
 
     await request(batchMessage);
     expect(stored.cleBatchDownloads.ids).toEqual([2]);
+    vi.clearAllTimers();
     restart();
     await vi.advanceTimersByTimeAsync(0);
     expect(stored.cleBatchDownloads).toBeUndefined();
