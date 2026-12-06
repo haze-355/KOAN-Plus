@@ -800,21 +800,46 @@ p {
   padding: 0 36px;
 }
 
-.app-topbar.is-syncing::after {
+.sync-sweep-track {
   position: absolute;
   bottom: -1px;
   left: 0;
   width: 100%;
   height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.sync-sweep-track::after {
+  display: block;
+  width: 200%;
+  height: 100%;
   content: "";
   background: linear-gradient(90deg, transparent, var(--brand-strong), transparent);
-  background-size: 200% 100%;
   animation: sync-sweep 2s ease-in-out infinite;
 }
 
 @keyframes sync-sweep {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
+  from { transform: translateX(-50%); }
+  to { transform: translateX(50%); }
+}
+
+.app-sidebar,
+.dashboard-main,
+.dashboard-right-rail,
+.course-timetable-pane,
+.course-detail-pane {
+  contain: layout style;
+}
+
+.notice-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 74px;
+}
+
+.grades-page .record-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
 }
 
 .update-group > button {
@@ -1745,12 +1770,6 @@ main.page-layout {
 
 .empty-state-action { margin-top: 14px; }
 .empty-state-action .secondary-action { min-height: 34px; padding: 0 12px; }
-
-.lucide-icon.spinner { animation: empty-state-spin 1s linear infinite; }
-@keyframes empty-state-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
 
 .empty-state.normal { padding: 32px 24px; min-height: 280px; }
 .empty-state.dashboard { padding: 28px 16px; min-height: 160px; }
@@ -3090,7 +3109,6 @@ button.course-line-row:hover span {
 
 .settings-modal-overlay.mfa-wizard-overlay {
   background-color: rgba(8, 10, 18, 0.72);
-  backdrop-filter: blur(2px);
 }
 
 .settings-modal.mfa-wizard-modal {
@@ -3175,7 +3193,7 @@ button.course-line-row:hover span {
   }
   to {
     transform: rotate(360deg);
-  };
+  }
 }
 
 /* QR and manual registration share one quiet, compact surface. */
@@ -4749,7 +4767,7 @@ a:active,
 summary:active { transition-duration: 0ms; }
 
 .course-tab-content [role="tabpanel"]:not([hidden]),
-details[open] > :not(summary) {
+details[open]:not(.sync-details) > :not(summary) {
   animation: content-reveal var(--motion-enter) var(--motion-ease);
 }
 

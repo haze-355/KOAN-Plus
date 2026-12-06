@@ -48,3 +48,19 @@ it("source grouping retains undated notices and does not infer CLE read state", 
   expect(groups.cle[0]).toMatchObject({ kind: "announcement", unreadCount: 0 });
   expect(groups.messages).toEqual([]);
 });
+
+it("keeps unread KOAN notices first on the same day and messages in source order", () => {
+  const notices = [
+    { ...notice, title: "既読" },
+    { ...notice, title: "最初の未読", unread: true },
+    { ...notice, title: "次の未読", unread: true },
+  ];
+  const messages = [
+    { courseId: "one", courseName: "合成科目1", unreadCount: 1 },
+    { courseId: "two", courseName: "合成科目2", unreadCount: 3 },
+  ];
+  const groups = homeCommunicationGroups(notices, [], messages);
+  expect(groups.koan.map((item) => item.kind === "notice" && item.notice.title))
+    .toEqual(["最初の未読", "次の未読", "既読"]);
+  expect(groups.messages.map((item) => item.key)).toEqual(["message:one", "message:two"]);
+});

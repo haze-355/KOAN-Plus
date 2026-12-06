@@ -21,6 +21,11 @@ describe("activityDateLabel", () => {
     expect(activityDateLabel("2026-07-20T03:00:00.000Z", NOW)).toBe("7/20");
     expect(activityDateLabel("not-a-date", NOW)).toBe("");
   });
+
+  it("formats old and future calendar dates on the Japanese side of midnight", () => {
+    expect(activityDateLabel("2026-07-20T15:00:00.000Z", NOW)).toBe("7/21");
+    expect(activityDateLabel("2026-07-28T15:00:00.000Z", NOW)).toBe("7/29");
+  });
 });
 
 describe("isRecentActivity", () => {
