@@ -2,6 +2,8 @@
   if (window.top !== window || window.__koanPlusAuthStarted) return;
   window.__koanPlusAuthStarted = true;
   const CLE_ORIGIN = "https://www.cle.osaka-u.ac.jp";
+  const AUTH_ORIGIN = "https://ou-idp.auth.osaka-u.ac.jp";
+  const MFA_ORIGIN = "https://auth-mfa.auth.osaka-u.ac.jp";
   const MFA_PENDING_TRANSACTION_KEY = "koan-plus-mfa-pending-transaction";
 
   const setValue = (input, value) => {
@@ -13,19 +15,22 @@
 
   const visibleText = (element) => (element.textContent || element.value || "").replace(/\s+/g, " ").trim();
 
-  const isFirefoxDataConsentEnv = () => {
+  const firefoxDataConsent = (() => {
     try {
       return new URL(chrome.runtime.getURL("")).protocol === "moz-extension:";
     } catch {
       return false;
     }
-  };
+  })();
 
   const proceedMfaRegistration = (proceedBtn) => {
     let transitionObserved = false;
-    const firefoxDataConsent = isFirefoxDataConsentEnv();
+    let clickFallback;
+    let submitFallback;
     const markTransition = () => {
       transitionObserved = true;
+      window.clearTimeout(clickFallback);
+      window.clearTimeout(submitFallback);
     };
     const form = proceedBtn.form || proceedBtn.closest("form");
     form?.addEventListener("submit", markTransition, { once: true });
@@ -40,12 +45,12 @@
       if (!firefoxDataConsent && !transitionObserved) proceedBtn.click();
     });
 
-    window.setTimeout(() => {
+    clickFallback = window.setTimeout(() => {
       if (transitionObserved || !document.contains(proceedBtn)) return;
       if (!firefoxDataConsent) proceedBtn.click();
     }, 500);
 
-    window.setTimeout(() => {
+    submitFallback = window.setTimeout(() => {
       if (transitionObserved || !document.contains(proceedBtn)) return;
       chrome.runtime.sendMessage({
         type: "auth-mfa-click-proceed",
@@ -66,10 +71,13 @@
     const form = loginSubmit.form || loginSubmit.closest("form");
     let submissionObserved = false;
     let permissionBlocked = false;
+    let clickFallback;
+    let submitFallback;
     // Chromeの既存fallbackは維持する一方、Firefoxではbackgroundの同意確認を迂回する直接送信を許可しない。
-    const firefoxDataConsent = isFirefoxDataConsentEnv();
     const markSubmitted = () => {
       submissionObserved = true;
+      window.clearTimeout(clickFallback);
+      window.clearTimeout(submitFallback);
     };
     form?.addEventListener("submit", markSubmitted, { once: true });
     window.addEventListener("pagehide", markSubmitted, { once: true });
@@ -98,14 +106,14 @@
       if (!submissionObserved) loginSubmit.click();
     });
 
-    window.setTimeout(() => {
+    clickFallback = window.setTimeout(() => {
       if (permissionBlocked || submissionObserved || !document.contains(loginSubmit)) return;
       if (!firefoxDataConsent) {
         loginSubmit.click();
       }
     }, 500);
 
-    window.setTimeout(() => {
+    submitFallback = window.setTimeout(() => {
       if (permissionBlocked || submissionObserved ||
           !document.contains(loginSubmit) ||
           !(form instanceof HTMLFormElement)) return;
@@ -208,6 +216,8 @@
     }
   }
 
+  if (location.origin !== AUTH_ORIGIN && location.origin !== MFA_ORIGIN) return;
+
   const idInput = document.getElementById("USER_ID");
   const passwordInput = document.getElementById("USER_PASSWORD");
   const loginSubmit = document.querySelector('input[name="cmdForm.Submit"]');
@@ -240,14 +250,20 @@
     }
   }
 
-  if (location.origin === "https://auth-mfa.auth.osaka-u.ac.jp") {
+  if (location.origin === MFA_ORIGIN) {
+    let registrationTimer;
+    let pageLeft = false;
+    window.addEventListener("pagehide", () => {
+      pageLeft = true;
+      window.clearTimeout(registrationTimer);
+    }, { once: true });
     let autoCollectRegistration = Promise.resolve();
     let autoCollectPermissionBlocked = false;
     if (location.hash === "#auto-collect") {
       sessionStorage.setItem("koan-plus-mfa-auto-collect", "true");
       autoCollectRegistration = chrome.runtime.sendMessage({ type: "auth-mfa-register-auto-tab" })
         .then((response) => {
-          if (response?.permissionRequired || (isFirefoxDataConsentEnv() && !response?.ok)) {
+          if (response?.permissionRequired || (firefoxDataConsent && !response?.ok)) {
             autoCollectPermissionBlocked = true;
             sessionStorage.removeItem("koan-plus-mfa-auto-collect");
           }
@@ -255,7 +271,7 @@
         })
         .catch(() => {
           // Firefoxでは失敗後にこのフラグを残すと次ページで自動登録が再開するため、同意を確認できない場合は破棄する。
-          if (isFirefoxDataConsentEnv()) {
+          if (firefoxDataConsent) {
             autoCollectPermissionBlocked = true;
             sessionStorage.removeItem("koan-plus-mfa-auto-collect");
           }
@@ -264,20 +280,22 @@
       history.replaceState(null, document.title, location.pathname + location.search);
     }
 
-    autoCollectRegistration.then(() => {
+    autoCollectRegistration.then((registration) => {
       if (autoCollectPermissionBlocked) return null;
+      if (registration?.ok && registration.isAutoCollect === true) return registration;
       return chrome.runtime.sendMessage({ type: "auth-mfa-check-auto-tab" });
     }).then((response) => {
-      if (autoCollectPermissionBlocked || !response) return;
-      if (isFirefoxDataConsentEnv() && !response.ok) {
+      if (pageLeft || autoCollectPermissionBlocked || !response) return;
+      if (firefoxDataConsent && !response.ok) {
         sessionStorage.removeItem("koan-plus-mfa-auto-collect");
         return;
       }
       const isAutoCollect = response?.isAutoCollect === true ||
-        (!isFirefoxDataConsentEnv() && sessionStorage.getItem("koan-plus-mfa-auto-collect") === "true");
+        (!firefoxDataConsent && sessionStorage.getItem("koan-plus-mfa-auto-collect") === "true");
 
-      const isSuccessPage = document.body.innerText.includes("MFA登録\t：\t登録済") ||
-        document.body.innerText.includes("MFA登録 ： 登録済");
+      const bodyText = document.body.innerText;
+      const isSuccessPage = bodyText.includes("MFA登録\t：\t登録済") ||
+        bodyText.includes("MFA登録 ： 登録済");
       const pendingTransactionId = sessionStorage.getItem(MFA_PENDING_TRANSACTION_KEY);
 
       if (isSuccessPage && pendingTransactionId) {
@@ -285,9 +303,8 @@
           type: "auth-mfa-confirm-save",
           transactionId: pendingTransactionId,
         }).then((confirmRes) => {
-          if (confirmRes?.ok && isAutoCollect) {
-            sessionStorage.removeItem(MFA_PENDING_TRANSACTION_KEY);
-            setTimeout(() => {
+          if (confirmRes?.ok && isAutoCollect && !pageLeft) {
+            registrationTimer = window.setTimeout(() => {
               chrome.runtime.sendMessage({ type: "auth-close-tab" });
             }, 1000);
           }
@@ -298,7 +315,7 @@
 
       const viewIdInput = document.querySelector('input[name="viewId"]');
       const isDisplayPage = (viewIdInput instanceof HTMLInputElement && viewIdInput.value === "MfaInfoDisplay.jsp") ||
-        document.body.innerText.includes("MFA情報表示");
+        bodyText.includes("MFA情報表示");
 
       if (isDisplayPage && isAutoCollect) {
         const proceedBtn = [...document.querySelectorAll('input[type="button"], input[type="submit"], button')].find((btn) =>
@@ -311,12 +328,12 @@
       }
 
       const isRegisterPage = (viewIdInput instanceof HTMLInputElement && viewIdInput.value === "MfaInfoRegister.jsp") ||
-        document.body.innerText.includes("手動入力コード");
+        bodyText.includes("手動入力コード");
 
       if (isRegisterPage && !window.__koanPlusMfaRegisterStarted) {
         window.__koanPlusMfaRegisterStarted = true;
 
-        const secretMatch = document.body.innerText.match(/手動入力コード\s*[：:]\s*([A-Z2-7]{16})/i);
+        const secretMatch = bodyText.match(/手動入力コード\s*[：:]\s*([A-Z2-7]{16})/i);
         if (!secretMatch) return;
         const secret = secretMatch[1].toUpperCase();
 
@@ -332,7 +349,7 @@
           secret,
           temporaryCancelCode: cancelCode,
         }).then((saveRes) => {
-          if (!saveRes?.ok || !saveRes.code || !saveRes.transactionId) return;
+          if (pageLeft || !saveRes?.ok || !saveRes.code || !saveRes.transactionId) return;
 
           const totpInput = document.querySelector('input[name="totpCode"]');
           const cancelInput = document.querySelector('input[name="temporaryCancelCode"]');
@@ -354,14 +371,14 @@
             if (confirmBtn instanceof HTMLElement) confirmBtn.click();
             if (registerBtn instanceof HTMLElement) {
               sessionStorage.setItem(MFA_PENDING_TRANSACTION_KEY, saveRes.transactionId);
-              setTimeout(() => {
-                if (!isFirefoxDataConsentEnv()) {
+              registrationTimer = window.setTimeout(() => {
+                if (!firefoxDataConsent) {
                   registerBtn.click();
                   return;
                 }
                 // Consent or the registration flow may have been cancelled during the delay.
                 chrome.runtime.sendMessage({ type: "auth-mfa-check-auto-tab" }).then((state) => {
-                  if (state?.ok && state.isAutoCollect) registerBtn.click();
+                  if (!pageLeft && state?.ok && state.isAutoCollect) registerBtn.click();
                 }).catch(() => {});
               }, 1200);
             }

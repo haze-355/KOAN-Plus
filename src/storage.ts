@@ -196,13 +196,25 @@ function getStorage(): Storage | null {
 }
 
 function utf8Bytes(value: string) {
-  try {
-    return new TextEncoder().encode(value).byteLength;
-  } catch {
-    // TextEncoder is available in supported browsers. The fallback keeps the
-    // diagnostic API usable in constrained test/runtime environments.
-    return value.length * 2;
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else {
+      const next = value.charCodeAt(index + 1);
+      if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        // TextEncoder replaces an unpaired surrogate with U+FFFD (three bytes).
+        bytes += 3;
+      }
+    }
   }
+  return bytes;
 }
 
 function readRaw(key: string): string | null {
@@ -263,6 +275,7 @@ function writeJson<T>(key: string, value: T): StorageWriteResult {
   } catch (error) {
     recordDiagnostic(key, "read", error);
   }
+  if (serialized === previous) return { ok: true, key, bytes };
   try {
     storage.setItem(key, serialized);
     return { ok: true, key, bytes };

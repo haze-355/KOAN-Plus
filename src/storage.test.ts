@@ -54,6 +54,24 @@ afterEach(() => {
 });
 
 describe("safe cache persistence", () => {
+  it("counts UTF-8 bytes like TextEncoder, including malformed surrogate pairs", () => {
+    const values = ["ASCII", "日本語", "😀🐙", "\ud83dA\udc00", "\ud800\ud83d\ude00", ""];
+    stubLocalStorage(Object.fromEntries(values.map((value, i) => [`utf8-${i}`, value])));
+    const encoder = new TextEncoder();
+    expect(getStorageUsage().entries.sort((a, b) => a.key.localeCompare(b.key)).map((entry) => entry.utf8Bytes))
+      .toEqual(values.map((value) => encoder.encode(value).byteLength));
+    for (const value of values) {
+      expect(saveCache(value)).toMatchObject({ ok: true, bytes: encoder.encode(JSON.stringify(value)).byteLength });
+    }
+  });
+
+  it("skips an identical write even when the storage quota is exhausted", () => {
+    const fake = stubLocalStorage({ [KOAN_CACHE_KEY]: '{"same":true}' });
+    fake.failWrites(Object.assign(new Error("quota"), { name: "QuotaExceededError" }));
+    expect(saveCache({ same: true })).toEqual({ ok: true, key: KOAN_CACHE_KEY, bytes: 13 });
+    expect(getStorageDiagnostics()).toEqual([]);
+  });
+
   it("returns null and records a diagnostic for malformed JSON", () => {
     stubLocalStorage({ [KOAN_CACHE_KEY]: "{broken" });
 

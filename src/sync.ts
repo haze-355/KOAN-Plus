@@ -3,30 +3,49 @@ export const SYNC_STATE_KEY = "koan-plus-sync-state-v1";
 export const MANUAL_REFRESH_TTL_MS = 60 * 1000;
 export const GRADES_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 
-type Attempt = { retryAt: number; failures: number };
-let memory: Partial<Record<SyncTarget, Attempt>> = {};
-let running = false;
-let storageWriteFailed = false;
+type Attempt = { retryAt: number; failures: number; updatedAt?: number };
+type SyncState = Partial<Record<SyncTarget, Attempt>>;
+let memory: SyncState = {};
+const runningLocks = new Set<string>();
+const failedWrites = new Set<SyncTarget>();
 
 export function isSyncFresh(value: string | null | undefined, ttl: number, now = Date.now()) {
   const timestamp = value ? Date.parse(value) : NaN;
   return Number.isFinite(timestamp) && timestamp <= now && now - timestamp < ttl;
 }
 
-function readState() {
-  if (storageWriteFailed) return memory;
+function attemptTime(attempt: Attempt) {
+  if (typeof attempt.updatedAt === "number" && Number.isFinite(attempt.updatedAt)) return attempt.updatedAt;
+  return attempt.retryAt - MANUAL_REFRESH_TTL_MS * 2 ** Math.min(attempt.failures || 0, 6);
+}
+
+function readState(): SyncState {
   try {
     const parsed = JSON.parse(localStorage.getItem(SYNC_STATE_KEY) || "{}");
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const state: SyncState = parsed;
+      for (const target of failedWrites) {
+        const local = memory[target]!;
+        const shared = state[target];
+        if (!shared || !Number.isFinite(shared.retryAt) || attemptTime(local) > attemptTime(shared)) {
+          state[target] = local;
+        } else {
+          failedWrites.delete(target);
+        }
+      }
+      memory = state;
+      return state;
+    }
   } catch { /* Keep the in-memory retry guard when storage is unavailable. */ }
   return memory;
 }
 
 function readAttempt(target: SyncTarget): Attempt {
   const value = readState()[target];
+  const { retryAt = 0, failures = 0 } = value ?? {};
   return {
-    retryAt: Number.isFinite(value?.retryAt) ? value.retryAt : 0,
-    failures: Number.isFinite(value?.failures) ? Math.max(0, value.failures) : 0,
+    retryAt: Number.isFinite(retryAt) ? retryAt : 0,
+    failures: Number.isFinite(failures) ? Math.max(0, failures) : 0,
   };
 }
 
@@ -41,11 +60,13 @@ export function syncRetryAt(target: SyncTarget, explicitRetry = false) {
 }
 
 function writeAttempt(target: SyncTarget, value: Attempt) {
-  memory = { ...readState(), [target]: value };
+  const state = readState();
+  const updatedAt = Math.max(Date.now(), (state[target]?.updatedAt || 0) + 1);
+  memory = { ...state, [target]: { ...value, updatedAt } };
   try {
     localStorage.setItem(SYNC_STATE_KEY, JSON.stringify(memory));
-    storageWriteFailed = false;
-  } catch { storageWriteFailed = true; }
+    failedWrites.clear();
+  } catch { failedWrites.add(target); }
 }
 
 export function startSyncAttempt(target: SyncTarget) {
@@ -58,16 +79,17 @@ export function finishSyncAttempt(target: SyncTarget, succeeded: boolean) {
   writeAttempt(target, { failures, retryAt: Date.now() + delay });
 }
 
-/** One writer across extension tabs; never queue stale closures behind a long crawl.
+/** One writer per lock across extension tabs. Never queue stale closures behind a long crawl.
  * The losing tab reads shared cache and retries from its current state later.
  * Existing resource leases remain the fallback where Web Locks are unavailable.
  */
-export async function coordinateSync(task: () => Promise<void>): Promise<boolean> {
-  if (running) return false;
-  running = true;
+export async function coordinateSync(task: () => Promise<void>, target?: SyncTarget): Promise<boolean> {
+  const lockName = target === undefined ? "koan-plus-sync" : `koan-plus-sync:${target}`;
+  if (runningLocks.has(lockName)) return false;
+  runningLocks.add(lockName);
   try {
     if (typeof navigator !== "undefined" && navigator.locks) {
-      return await navigator.locks.request("koan-plus-sync", { ifAvailable: true }, async (lock) => {
+      return await navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
         if (!lock) return false;
         await task();
         return true;
@@ -76,6 +98,6 @@ export async function coordinateSync(task: () => Promise<void>): Promise<boolean
     await task();
     return true;
   } finally {
-    running = false;
+    runningLocks.delete(lockName);
   }
 }

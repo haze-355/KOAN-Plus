@@ -10,10 +10,18 @@ type DataCollectionPermissions = {
   data_collection?: string[];
 };
 
+let consentEnvironmentUrl: string | undefined;
+let firefoxDataConsent = false;
+
 export function isFirefoxDataConsentEnv(): boolean {
   if (typeof chrome === "undefined" || typeof chrome.runtime?.getURL !== "function") return false;
   try {
-    return new URL(chrome.runtime.getURL("")).protocol === "moz-extension:";
+    const rawUrl = chrome.runtime.getURL("");
+    if (rawUrl !== consentEnvironmentUrl) {
+      firefoxDataConsent = new URL(rawUrl).protocol === "moz-extension:";
+      consentEnvironmentUrl = rawUrl;
+    }
+    return firefoxDataConsent;
   } catch {
     return false;
   }
@@ -104,10 +112,11 @@ export function deleteMfaSettings() {
   return sendAuthMessage({ type: "auth-delete-mfa" });
 }
 
-export function ensureKoanLogin(options?: { requireTab?: boolean }) {
+export function ensureKoanLogin(options?: { requireTab?: boolean; includePortalHtml?: boolean }) {
   return sendAuthMessage({
     type: "auth-ensure-koan",
     requireTab: Boolean(options?.requireTab),
+    ...(options?.includePortalHtml === false ? { includePortalHtml: false } : {}),
   });
 }
 
@@ -167,18 +176,28 @@ export async function getSavedMfaSecrets(): Promise<MfaSecrets> {
   return response;
 }
 
-export async function checkLoginStatus(): Promise<{ koanLoggedIn: boolean; cleLoggedIn: boolean }> {
+type LoginStatus = {
+  koanLoggedIn: boolean;
+  cleLoggedIn: boolean;
+  portalHtml?: string;
+  portalUrl?: string;
+  cleTabId?: number;
+};
+
+export async function checkLoginStatus(options?: { koan?: boolean; cle?: boolean }): Promise<LoginStatus> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     return { koanLoggedIn: false, cleLoggedIn: false };
   }
   const response = requireRuntimeResponse(
-    await chrome.runtime.sendMessage({ type: "auth-check-login" }) as {
-      ok: boolean;
-      koanLoggedIn: boolean;
-      cleLoggedIn: boolean;
-      error?: string;
-    } | null | undefined,
+    await chrome.runtime.sendMessage({ ...options, type: "auth-check-login" }) as
+      (LoginStatus & { ok: boolean; error?: string }) | null | undefined,
   );
   if (!response.ok) throw new Error(response.error || "ログイン状態の確認に失敗しました。");
-  return { koanLoggedIn: response.koanLoggedIn, cleLoggedIn: response.cleLoggedIn };
+  const { koanLoggedIn, cleLoggedIn, portalHtml, portalUrl, cleTabId } = response;
+  return {
+    koanLoggedIn,
+    cleLoggedIn,
+    ...(portalHtml === undefined ? {} : { portalHtml, portalUrl }),
+    ...(cleTabId === undefined ? {} : { cleTabId }),
+  };
 }
