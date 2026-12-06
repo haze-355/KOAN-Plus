@@ -1916,7 +1916,7 @@ describe("CLE status lookup", () => {
       }
       if (url.pathname.endsWith("/announcements")) {
         expect(url.searchParams.get("includeExpired")).toBe("false");
-        expect(url.searchParams.get("fields")).toBe("id,courseId,title,body,created");
+        expect(url.searchParams.get("fields")).toBe("id,title,body,created");
         return cleList([]);
       }
       if (url.pathname.endsWith("/gradebook/columns")) {
@@ -1925,11 +1925,16 @@ describe("CLE status lookup", () => {
       if (url.pathname.endsWith("/gradebook/grades")) {
         expect(url.searchParams.get("userId")).toBe(userId);
         expect(url.searchParams.get("includeNoGradeItems")).toBe("true");
-        expect(url.searchParams.get("fields")).toContain("canStudentViewGradeResults");
+        expect(url.searchParams.get("fields")).toBe([
+          "userId", "columnId", "submissionStatus.status", "canStudentViewGradeResults", "isExempt", "displayGrade.score",
+          "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible",
+          "column.groupContent", "column.anonymousGrading", "column.permanentAnonymous",
+          "lastAttempt.id", "lastAttempt.userId", "lastAttempt.status", "lastAttempt.creationDate", "lastAttempt.attemptDate", "lastAttempt.modifiedDate",
+        ].join(","));
         return options.student ?? cleResponse({}, 404);
       }
       if (url.pathname.endsWith("/gradebook/users/me")) {
-        expect(url.searchParams.get("fields")).toBe("columnId,userId,score,displayGrade.score,exempt,status");
+        expect(url.searchParams.get("fields")).toBe("columnId,userId,score,displayGrade.score,exempt");
         return options.bulk ?? cleResponse({}, 404);
       }
       const [, id, operation] = url.pathname.match(/\/columns\/([^/]+)\/(attempts|users\/me)$/) || [];
@@ -1962,7 +1967,7 @@ describe("CLE status lookup", () => {
       }
       if (url.pathname.endsWith("/announcements")) {
         expect(url.searchParams.get("includeExpired")).toBe("false");
-        expect(url.searchParams.get("fields")).toBe("id,courseId,title,body,created");
+        expect(url.searchParams.get("fields")).toBe("id,title,body,created");
         return cleList([]);
       }
       if (url.pathname.endsWith("/attempts")) return cleList([{ status: "InProgress" }]);
@@ -2075,6 +2080,31 @@ describe("CLE status lookup", () => {
     ]);
   });
 
+  it.each([
+    ["UNOPENED", "未着手"],
+    ["NO_STATUS", "一時保存"],
+  ])("accepts %s with an omitted user and null grade, and skips an untitled column", async (state, status) => {
+    stubLocalStorage();
+    const courseId = `student-synthesized-${state}`;
+    const changes = { userId: undefined, displayGrade: null, lastAttempt: null, submissionStatus: { status: state } };
+    const untitled = studentRow("untitled", changes);
+    const { paths, run } = stubGrades({
+      courseId, ids: ["fallback-column"],
+      student: cleList([
+        studentRow("titled", changes),
+        { ...untitled, column: { ...untitled.column, columnName: "" } },
+      ]),
+      attempts: () => cleList([{ status: "InProgress" }]),
+    });
+    const result = await run();
+
+    expect(result.tasks).toEqual([expect.objectContaining({ id: "titled", status })]);
+    expect(paths.filter((path) => path.includes("/gradebook/"))).toEqual([
+      `/learn/api/v1/courses/${courseId}/gradebook/grades`,
+      ...(state === "NO_STATUS" ? [`/learn/api/public/v2/courses/${courseId}/gradebook/columns/titled/attempts`] : []),
+    ]);
+  });
+
   it("confirms scores in the public list when visibility is withheld", async () => {
     stubLocalStorage();
     const { paths, run } = stubGrades({
@@ -2141,6 +2171,22 @@ describe("CLE status lookup", () => {
     expect(paths.some((path) => path.endsWith("/gradebook/users/me"))).toBe(true);
     expect(paths.filter((path) => path.endsWith("/attempts"))).toEqual([
       "/learn/api/public/v2/courses/student-synthetic-course/gradebook/columns/contradiction/attempts",
+    ]);
+  });
+
+  it("confirms a single synthetic unopened task with the course public grade list", async () => {
+    stubLocalStorage();
+    const courseId = "student-single-synthetic-course";
+    const { paths, run } = stubGrades({
+      courseId, ids: ["unopened"], student: cleList([unopened("unopened")]), bulk: cleList([]),
+    });
+    const result = await run(undefined, false);
+
+    expect(result.tasks).toEqual([expect.objectContaining({ id: "unopened", status: "未着手" })]);
+    expect(result.taskStatusPendingCount).toBe(0);
+    expect(paths.filter((path) => path.includes("/gradebook/"))).toEqual([
+      `/learn/api/v1/courses/${courseId}/gradebook/grades`,
+      `/learn/api/public/v2/courses/${courseId}/gradebook/users/me`,
     ]);
   });
 

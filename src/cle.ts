@@ -2136,23 +2136,25 @@ type CourseGradeEvidence = {
 
 const STUDENT_GRADE_FIELDS = [
   "userId", "columnId", "submissionStatus.status", "canStudentViewGradeResults", "isExempt", "displayGrade.score",
-  "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible", "column.externalGrade",
+  "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible",
   "column.groupContent", "column.anonymousGrading", "column.permanentAnonymous",
   "lastAttempt.id", "lastAttempt.userId", "lastAttempt.status", "lastAttempt.creationDate", "lastAttempt.attemptDate", "lastAttempt.modifiedDate",
 ].join(",");
-const BULK_GRADE_FIELDS = "columnId,userId,score,displayGrade.score,exempt,status";
+const BULK_GRADE_FIELDS = "columnId,userId,score,displayGrade.score,exempt";
 const STUDENT_GRADES_UNSUPPORTED_TTL_MS = 6 * HOUR_MS;
 const unsupportedStudentGradesUntil = new Map<string, number>();
 const unsupportedBulkGrades = new Set<string>();
 
 function parseStudentGrade(row: JsonRecord, course: CleCourse, userId: string): StudentGrade {
   const column = asRecord(row.column);
+  const columnId = asString(row.columnId);
   const last = asRecord(row.lastAttempt);
   const state = asString(asRecord(row.submissionStatus).status);
-  const unopened = state === "UNOPENED" && row.lastAttempt == null;
-  const synthesized = (unopened || state === "NO_STATUS" && row.lastAttempt == null) &&
-    row.userId === undefined && row.displayGrade === undefined && !isYes(row.isExempt);
-  if ((!synthesized && row.userId !== userId) || row.columnId !== column.id || typeof column.visible !== "boolean") {
+  const noAttempt = row.lastAttempt === undefined || row.lastAttempt === null;
+  const synthesized = (state === "UNOPENED" || state === "NO_STATUS") && noAttempt;
+  const unopened = state === "UNOPENED" && noAttempt;
+  const rowUserId = row.userId === undefined && synthesized ? userId : asString(row.userId);
+  if (!columnId || !rowUserId || rowUserId !== userId || asString(column.id) !== columnId || typeof column.visible !== "boolean") {
     throw new Error("CLEの学生用成績を本人の課題と照合できませんでした。");
   }
   const display = asRecord(row.displayGrade);
@@ -2161,11 +2163,14 @@ function parseStudentGrade(row: JsonRecord, course: CleCourse, userId: string): 
   const grade = visible && (row.displayGrade === null || display.score === null || score !== null)
     ? { score, exempt: isYes(row.isExempt) }
     : undefined;
-  const result: StudentGrade = { grade, synthetic: synthesized && unopened };
+  const result: StudentGrade = {
+    grade,
+    synthetic: row.displayGrade === undefined && row.userId === undefined && unopened && !isYes(row.isExempt),
+  };
   if (!column.visible || !asString(column.contentId) || asBoolean(column.externalGrade)) return result;
   const title = asString(column.columnName);
-  if (!title) throw new Error("CLEの学生用成績に課題名がありません。");
-  result.task = gradebookTask(course, asString(column.id), title, asString(column.dueDate) || null, finiteNumber(column.possible));
+  if (!title) return result;
+  result.task = gradebookTask(course, columnId, title, asString(column.dueDate) || null, finiteNumber(column.possible));
   if (isYes(row.isExempt) ||
     [column.groupContent, column.anonymousGrading, column.permanentAnonymous].some((flag) => flag !== false)) {
     return result;
@@ -2251,7 +2256,8 @@ async function fetchCourseGradeEvidence(
   if (evidence.error) return evidence;
   if (evidence.studentScoresComplete && tasks.every((task) => evidence.student?.has(task.id))) return evidence;
   // Check public scores when the student response cannot confirm the projection or misses calendar tasks.
-  if (tasks.length < 2 || unsupportedBulkGrades.has(courseId)) return evidence;
+  if (unsupportedBulkGrades.has(courseId) ||
+    (tasks.length < 2 && !tasks.some((task) => evidence.student?.get(task.id)?.synthetic))) return evidence;
   const coursePath = `/courses/${encodeURIComponent(courseId)}/gradebook`;
   try {
     const params = new URLSearchParams({ limit: String(MATERIALS_PAGE_SIZE), fields: BULK_GRADE_FIELDS });
@@ -3210,7 +3216,7 @@ async function fetchAnnouncements(
   const params = new URLSearchParams({
     limit: String(MATERIALS_PAGE_SIZE),
     includeExpired: "false",
-    fields: "id,courseId,title,body,created",
+    fields: "id,title,body,created",
   });
   const items = await fetchAllResults(
     `${API_ORIGIN}/public/v1/courses/${encodeURIComponent(course.courseId)}/announcements?${params}`,
