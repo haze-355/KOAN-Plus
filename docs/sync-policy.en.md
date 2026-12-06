@@ -41,8 +41,12 @@ expensive synchronization tasks.
   Assignment status enrichment uses status-aware intervals because it costs
   additional per-assignment requests.
 - CLE assignment status enrichment prioritizes nearby unfinished assignments.
-  When student-specific or course-wide gradebook data is available, it reduces
-  per-assignment requests. These reads use GET only.
+  When the student gradebook is available, the same course response supplies
+  the assignment list and helps verify statuses. Each refresh checks bulk
+  gradebook evidence for up to 12 courses and updates every eligible assignment
+  it can verify from those results. Individual checks such as attempt history
+  are limited to six assignments on normal refreshes and 12 on forced refreshes.
+  These reads use GET only.
   Normal refreshes inspect assignments due between 30 days ago and 14 days
   ahead, plus assignments without a due date. Submitted work remains eligible
   outside this window so posted grades can be detected. Graded,
@@ -50,8 +54,8 @@ expensive synchronization tasks.
   24 hours respectively. The cache is not marked complete while eligible
   assignment statuses remain unchecked.
 - CLE announcements are fetched progressively for currently enrolled courses.
-  The selected and recently used courses are prioritized, with at most four
-  courses fetched per refresh and a separate two-hour cache per course.
+  The selected and recently used courses are prioritized, with up to 12 courses
+  per refresh and a separate two-hour cache per course.
   Remaining courses continue on later refreshes.
 - Bulletin snapshots use a six-hour cache for automatic and manual updates. The
   first run builds the snapshot; later runs stop paging per genre after two

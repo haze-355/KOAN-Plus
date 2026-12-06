@@ -1876,7 +1876,7 @@ describe("CLE status lookup", () => {
       canStudentViewGradeResults: true,
       displayGrade: { score: 0 },
       isExempt: false,
-      column: { id, contentId: `content-${id}`, visible: true, groupContent: false, anonymousGrading: false, permanentAnonymous: false },
+      column: { id, columnName: `課題 ${id}`, contentId: `content-${id}`, visible: true, groupContent: false, anonymousGrading: false, permanentAnonymous: false },
       lastAttempt: { id: `attempt-${id}`, userId, status: "Completed", attemptDate: "2026-12-01T10:00:00Z" },
       ...changes,
     };
@@ -1893,6 +1893,7 @@ describe("CLE status lookup", () => {
     courseId: string;
     ids: string[];
     student?: ReturnType<typeof cleResponse>;
+    columns?: ReturnType<typeof cleResponse>;
     bulk?: ReturnType<typeof cleResponse>;
     column?: (id: string) => ReturnType<typeof cleResponse>;
     attempts?: (id: string) => ReturnType<typeof cleResponse>;
@@ -1919,7 +1920,7 @@ describe("CLE status lookup", () => {
         return cleList([]);
       }
       if (url.pathname.endsWith("/gradebook/columns")) {
-        return cleList(options.ids.map((id) => ({ id, name: `課題 ${id}`, contentId: `content-${id}` })));
+        return options.columns ?? cleList(options.ids.map((id) => ({ id, name: `課題 ${id}`, contentId: `content-${id}` })));
       }
       if (url.pathname.endsWith("/gradebook/grades")) {
         expect(url.searchParams.get("userId")).toBe(userId);
@@ -1942,6 +1943,121 @@ describe("CLE status lookup", () => {
     return { paths, run: (previous?: CleData, force = true) => refreshCle(previous, 1, undefined, force, { activeCourses: [active] }) };
   }
 
+  function stubGradebookCourses(courseCount: number, rows: (index: number) => unknown[]) {
+    const memberships = Array.from({ length: courseCount }, (_, index) => ({
+      courseId: `gradebook-course-${String(index).padStart(2, "0")}`,
+      userId,
+      course: { courseId: `2026-01-${640000 + index}-TEST`, name: `架空科目 ${index}` },
+    }));
+    const activeCourses = memberships.map(({ course }, index) => ({ code: String(640000 + index), title: course.name, year: "2026" }));
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.endsWith("/users/me/courses")) return cleList(memberships);
+      if (url.pathname.endsWith("/gradebook/grades")) {
+        expect(url.searchParams.get("userId")).toBe(userId);
+        expect(url.searchParams.get("includeNoGradeItems")).toBe("true");
+        expect(url.searchParams.get("expand")).toBe("lastAttempt,submissionStatus,column,canStudentViewGradeResults");
+        expect(url.searchParams.get("limit")).toBe("100");
+        const index = memberships.findIndex(({ courseId }) => url.pathname.includes(`/courses/${courseId}/`));
+        return cleList(rows(index));
+      }
+      if (url.pathname.endsWith("/announcements")) {
+        expect(url.searchParams.get("includeExpired")).toBe("false");
+        expect(url.searchParams.get("fields")).toBe("id,courseId,title,body,created");
+        return cleList([]);
+      }
+      if (url.pathname.endsWith("/attempts")) return cleList([{ status: "InProgress" }]);
+      return cleList([]);
+    });
+    return {
+      memberships,
+      paths: () => sendMessage.mock.calls.map(([message]) => new URL(message.request.url).pathname),
+      run: (previous?: CleData, force = false) => refreshCle(previous, 1, undefined, force, { activeCourses }),
+    };
+  }
+
+  it("discovers and verifies all 25 assignments in seven courses on the first refresh", async () => {
+    stubLocalStorage();
+    const firstDue = Date.now() + 60 * 60 * 1000;
+    const { memberships, paths, run } = stubGradebookCourses(7, (courseIndex) => {
+      const graded = studentRow(`graded-${courseIndex}`);
+      const dueAt = new Date(firstDue + courseIndex * 60_000).toISOString();
+      return [
+        { ...graded, column: { ...graded.column, dueDate: dueAt, possible: 10 } },
+        unopened(`undated-${courseIndex}-a`),
+        unopened(`undated-${courseIndex}-b`),
+        ...(courseIndex < 4 ? [unopened(`undated-${courseIndex}-c`)] : []),
+        studentRow("total", { column: { ...studentRow("total").column, externalGrade: true } }),
+        studentRow("hidden", { column: { ...studentRow("hidden").column, visible: false } }),
+      ];
+    });
+    const result = await run();
+
+    expect(result.tasks).toHaveLength(25);
+    expect(result.tasks[0]).toMatchObject({ id: "graded-0", title: "課題 graded-0", dueAt: new Date(firstDue).toISOString(), score: 0, possibleScore: 10 });
+    expect(result.tasks.filter(({ status, dueAt }) => status === "未着手" && dueAt === null)).toHaveLength(18);
+    expect(result.tasks.filter(({ status }) => status === "採点済み")).toHaveLength(7);
+    expect(result).toMatchObject({ taskStatusPendingCount: 0, announcementsPendingCount: 0, warnings: [] });
+    expect(paths().filter((path) => path.includes("/gradebook/")).sort()).toEqual(
+      memberships.map(({ courseId }) => `/learn/api/v1/courses/${courseId}/gradebook/grades`),
+    );
+    expect(paths().filter((path) => path.endsWith("/announcements"))).toHaveLength(7);
+    expect(paths()).toHaveLength(17);
+  });
+
+  it.each([[6, false], [12, true]] as const)("caps individual attempts at %i when force is %s", async (limit, force) => {
+    stubLocalStorage();
+    const { paths, run } = stubGradebookCourses(3, (courseIndex) => [
+      studentRow(`graded-${courseIndex}`),
+      unopened(`unopened-${courseIndex}`),
+      ...Array.from({ length: 5 }, (_, index) => {
+        const row = studentRow(`fallback-${courseIndex}-${index}`);
+        return {
+          ...row,
+          displayGrade: null,
+          submissionStatus: { status: index % 2 ? "DRAFT" : "NEEDS_GRADING" },
+          column: { ...row.column, groupContent: index === 0 },
+        };
+      }),
+    ]);
+    const result = await run(undefined, force);
+    const attemptPaths = (reads: string[]) => reads.filter((path) => path.endsWith("/attempts"));
+    const firstReads = paths();
+    const firstAttempts = attemptPaths(firstReads);
+
+    expect(result.taskStatusPendingCount).toBe(15 - limit);
+    expect(result.tasks.filter(({ status }) => status === "一時保存")).toHaveLength(limit);
+    expect(result.tasks.filter(({ status }) => status === "採点済み")).toHaveLength(3);
+    expect(result.tasks.filter(({ status }) => status === "未着手")).toHaveLength(3);
+    expect(firstReads.filter((path) => path.endsWith("/gradebook/grades"))).toHaveLength(3);
+    expect(firstReads.filter((path) => path.includes("/gradebook/") && !path.endsWith("/gradebook/grades"))).toEqual(firstAttempts);
+    expect(firstAttempts).toHaveLength(limit);
+
+    if (force) {
+      expect(result.taskStatusCursor).toBe(12);
+      const next = await run(result, true);
+      const nextAttempts = attemptPaths(paths().slice(firstReads.length));
+      expect(nextAttempts).toHaveLength(12);
+      expect(new Set([...firstAttempts, ...nextAttempts]).size).toBe(15);
+      expect(next.taskStatusCursor).toBe(9);
+    }
+  });
+
+  it("fetches announcements for at most 12 courses and resumes the remaining courses", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGradebookCourses(14, () => []);
+    const first = await run();
+    const firstReads = paths();
+    const announcementPaths = (reads: string[]) => reads.filter((path) => path.endsWith("/announcements"));
+    expect(first.announcementsPendingCount).toBe(2);
+    expect(announcementPaths(firstReads)).toHaveLength(12);
+
+    const next = await run(first, true);
+    expect(next.announcementsPendingCount).toBe(0);
+    const remaining = announcementPaths(paths().slice(firstReads.length));
+    expect(remaining).toHaveLength(2);
+    expect(new Set([...announcementPaths(firstReads), ...remaining]).size).toBe(14);
+  });
+
   it("uses one student gradebook GET for verified graded and unopened tasks", async () => {
     stubLocalStorage();
     const { paths, run } = stubGrades({
@@ -1954,7 +2070,7 @@ describe("CLE status lookup", () => {
       expect.objectContaining({ id: "unopened", status: "未着手", dueAt: null }),
     ]));
     expect(result.courses[0].userId).toBe(userId);
-    expect(paths.filter((path) => /\/gradebook\/(?:grades|users|columns\/)/.test(path))).toEqual([
+    expect(paths.filter((path) => path.includes("/gradebook/"))).toEqual([
       "/learn/api/v1/courses/student-shortcut-course/gradebook/grades",
     ]);
   });
@@ -1983,12 +2099,32 @@ describe("CLE status lookup", () => {
       courseId: "explicit-null-grade-course", ids: ["unopened"],
       student: cleList([studentRow("unopened", {
         submissionStatus: { status: "UNOPENED" }, lastAttempt: null,
-        canStudentViewGradeResults: undefined, displayGrade: { score: null },
+        canStudentViewGradeResults: true, displayGrade: { score: null },
       })]),
     });
     const result = await run();
     expect(result.tasks[0].status).toBe("未着手");
     expect(paths.some((path) => /\/columns\/unopened\//.test(path))).toBe(false);
+  });
+
+  it.each([null, { score: null }])("checks public grades when an unopened row has no visibility permission (%j)", async (displayGrade) => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "private-null-grade-course", ids: ["unopened"],
+      student: cleList([studentRow("unopened", {
+        submissionStatus: { status: "UNOPENED" }, lastAttempt: null,
+        canStudentViewGradeResults: undefined, displayGrade,
+      })]),
+      column: () => cleResponse({ score: 4 }),
+      attempts: () => cleList([{ status: "Completed" }]),
+    });
+    const result = await run();
+    expect(result.tasks[0]).toMatchObject({ status: "採点済み", score: 4 });
+    expect(paths.filter((path) => path.includes("/gradebook/"))).toEqual([
+      "/learn/api/v1/courses/private-null-grade-course/gradebook/grades",
+      "/learn/api/public/v2/courses/private-null-grade-course/gradebook/columns/unopened/users/me",
+      "/learn/api/public/v2/courses/private-null-grade-course/gradebook/columns/unopened/attempts",
+    ]);
   });
 
   it("verifies synthetic-only grades through public grades and checks contradictory scores", async () => {
@@ -2046,6 +2182,7 @@ describe("CLE status lookup", () => {
     expect(result.tasks.map((task) => task.status)).toEqual(["一時保存", "一時保存"]);
     const studentReads = () => paths.filter((path) => path.endsWith("/gradebook/grades"));
     expect(studentReads()).toHaveLength(1);
+    expect(paths.filter((path) => path.endsWith("/gradebook/columns"))).toHaveLength(1);
     const expires = Date.now() + 6 * 60 * 60 * 1000;
     vi.setSystemTime(expires - 1);
     await run(result);
@@ -2055,6 +2192,42 @@ describe("CLE status lookup", () => {
     expect(studentReads()).toHaveLength(2);
     expect(paths.filter((path) => path.endsWith("/gradebook/users/me"))).toHaveLength(3);
     expect(paths.filter((path) => /\/columns\/.*\/users\/me$/.test(path))).toHaveLength(0);
+  });
+
+  it.each(["missing userId", "invalid student row"])("discovers tasks from public columns with %s", async (reason) => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: `public-columns-${reason.split(" ")[0]}`, ids: ["public-undated"],
+      student: reason === "invalid student row"
+        ? cleList([studentRow("private-task", { userId: "different-student-fixture" })]) : undefined,
+    });
+    const result = await run();
+    expect(result.tasks).toEqual([expect.objectContaining({ id: "public-undated", dueAt: null, status: "未着手" })]);
+    expect(paths.filter((path) => path.endsWith("/gradebook/grades"))).toHaveLength(reason === "missing userId" ? 0 : 1);
+    expect(paths.filter((path) => path.endsWith("/gradebook/columns"))).toHaveLength(1);
+  });
+
+  it("keeps cached undated tasks when student pagination is partial and public discovery fails", async () => {
+    stubLocalStorage();
+    const courseId = "partial-gradebook-course";
+    const { paths, run } = stubGrades({
+      courseId, ids: [], columns: cleResponse({}, 404),
+      student: cleResponse({
+        results: [studentRow("partial-row")],
+        paging: { nextPage: `/learn/api/v1/courses/${courseId}/gradebook/grades?offset=100` },
+      }),
+    });
+    const cached: CleTask = {
+      id: "cached-task", courseId, courseName: active.title, title: "保存済みの架空課題",
+      dueAt: null, status: "採点済み", score: 7, statusUpdatedAt: new Date().toISOString(),
+    };
+    const result = await run({ ...EMPTY_CLE_DATA, tasks: [cached] }, false);
+
+    expect(result.tasks).toEqual([cached]);
+    expect(result.tasksUpdatedAt).toBeNull();
+    expect(result.warnings).toContain("課題を取得できない科目が1件あります");
+    expect(paths.filter((path) => path.endsWith("/gradebook/grades"))).toHaveLength(2);
+    expect(paths.filter((path) => path.endsWith("/gradebook/columns"))).toHaveLength(1);
   });
 
   it("falls back per column and remembers forbidden public bulk grades", async () => {

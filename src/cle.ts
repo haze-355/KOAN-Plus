@@ -24,9 +24,10 @@ const TASK_STATUS_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const TASK_STATUS_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 const NORMAL_STATUS_TASK_LIMIT = 6;
 const FORCED_STATUS_TASK_LIMIT = 12;
+const MAX_STATUS_COURSES_PER_REFRESH = 12;
 const GRADED_STATUS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
-const MAX_ANNOUNCEMENT_COURSES_PER_REFRESH = 4;
+const MAX_ANNOUNCEMENT_COURSES_PER_REFRESH = 12;
 // Material lists are intentionally kept usable for longer than the dashboard
 // summary. Opening a course should be cache-first; an explicit "再取得" is
 // available when the user needs to verify the latest list immediately.
@@ -2120,6 +2121,7 @@ type TaskStatusFetchResult = {
 };
 
 type StudentGrade = {
+  task?: CleTask;
   grade?: JsonRecord;
   synthetic: boolean;
   shortcut?: "graded" | "unopened";
@@ -2129,11 +2131,12 @@ type CourseGradeEvidence = {
   student?: Map<string, StudentGrade>;
   bulk?: Map<string, JsonRecord | undefined>;
   studentScoresComplete?: boolean;
+  error?: unknown;
 };
 
 const STUDENT_GRADE_FIELDS = [
   "userId", "columnId", "submissionStatus.status", "canStudentViewGradeResults", "isExempt", "displayGrade.score",
-  "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible",
+  "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible", "column.externalGrade",
   "column.groupContent", "column.anonymousGrading", "column.permanentAnonymous",
   "lastAttempt.id", "lastAttempt.userId", "lastAttempt.status", "lastAttempt.creationDate", "lastAttempt.attemptDate", "lastAttempt.modifiedDate",
 ].join(",");
@@ -2142,7 +2145,7 @@ const STUDENT_GRADES_UNSUPPORTED_TTL_MS = 6 * HOUR_MS;
 const unsupportedStudentGradesUntil = new Map<string, number>();
 const unsupportedBulkGrades = new Set<string>();
 
-function parseStudentGrade(row: JsonRecord, userId: string): StudentGrade {
+function parseStudentGrade(row: JsonRecord, course: CleCourse, userId: string): StudentGrade {
   const column = asRecord(row.column);
   const last = asRecord(row.lastAttempt);
   const state = asString(asRecord(row.submissionStatus).status);
@@ -2155,11 +2158,15 @@ function parseStudentGrade(row: JsonRecord, userId: string): StudentGrade {
   const display = asRecord(row.displayGrade);
   const score = finiteNumber(display.score);
   const visible = row.canStudentViewGradeResults === true;
-  const grade = row.displayGrade === null || display.score === null || (visible && score !== null)
+  const grade = visible && (row.displayGrade === null || display.score === null || score !== null)
     ? { score, exempt: isYes(row.isExempt) }
     : undefined;
   const result: StudentGrade = { grade, synthetic: synthesized && unopened };
-  if (!column.visible || !asString(column.contentId) || isYes(row.isExempt) ||
+  if (!column.visible || !asString(column.contentId) || asBoolean(column.externalGrade)) return result;
+  const title = asString(column.columnName);
+  if (!title) throw new Error("CLEの学生用成績に課題名がありません。");
+  result.task = gradebookTask(course, asString(column.id), title, asString(column.dueDate) || null, finiteNumber(column.possible));
+  if (isYes(row.isExempt) ||
     [column.groupContent, column.anonymousGrading, column.permanentAnonymous].some((flag) => flag !== false)) {
     return result;
   }
@@ -2197,46 +2204,60 @@ function shouldStopOptionalReads(error: unknown) {
     (error instanceof CleRequestError && (error.status === 429 || error.status >= 500));
 }
 
-async function fetchCourseGradeEvidence(
-  courseId: string,
-  tasks: CleTask[],
-  userId: string | undefined,
+async function fetchStudentGradeEvidence(
+  course: CleCourse,
   tabId?: number,
   context?: CleRefreshContext,
 ): Promise<CourseGradeEvidence> {
-  const evidence: CourseGradeEvidence = {};
+  const { courseId, userId } = course;
+  if (!userId) return {};
   const coursePath = `/courses/${encodeURIComponent(courseId)}/gradebook`;
-  const studentKey = `${coursePath}?${new URLSearchParams({ userId: userId || "" })}`;
-  if (userId && (unsupportedStudentGradesUntil.get(studentKey) || 0) <= Date.now()) {
-    unsupportedStudentGradesUntil.delete(studentKey);
-    try {
-      const params = new URLSearchParams({
-        userId,
-        includeNoGradeItems: "true",
-        expand: "lastAttempt,submissionStatus,column,canStudentViewGradeResults",
-        limit: String(MATERIALS_PAGE_SIZE),
-        fields: STUDENT_GRADE_FIELDS,
-      });
-      const rows = await fetchAllResults(`${API_ORIGIN}/v1${coursePath}/grades?${params}`, tabId,
-        "CLEの学生用成績", context, { strict: true });
-      evidence.student = indexGradeRows(rows, (row) => parseStudentGrade(row, userId));
-      const grades = [...evidence.student.values()];
-      evidence.studentScoresComplete = grades.some((row) => row.grade) &&
-        grades.every((row) => row.synthetic || row.grade) && tasks.every((task) => evidence.student!.has(task.id));
-      if (evidence.studentScoresComplete) return evidence;
-    } catch (error) {
-      if (isUnsupportedGradeEndpoint(error)) {
-        unsupportedStudentGradesUntil.set(studentKey, Date.now() + STUDENT_GRADES_UNSUPPORTED_TTL_MS);
-      }
-      if (shouldStopOptionalReads(error)) throw error;
+  const studentKey = `${coursePath}?${new URLSearchParams({ userId })}`;
+  if ((unsupportedStudentGradesUntil.get(studentKey) || 0) > Date.now()) return {};
+  unsupportedStudentGradesUntil.delete(studentKey);
+  try {
+    const params = new URLSearchParams({
+      userId,
+      includeNoGradeItems: "true",
+      expand: "lastAttempt,submissionStatus,column,canStudentViewGradeResults",
+      limit: String(MATERIALS_PAGE_SIZE),
+      fields: STUDENT_GRADE_FIELDS,
+    });
+    const rows = await fetchAllResults(`${API_ORIGIN}/v1${coursePath}/grades?${params}`, tabId,
+      "CLEの学生用成績", context, { strict: true });
+    const student = indexGradeRows(rows, (row) => parseStudentGrade(row, course, userId));
+    const grades = [...student.values()];
+    const studentScoresComplete = grades.some((row) => row.grade) &&
+      grades.every((row) => !row.task || row.synthetic || row.grade);
+    return { student, studentScoresComplete };
+  } catch (error) {
+    if (!isRestrictedEndpoint(error) && isCleAuthenticationError(error)) throw error;
+    if (isUnsupportedGradeEndpoint(error)) {
+      unsupportedStudentGradesUntil.set(studentKey, Date.now() + STUDENT_GRADES_UNSUPPORTED_TTL_MS);
     }
+    return shouldStopOptionalReads(error) ? { error } : {};
   }
+}
+
+async function fetchCourseGradeEvidence(
+  courseId: string,
+  tasks: CleTask[],
+  course: CleCourse | undefined,
+  discovered: CourseGradeEvidence | undefined,
+  tabId?: number,
+  context?: CleRefreshContext,
+): Promise<CourseGradeEvidence> {
+  const evidence = discovered ?? (course ? await fetchStudentGradeEvidence(course, tabId, context) : {});
+  if (evidence.error) return evidence;
+  if (evidence.studentScoresComplete && tasks.every((task) => evidence.student?.has(task.id))) return evidence;
+  // Check public scores when the student response cannot confirm the projection or misses calendar tasks.
   if (tasks.length < 2 || unsupportedBulkGrades.has(courseId)) return evidence;
+  const coursePath = `/courses/${encodeURIComponent(courseId)}/gradebook`;
   try {
     const params = new URLSearchParams({ limit: String(MATERIALS_PAGE_SIZE), fields: BULK_GRADE_FIELDS });
     const rows = await fetchAllResults(`${API_ORIGIN}/public/v2${coursePath}/users/me?${params}`, tabId,
       "CLEのコース成績", context, { strict: true });
-    let owner = userId;
+    let owner = course?.userId;
     evidence.bulk = indexGradeRows(rows, (row) => {
       if (row.userId != null && (!asString(row.userId) || (owner && row.userId !== owner))) {
         throw new Error("CLEのコース成績を本人と照合できませんでした。");
@@ -2251,10 +2272,28 @@ async function fetchCourseGradeEvidence(
       return undefined;
     });
   } catch (error) {
-    if (shouldStopOptionalReads(error)) throw error;
+    if (!isRestrictedEndpoint(error) && isCleAuthenticationError(error)) throw error;
+    if (shouldStopOptionalReads(error)) return { ...evidence, error };
     if (isUnsupportedGradeEndpoint(error)) unsupportedBulkGrades.add(courseId);
   }
   return evidence;
+}
+
+function taskGradeFromCourse(task: CleTask, course: CourseGradeEvidence) {
+  const student = course.student?.get(task.id);
+  const grade = course.studentScoresComplete && student ? student.grade : course.bulk?.get(task.id) ?? student?.grade;
+  // Synthetic UNOPENED rows alone cannot confirm that CLE returned the score projection.
+  if (!grade && student?.synthetic && (course.studentScoresComplete || (course.bulk && !course.bulk.has(task.id)))) return {};
+  return grade;
+}
+
+function studentTaskStatus(task: CleTask, student: StudentGrade | undefined, grade: JsonRecord | undefined) {
+  if (!grade || isYes(grade.exempt) || isYes(grade.isExempt)) return null;
+  if (student?.shortcut === "graded") return "採点済み";
+  if (student?.shortcut === "unopened" && !positiveTaskStatus(null, grade)) {
+    return resolveTaskStatus(null, null, task.dueAt);
+  }
+  return null;
 }
 
 async function fetchTaskStatus(
@@ -2266,8 +2305,7 @@ async function fetchTaskStatus(
   const path = `${API_ORIGIN}/public/v2/courses/${encodeURIComponent(task.courseId)}/gradebook/columns/${encodeURIComponent(task.id)}`;
   const student = course.student?.get(task.id);
   const bulk = course.bulk?.get(task.id);
-  let grade = course.studentScoresComplete ? student?.grade : bulk;
-  if (!grade && student?.synthetic && (course.studentScoresComplete || (course.bulk && !course.bulk.has(task.id)))) grade = {};
+  let grade = taskGradeFromCourse(task, course);
   let gradeError: unknown;
   if (!grade) {
     try {
@@ -2285,13 +2323,8 @@ async function fetchTaskStatus(
   const finish = (status: CleTaskStatus, score: number | null): TaskStatusFetchResult => ({
     task: applyTaskStatus(task, status, score), verified: true,
   });
-  const score = finiteNumber(grade?.score);
-  if (grade && !isYes(grade.exempt) && !isYes(grade.isExempt)) {
-    if (student?.shortcut === "graded") return finish("採点済み", score);
-    if (student?.shortcut === "unopened" && score === null && !positiveTaskStatus(null, grade)) {
-      return finish(resolveTaskStatus(null, null, task.dueAt), null);
-    }
-  }
+  const shortcut = studentTaskStatus(task, student, grade);
+  if (shortcut) return finish(shortcut, finiteNumber(grade?.score));
   const requiresAttempts = Boolean(student || bulk || isYes(grade?.exempt) || isYes(grade?.isExempt));
   const gradeEvidence = resolveTaskStatusEvidence({
     attemptsResponse: null,
@@ -2324,6 +2357,24 @@ async function fetchTaskStatus(
   return { task, verified: false, error: gradeError };
 }
 
+function gradebookTask(
+  course: Pick<CleCourse, "courseId" | "name">,
+  id: string,
+  title: string,
+  dueAt: string | null,
+  possibleScore: number | null,
+): CleTask {
+  return {
+    id,
+    courseId: course.courseId,
+    courseName: course.name,
+    title,
+    dueAt,
+    status: dueAt && new Date(dueAt).getTime() < Date.now() ? "期限切れ" : "状態不明",
+    ...(possibleScore === null ? {} : { possibleScore }),
+  };
+}
+
 export function gradebookColumnsToTasks(
   course: Pick<CleCourse, "courseId" | "name">,
   columns: JsonRecord[],
@@ -2331,26 +2382,14 @@ export function gradebookColumnsToTasks(
   return columns
     .filter((item) => asString(item.contentId))
     .filter((item) => !asBoolean(item.externalGrade))
-    .map((item): CleTask => {
-      const dueAt = asString(asRecord(item.grading).due) || null;
-      const possibleScore = finiteNumber(asRecord(item.score).possible);
-      return {
-        id: asString(item.id),
-        courseId: course.courseId,
-        courseName: course.name,
-        title: asString(item.name) || asString(item.displayName),
-        dueAt,
-        status: dueAt && new Date(dueAt).getTime() < Date.now()
-          ? "期限切れ"
-          : "状態不明",
-        ...(possibleScore === null ? {} : { possibleScore }),
-      };
-    })
+    .map((item) => gradebookTask(course, asString(item.id), asString(item.name) || asString(item.displayName),
+      asString(asRecord(item.grading).due) || null, finiteNumber(asRecord(item.score).possible)))
     .filter((task) => task.id && task.courseId && task.title);
 }
 
 async function fetchGradebookTasks(
   courses: CleCourse[],
+  courseGrades: Map<string, CourseGradeEvidence>,
   tabId?: number,
   context?: CleRefreshContext,
 ) {
@@ -2362,6 +2401,16 @@ async function fetchGradebookTasks(
   await mapWithConcurrency(candidates, SYNC_CONCURRENCY, async (course) => {
     try {
       ensureRefreshTime(context);
+      const evidence = await fetchStudentGradeEvidence(course, tabId, context);
+      courseGrades.set(course.courseId, evidence);
+      if (evidence.error) throw evidence.error;
+      if (evidence.student) {
+        for (const { task } of evidence.student.values()) {
+          if (task) tasks.push(task);
+        }
+        successfulCourseIds.add(course.courseId);
+        return;
+      }
       const params = new URLSearchParams({
         limit: String(MATERIALS_PAGE_SIZE),
         fields: "id,name,displayName,externalGrade,contentId,grading.due,score.possible",
@@ -2404,6 +2453,7 @@ async function fetchTasks(
   courses: CleCourse[],
   previousTasks: CleTask[],
   scope: { restrictToCourses: boolean; coursesVerified: boolean; knownCourses: CleCourse[] },
+  courseGrades: Map<string, CourseGradeEvidence>,
   tabId?: number,
   context?: CleRefreshContext,
 ) {
@@ -2431,7 +2481,7 @@ async function fetchTasks(
         if (isCleAuthenticationError(error)) throw error;
         return { ok: false as const, value: null, retryAfterMs: retryAfterFromError(error) };
       }),
-    fetchGradebookTasks(courses, tabId, context),
+    fetchGradebookTasks(courses, courseGrades, tabId, context),
   ]);
   const activeCourseIds = new Set(courses.map((course) => course.courseId));
   const knownCourseIds = new Set(knownCourses.map((course) => course.courseId));
@@ -2530,19 +2580,15 @@ function taskStatusPriority(task: CleTask, now: number) {
   return 3 * TASK_STATUS_WINDOW_MS + Math.abs(distance);
 }
 
-export function selectTaskStatusTargets(
-  tasks: CleTask[],
-  options: {
-    force: boolean;
-    cursor?: number;
-    priorityCourseId?: string;
-    now?: number;
-  },
-) {
+type TaskStatusOptions = {
+  force: boolean;
+  cursor?: number;
+  priorityCourseId?: string;
+  now?: number;
+};
+
+function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
   const now = options.now ?? Date.now();
-  const limit = options.force
-    ? FORCED_STATUS_TASK_LIMIT
-    : NORMAL_STATUS_TASK_LIMIT;
   const candidates = tasks
     .filter((task) => {
       if (!task.dueAt) return true;
@@ -2570,61 +2616,75 @@ export function selectTaskStatusTargets(
         cachedTaskKey(left).localeCompare(cachedTaskKey(right));
     });
   const ready = options.force ? candidates : candidates.filter((task) => (task.statusNextRetryAt || 0) <= now);
-  if (!options.force || ready.length <= limit) {
+  return { candidates, ready };
+}
+
+function selectReadyTaskStatusTargets(ready: CleTask[], { force, cursor = 0 }: TaskStatusOptions) {
+  const limit = force ? FORCED_STATUS_TASK_LIMIT : NORMAL_STATUS_TASK_LIMIT;
+  if (!force || ready.length <= limit) {
     return {
       targets: ready.slice(0, limit),
-      nextCursor: options.force ? 0 : Math.max(0, options.cursor || 0),
-      candidateCount: candidates.length,
+      nextCursor: force ? 0 : Math.max(0, cursor || 0),
     };
   }
-  const start = Math.max(0, options.cursor || 0) % candidates.length;
-  const rotated = [...candidates.slice(start), ...candidates.slice(0, start)];
+  const start = Math.max(0, cursor || 0) % ready.length;
+  const rotated = [...ready.slice(start), ...ready.slice(0, start)];
   const targets = rotated.slice(0, limit);
   return {
     targets,
-    nextCursor: (start + targets.length) % candidates.length,
-    candidateCount: candidates.length,
+    nextCursor: (start + targets.length) % ready.length,
   };
+}
+
+export function selectTaskStatusTargets(tasks: CleTask[], options: TaskStatusOptions) {
+  const { candidates, ready } = taskStatusCandidates(tasks, options);
+  return { ...selectReadyTaskStatusTargets(ready, options), candidateCount: candidates.length };
 }
 
 async function refreshTaskStatuses(
   tasks: CleTask[],
   courses: CleCourse[],
+  discoveredGrades: Map<string, CourseGradeEvidence>,
   tabId?: number,
   force = false,
   cursor = 0,
   priorityCourseId = "",
   context?: CleRefreshContext,
 ) {
-  const selection = selectTaskStatusTargets(tasks, {
-    force,
-    cursor,
-    priorityCourseId,
-  });
+  const { candidates, ready } = taskStatusCandidates(tasks, { force, priorityCourseId });
   const statuses = new Map<string, CleTask>();
   const byId = new Map(courses.map((course) => [course.courseId, course]));
   const byCourse = new Map<string, CleTask[]>();
-  const gradeRequests = new Map<string, Promise<CourseGradeEvidence>>();
-  for (const task of selection.targets) {
+  for (const task of ready) {
     const group = byCourse.get(task.courseId);
     if (group) group.push(task);
     else byCourse.set(task.courseId, [task]);
   }
-  let verifiedCount = 0;
+  const courseGrades = new Map<string, CourseGradeEvidence>();
+  await mapWithConcurrency([...byCourse].slice(0, MAX_STATUS_COURSES_PER_REFRESH), SYNC_CONCURRENCY, async ([courseId, group]) => {
+    const evidence = await fetchCourseGradeEvidence(courseId, group, byId.get(courseId), discoveredGrades.get(courseId), tabId, context);
+    courseGrades.set(courseId, evidence);
+    for (const task of group) {
+      const grade = taskGradeFromCourse(task, evidence);
+      const status = studentTaskStatus(task, evidence.student?.get(task.id), grade);
+      if (status) statuses.set(cachedTaskKey(task), applyTaskStatus(task, status, finiteNumber(grade?.score)));
+    }
+  });
+
+  let verifiedCount = statuses.size;
   let failedCount = 0;
+  const unresolved = ready.filter((task) => !statuses.has(cachedTaskKey(task)));
+  const selection = selectReadyTaskStatusTargets(unresolved, { force, cursor });
   const results = await mapWithConcurrency(
     selection.targets,
     SYNC_CONCURRENCY,
     async (task): Promise<TaskStatusFetchResult> => {
       try {
         ensureRefreshTime(context);
-        let grades = gradeRequests.get(task.courseId);
-        if (!grades) {
-          grades = fetchCourseGradeEvidence(task.courseId, byCourse.get(task.courseId)!,
-            byId.get(task.courseId)?.userId, tabId, context);
-          gradeRequests.set(task.courseId, grades);
-        }
-        return await fetchTaskStatus(task, await grades, tabId, context);
+        const grades = courseGrades.get(task.courseId) ?? {};
+        const error = grades.error ?? discoveredGrades.get(task.courseId)?.error;
+        if (error) return { task, verified: false, error };
+        return await fetchTaskStatus(task, grades, tabId, context);
       } catch (error) {
         if (isCleAuthenticationError(error)) throw error;
         return { task, verified: false, error };
@@ -2650,13 +2710,10 @@ async function refreshTaskStatuses(
   return {
     tasks: tasks.map((task) => statuses.get(cachedTaskKey(task)) || task),
     nextCursor: selection.nextCursor,
-    targetCount: selection.targets.length,
+    targetCount: ready.length,
     verifiedCount,
     failedCount,
-    pendingCount: Math.max(
-      0,
-      selection.candidateCount - verifiedCount,
-    ),
+    pendingCount: Math.max(0, candidates.length - verifiedCount),
   };
 }
 
@@ -3353,6 +3410,7 @@ export async function refreshCle(
       ...result,
       resolvedCourses: resolveActiveCleCourses(result.courses, activeCourses),
     }));
+    const discoveredGrades = new Map<string, CourseGradeEvidence>();
     const tasksPromise =
       tasksFresh || (!force && !retryAvailable(CLE_TASKS_FAILURE_KEY))
         ? scopePromise.then(({ courses, coursesVerified }) => {
@@ -3374,6 +3432,7 @@ export async function refreshCle(
               resolvedCourses,
               previous?.tasks || [],
               { restrictToCourses: activeCourses.length > 0, coursesVerified, knownCourses: courses },
+              discoveredGrades,
               tabId,
               context,
             );
@@ -3485,6 +3544,7 @@ export async function refreshCle(
       refreshTaskStatuses(
         tasks,
         courses,
+        discoveredGrades,
         tabId,
         force,
         previous?.taskStatusCursor || 0,
