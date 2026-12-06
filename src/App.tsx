@@ -101,7 +101,7 @@ import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, homeCommunicationGroups, type CommunicationItem } from "./communications";
 import {
   coordinateSync, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
-  MANUAL_REFRESH_TTL_MS, startSyncAttempt, syncRetryAt, type SyncTarget,
+  MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, type SyncTarget,
 } from "./sync";
 import { useAutoSync } from "./useAutoSync";
 import { version as APP_VERSION } from "../package.json";
@@ -443,10 +443,38 @@ type DashboardSources = { koan: boolean; cle: boolean };
 type KoanLogin = Awaited<ReturnType<typeof ensureKoanLogin>>;
 type DashboardSource = keyof DashboardSources;
 type DashboardFailure = { count: number; failedAt: number };
+type DashboardFailures = Partial<Record<DashboardSource, DashboardFailure>>;
+type DashboardResult = Partial<Record<DashboardSource, boolean>>;
+const DASHBOARD_SOURCES = ["koan", "cle"] as const;
+const CLE_WAITING_FOR_KOAN = "KOANログイン完了後に更新します";
 
-function isLoginCancelled(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  return /キャンセル|認証画面が閉じられた/.test(message);
+function readDashboardSyncState() {
+  try {
+    const state: unknown = JSON.parse(localStorage.getItem(SYNC_STATE_KEY) ?? "{}");
+    return isRecord(state) ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDashboardFailures(state: Record<string, unknown> | null): DashboardFailures | null {
+  if (!isRecord(state?.dashboardSources)) return null;
+  const failures: DashboardFailures = {};
+  for (const source of DASHBOARD_SOURCES) {
+    const value = state.dashboardSources[source];
+    if (isRecord(value) && typeof value.count === "number" && Number.isSafeInteger(value.count) &&
+      value.count > 0 && typeof value.failedAt === "number" && Number.isFinite(value.failedAt)) {
+      failures[source] = { count: value.count, failedAt: value.failedAt };
+    }
+  }
+  return failures;
+}
+
+function failedDashboardSources(sources: DashboardSources): DashboardResult {
+  return {
+    koan: sources.koan ? false : undefined,
+    cle: sources.cle ? false : undefined,
+  };
 }
 
 function App({ initialView = "dashboard" }: { initialView?: AppView }) {
@@ -515,7 +543,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const [gradesLoading, setGradesLoading] = useState(false);
   const [gradesStatus, setGradesStatus] = useState("");
   const updateLock = useRef(false);
-  const dashboardFailures = useRef<Partial<Record<DashboardSource, DashboardFailure>>>({});
+  const dashboardFailureFallback = useRef<DashboardFailures | null>(null);
   const authCheckLock = useRef(false);
   const snapshotLock = useRef(false);
   const gradesLock = useRef(false);
@@ -615,20 +643,25 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const updateCle = useCallback(async (
     refreshRecent: boolean,
     activeCoursesTask: Promise<CourseRegistration[]>,
-    authTask: Promise<Awaited<ReturnType<typeof ensureCleLogin>> | null>,
+    koanAuthBeforeCle: Promise<KoanLogin> | undefined,
   ) => {
     setCleLoading(true);
-    setCleStatus("ログイン状態を確認しています");
+    setCleStatus(koanAuthBeforeCle ? CLE_WAITING_FOR_KOAN : "ログイン状態を確認しています");
     try {
       const cleData = cleDataRef.current;
+      if (koanAuthBeforeCle) {
+        try {
+          await koanAuthBeforeCle;
+        } catch {
+          setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました");
+          return undefined;
+        }
+        setCleStatus("ログイン状態を確認しています");
+      }
       const [auth, activeCourses] = await Promise.all([
-        authTask,
+        ensureCleLogin(),
         activeCoursesTask,
       ]);
-      if (!auth) {
-        setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました");
-        return undefined;
-      }
       if (auth.loginStarted) setCleStatus("自動ログイン完了 / データを取得しています");
       else setCleStatus("データを取得しています");
       let next;
@@ -714,36 +747,16 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         ? Promise.resolve(cachedKoan.courses)
         : koanTask.then((refreshed) => refreshed?.courses ?? cachedKoan.courses);
 
-      const authenticateCle = async () => {
-        if (sequentialLogin && koanAuth) {
-          setCleStatus("KOANログイン完了後に更新します");
-          try {
-            await koanAuth;
-          } catch (error) {
-            if (isLoginCancelled(error)) return null;
-          }
-        }
-        return ensureCleLogin();
-      };
-
       const [koan, cle] = await Promise.all([
         koanTask,
-        sources.cle ? updateCle(refreshRecent, activeCoursesTask, authenticateCle()) : undefined,
+        sources.cle ? updateCle(refreshRecent, activeCoursesTask, sequentialLogin ? koanAuth : undefined) : undefined,
       ]);
-      const koanSucceeded = Boolean(koan && !koan.warnings?.length);
-      const recordSourceResult = (source: DashboardSource, succeeded: boolean) => {
-        const failures = dashboardFailures.current;
-        if (succeeded) delete failures[source];
-        else failures[source] = { count: (failures[source]?.count ?? 0) + 1, failedAt: Date.now() };
-      };
-      if (sources.koan) recordSourceResult("koan", koanSucceeded);
-      if (cle !== undefined) recordSourceResult("cle", cle);
-      return (!sources.koan || koanSucceeded) && (!sources.cle || cle === true);
+      return { koan: sources.koan ? Boolean(koan && !koan.warnings?.length) : undefined, cle };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (sources.koan) setStatus(message);
       if (sources.cle) setCleStatus(message);
-      return false;
+      return failedDashboardSources(sources);
     } finally {
       updateLock.current = false;
     }
@@ -801,7 +814,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       const message = error instanceof Error ? error.message : String(error);
       if (sources.koan) setStatus(`ログイン状態を確認できませんでした: ${message}`);
       if (sources.cle) setCleStatus(`ログイン状態を確認できませんでした: ${message}`);
-      return;
+      return failedDashboardSources(sources);
     } finally {
       authCheckLock.current = false;
       setAuthChecking(false);
@@ -942,6 +955,26 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       dataRef.current.snapshotComplete === false || !isSyncFresh(dataRef.current.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
   }, []);
 
+  const recordDashboardResult = useCallback((result: DashboardResult) => {
+    const state = readDashboardSyncState();
+    const failures = { ...(dashboardFailureFallback.current ?? readDashboardFailures(state)) };
+    const failedAt = Date.now();
+    for (const source of DASHBOARD_SOURCES) {
+      if (result[source] === true) delete failures[source];
+      if (result[source] === false) {
+        failures[source] = { count: Math.min((failures[source]?.count ?? 0) + 1, 6), failedAt };
+      }
+    }
+    // The coordinator lock covers this write and the shared attempt update.
+    // Keep both in the same storage record so cache cleanup clears both.
+    dashboardFailureFallback.current = failures;
+    if (!state) return;
+    try {
+      localStorage.setItem(SYNC_STATE_KEY, JSON.stringify({ ...state, dashboardSources: failures }));
+      dashboardFailureFallback.current = null;
+    } catch { /* Keep enforcing backoff in the current tab if storage is unavailable. */ }
+  }, []);
+
   const requestSync = useCallback(async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
     if (manual) requestedSyncs.current.add(target);
     const feedback = (message: string) => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
@@ -959,25 +992,34 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       }
       const now = Date.now();
       const explicitRetry = manual && !scheduled;
-      const recoveryUpgrade = target === "dashboard" && needsMessageRecoveryUpgrade(cleDataRef.current);
-      const sourceReady = (source: DashboardSource, retryAt: number) => {
-        const failure = dashboardFailures.current[source];
-        const ownRetryAt = failure && !(source === "cle" && recoveryUpgrade)
-          ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
-          : 0;
-        return Math.max(retryAt, ownRetryAt) <= now;
-      };
-      const sources: DashboardSources | null = target === "dashboard" ? {
-        koan: !isKoanCacheFresh(dataRef.current, manual) && sourceReady("koan", getLightRetryAt()),
-        cle: !isCleCacheFresh(cleDataRef.current, manual) && sourceReady("cle", getCleRetryAt()),
-      } : null;
-      const retryAt = target === "dashboard"
-        // The shared scheduler guards the one-minute dashboard claim. Longer
-        // backoff belongs to each source so a failing source cannot block its peer.
-        ? (recoveryUpgrade ? 0 : syncRetryAt(target, true))
-        : Math.max(target === "grades" ? getGradesRetryAt() : getSnapshotAvailability().blockedUntil,
-          syncRetryAt(target, explicitRetry));
-      if ((sources && !sources.koan && !sources.cle) || (retryAt > now && !loginApproved)) {
+      const retryAt = syncRetryAt(target, explicitRetry);
+      let sources: DashboardSources | null = null;
+      let blocked: boolean;
+      if (target === "dashboard") {
+        const failures = dashboardFailureFallback.current ?? readDashboardFailures(readDashboardSyncState());
+        const sharedCooldown = explicitRetry ? retryAt : syncRetryAt(target, true);
+        const sourceReady = (source: DashboardSource, resourceRetryAt: number) => {
+          const failure = failures?.[source];
+          const ownRetryAt = failure
+            ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
+            : 0;
+          const recoveryUpgrade = source === "cle" && !failure && needsMessageRecoveryUpgrade(cleDataRef.current);
+          // Keep the full scheduler floor for failing sources and old records
+          // without source attribution. A healthy peer keeps the shared cooldown.
+          const sharedRetryAt = loginApproved || recoveryUpgrade ? 0
+            : failure || !failures ? retryAt : sharedCooldown;
+          return Math.max(resourceRetryAt, ownRetryAt, sharedRetryAt) <= now;
+        };
+        sources = {
+          koan: !isKoanCacheFresh(dataRef.current, manual) && sourceReady("koan", getLightRetryAt()),
+          cle: !isCleCacheFresh(cleDataRef.current, manual) && sourceReady("cle", getCleRetryAt()),
+        };
+        blocked = !sources.koan && !sources.cle;
+      } else {
+        const resourceRetryAt = target === "grades" ? getGradesRetryAt() : getSnapshotAvailability().blockedUntil;
+        blocked = Math.max(resourceRetryAt, retryAt) > now && !loginApproved;
+      }
+      if (blocked) {
         if (manual) feedback("保存済みデータを表示中 · 更新は自動で再試行します");
         return;
       }
@@ -993,9 +1035,16 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
           ? await (loginApproved ? executeUpdate(manual, sources, true) : runUpdate(manual, sources))
           : target === "reference" ? await syncSnapshot()
           : await (loginApproved ? executeGradesUpdate() : updateGrades());
-        succeeded = result === true;
         completedAttempt = result !== undefined;
-        if (manual && completedAttempt && (result === false || syncIsDue(target, target === "dashboard"))) {
+        let failed = result === false;
+        if (typeof result === "object") {
+          recordDashboardResult(result);
+          succeeded = result.koan === true || result.cle === true;
+          failed = result.koan === false || result.cle === false;
+        } else {
+          succeeded = result === true;
+        }
+        if (manual && completedAttempt && (failed || syncIsDue(target, target === "dashboard"))) {
           requestedSyncs.current.add(target);
         }
       } finally {
@@ -1015,7 +1064,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       return true;
     });
     if (!acquired && manual) feedback("別の更新が進行中です · 完了後に自動で確認します");
-  }, [adoptSharedCache, executeGradesUpdate, executeUpdate, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
+  }, [adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
 
   const update = useCallback(() => void requestSync("dashboard", true), [requestSync]);
 
@@ -1385,26 +1434,27 @@ const AnnouncementModal = memo(function AnnouncementModal({
   announcement: CleAnnouncement;
   onClose: () => void;
 }) {
-  const [sanitizedBody, setSanitizedBody] = useState<string | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
+  const [sanitization, setSanitization] = useState<{ body: string; html: string | null } | null>(null);
+  const { body } = announcement;
+  const result = sanitization?.body === body ? sanitization : null;
   useEffect(() => {
     let active = true;
     void import("dompurify").then(({ default: purifier }) => {
-      if (active) setSanitizedBody(purifier.sanitize(announcement.body));
+      if (active) setSanitization({ body, html: purifier.sanitize(body) });
     }).catch(() => {
-      if (active) setUnavailable(true);
+      if (active) setSanitization({ body, html: null });
     });
     return () => { active = false; };
-  }, [announcement.body]);
+  }, [body]);
 
   return (
     <Modal className="announcement-modal" labelledBy="announcement-modal-title" onDismiss={onClose}>
       <h3 className="modal-title" id="announcement-modal-title">{announcement.title}</h3>
       <p className="modal-meta">{courseDisplayName(announcement.courseName)} / {fmtDue(announcement.created)}</p>
-      {unavailable ? (
-        <div className="announcement-modal-body markdown-body">{announcement.body}</div>
+      {result?.html === null ? (
+        <div className="announcement-modal-body markdown-body">{body}</div>
       ) : (
-        <div className="announcement-modal-body markdown-body" dangerouslySetInnerHTML={{ __html: sanitizedBody ?? "" }} />
+        <div className="announcement-modal-body markdown-body" dangerouslySetInnerHTML={{ __html: result?.html ?? "" }} />
       )}
       <div className="modal-actions">
         <button className="modal-btn cancel" onClick={onClose} type="button">閉じる</button>
@@ -3124,7 +3174,8 @@ function SourceStatus({
             ? "stale"
             : "fresh";
   const message = loading
-    ? loaded ? "保存済みを表示中 · 最新情報を確認しています" : "初回のデータを取得しています"
+    ? status === CLE_WAITING_FOR_KOAN ? status
+      : loaded ? "保存済みを表示中 · 最新情報を確認しています" : "初回のデータを取得しています"
     : error
       ? status || "取得に失敗しました"
       : partial

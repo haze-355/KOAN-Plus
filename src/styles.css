@@ -837,11 +837,6 @@ p {
   contain-intrinsic-size: auto 74px;
 }
 
-.grades-page .record-table tbody tr {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 38px;
-}
-
 .update-group > button {
   display: inline-flex;
   align-items: center;

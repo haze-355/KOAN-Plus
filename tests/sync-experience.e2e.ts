@@ -4,7 +4,12 @@ import { GENRES } from "../src/koan";
 import { SYNC_STATE_KEY } from "../src/sync";
 
 // Only synthetic records and responses. No university session is used.
-async function setup(page: Page, options: { auto?: boolean; gradesAge?: number; noticesAge?: number; recentAge?: number; hidden?: boolean; failGrades?: boolean; emptyGrades?: boolean; holdGrades?: boolean; cleMessageWarning?: boolean; cleMessageRecovery?: boolean; cleTerminalLoop?: boolean } = {}) {
+async function setup(page: Page, options: {
+  auto?: boolean; gradesAge?: number; noticesAge?: number; recentAge?: number; hidden?: boolean;
+  failGrades?: boolean; emptyGrades?: boolean; holdGrades?: boolean; mfaEnabled?: boolean;
+  holdKoanAuth?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
+  cleMessageWarning?: boolean; cleMessageRecovery?: boolean; cleTerminalLoop?: boolean;
+} = {}) {
   await page.addInitScript(({ keys, options, versions }) => {
     const now = new Date().toISOString();
     const before = (age = 0) => new Date(Date.now() - age).toISOString();
@@ -20,7 +25,7 @@ async function setup(page: Page, options: { auto?: boolean; gradesAge?: number; 
       }));
       localStorage.setItem(keys.cle, JSON.stringify({
         courses: [], tasks: [], messages: options.cleMessageWarning ? [{ courseId: "cached-course", courseName: "保存済み連絡", unreadCount: 2 }] : [], unreadMessages: options.cleMessageWarning ? 2 : 0, updatedAt: now,
-        coursesUpdatedAt: now, tasksUpdatedAt: now, messagesUpdatedAt: options.cleMessageWarning ? before(120_000) : now, taskStatusesUpdatedAt: now,
+        coursesUpdatedAt: now, tasksUpdatedAt: now, messagesUpdatedAt: before(options.cleMessagesAge ?? (options.cleMessageWarning ? 120_000 : 0)), taskStatusesUpdatedAt: now,
         taskScopeVersion: 3, announcements: [], announcementsPendingCount: 0, warnings: [],
         messagesComplete: !options.cleMessageRecovery,
       }));
@@ -39,11 +44,18 @@ async function setup(page: Page, options: { auto?: boolean; gradesAge?: number; 
     const gradeResult = table(["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]) + table(["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]) + "<table><tr><th>修得単位数</th><td>48</td></tr></table>";
     Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: { sendMessage: async (message: any) => {
       state.syncCalls.push(message.type);
-      if (message.type === "auth-settings") return { ok: true, configured: true, enabled: state.autoSyncEnabled, mfaEnabled: true, autoSubmit: true, idHint: "fixture" };
+      if (message.type === "auth-settings") return { ok: true, configured: true, enabled: state.autoSyncEnabled, mfaEnabled: options.mfaEnabled ?? true, autoSubmit: true, idHint: "fixture" };
       if (message.type === "auth-check-login") return { ok: true, koanLoggedIn: state.loginReady, cleLoggedIn: state.loginReady };
       if (message.type === "auth-claim-dashboard-refresh") return { ok: true, allowed: true };
-      if (message.type === "auth-ensure-koan") return { ok: true, tabId: 1, portalHtml: '<div id="portal-body"></div>', portalUrl: "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main" };
-      if (message.type === "auth-ensure-cle") return { ok: true, tabId: 2 };
+      if (message.type === "auth-ensure-koan") {
+        if (options.holdKoanAuth) await new Promise((resolve) => { state.releaseKoanAuth = resolve; });
+        if (options.koanAuthError) return { ok: false, error: options.koanAuthError };
+        return { ok: true, tabId: 1, portalHtml: '<div id="portal-body"></div>', portalUrl: "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main" };
+      }
+      if (message.type === "auth-ensure-cle") {
+        if (options.cleAuthError) return { ok: false, error: options.cleAuthError };
+        return { ok: true, tabId: 2 };
+      }
       if (message.type === "koan-fetch") {
         if (state.holdGrades) await new Promise((resolve) => { state.releaseGrades = resolve; });
         if (state.failGrades) return { ok: false, error: "fixture grade unavailable" };
@@ -103,6 +115,9 @@ async function calls(page: Page, type: string) {
 }
 async function gradesCredits(page: Page) {
   return page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "{}").creditsTotal, GRADES_CACHE_KEY);
+}
+async function dashboardSyncState(page: Page) {
+  return page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "{}"), SYNC_STATE_KEY);
 }
 
 test("fresh reloads and repeated clicks use cache without authentication or upstream requests", async ({ page }) => {
@@ -300,6 +315,121 @@ test("manual login confirmation does not consume the dashboard request claim", a
   await page.getByRole("button", { name: "ログイン画面を開く", exact: true }).click();
   await expect.poll(() => requests.length).toBe(2);
   expect(await calls(page, "auth-claim-dashboard-refresh")).toBe(1);
+});
+
+for (const failure of [
+  { name: "times out", message: "KOAN認証の待機時間を超えました。" },
+  { name: "rejects the login", message: "KOANの認証権限を確認できませんでした。" },
+]) {
+  test(`sequential CLE login waits and stops when KOAN authentication ${failure.name}`, async ({ page }) => {
+    const requests = await setup(page, {
+      mfaEnabled: false, holdKoanAuth: true, koanAuthError: failure.message,
+      recentAge: 120_000, cleMessagesAge: 120_000,
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "更新", exact: true }).click();
+    const syncDetails = page.locator(".sync-details");
+    await syncDetails.locator("summary").click();
+    await expect(syncDetails.getByText("KOANログイン完了後に更新します", { exact: true })).toBeVisible();
+    expect(await calls(page, "auth-ensure-cle")).toBe(0);
+
+    await page.evaluate(() => (window as any).releaseKoanAuth());
+    await expect(syncDetails.getByText(failure.message, { exact: true })).toBeVisible();
+    await expect(syncDetails.getByText("KOANログインが完了しなかったため、CLE更新を中止しました", { exact: true })).toBeVisible();
+    expect(await calls(page, "auth-ensure-cle")).toBe(0);
+    expect(await calls(page, "cle-fetch")).toBe(0);
+    expect(requests).toHaveLength(0);
+    expect((await dashboardSyncState(page)).dashboardSources.cle).toBeUndefined();
+  });
+}
+
+test("CLE starts after successful KOAN authentication even when the KOAN data fetch later fails", async ({ page }) => {
+  await setup(page, { mfaEnabled: false, recentAge: 120_000, cleMessagesAge: 120_000 });
+  let releaseKoanData!: () => void;
+  const waitForKoanData = new Promise<void>((resolve) => { releaseKoanData = resolve; });
+  let koanRequests = 0;
+  await page.route("https://koan.osaka-u.ac.jp/**", async (route) => {
+    koanRequests += 1;
+    await waitForKoanData;
+    await route.fulfill({ status: 503, body: "fixture data unavailable" });
+  });
+  await page.goto("/");
+  const update = page.getByRole("button", { name: "更新", exact: true });
+  try {
+    await update.click();
+    await expect.poll(() => koanRequests).toBeGreaterThan(0);
+    await expect.poll(() => calls(page, "cle-fetch")).toBeGreaterThan(0);
+    await expect(page.getByRole("button", { name: "更新中…", exact: true })).toBeDisabled();
+  } finally {
+    releaseKoanData();
+  }
+  await expect(update).toBeEnabled();
+  await expect.poll(async () => (await dashboardSyncState(page)).dashboardSources).toMatchObject({ koan: { count: 1 } });
+  expect((await dashboardSyncState(page)).dashboard.failures).toBe(0);
+  expect((await dashboardSyncState(page)).dashboardSources.cle).toBeUndefined();
+});
+
+test("login-stage backoff survives reload and another tab, and explicit retry shortens it", async ({ page, context }) => {
+  await page.clock.install();
+  const options = {
+    recentAge: 11 * 60_000, cleMessagesAge: 16 * 60_000,
+    koanAuthError: "fixture KOAN authentication unavailable",
+    cleAuthError: "fixture CLE authentication unavailable",
+  };
+  await setup(page, options);
+  await page.goto("/");
+  await expect.poll(() => dashboardSyncState(page)).toMatchObject({
+    dashboard: { failures: 1 },
+    dashboardSources: { koan: { count: 1 }, cle: { count: 1 } },
+  });
+  await page.clock.fastForward(70_000);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
+  await page.clock.runFor(1_000);
+  expect(await calls(page, "auth-ensure-koan")).toBe(0);
+  expect(await calls(page, "auth-ensure-cle")).toBe(0);
+
+  const second = await context.newPage();
+  await second.clock.install({ time: new Date(await page.evaluate(() => Date.now())) });
+  await setup(second, options);
+  await second.goto("/");
+  await expect(second.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
+  await second.clock.runFor(1_000);
+  expect(await calls(second, "auth-ensure-koan")).toBe(0);
+  expect(await calls(second, "auth-ensure-cle")).toBe(0);
+
+  await second.getByRole("button", { name: "更新", exact: true }).click();
+  await expect.poll(() => dashboardSyncState(second)).toMatchObject({
+    dashboard: { failures: 2 },
+    dashboardSources: { koan: { count: 2 }, cle: { count: 2 } },
+  });
+  expect(await calls(second, "auth-ensure-koan")).toBe(1);
+  expect(await calls(second, "auth-ensure-cle")).toBe(1);
+});
+
+test("another tab updates healthy CLE while KOAN is backed off after login failure", async ({ page, context }) => {
+  await page.clock.install();
+  await setup(page, { recentAge: 11 * 60_000, koanAuthError: "fixture KOAN authentication unavailable" });
+  await page.goto("/");
+  await expect.poll(() => dashboardSyncState(page)).toMatchObject({
+    dashboard: { failures: 1 },
+    dashboardSources: { koan: { count: 1 } },
+  });
+  await page.evaluate((key) => {
+    const cached = JSON.parse(localStorage.getItem(key)!);
+    cached.messagesUpdatedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    localStorage.setItem(key, JSON.stringify(cached));
+  }, CLE_CACHE_KEY);
+  const second = await context.newPage();
+  await second.clock.install({ time: new Date(await page.evaluate(() => Date.now()) + 70_000) });
+  await setup(second);
+  await second.goto("/");
+  await expect.poll(() => calls(second, "cle-fetch")).toBeGreaterThan(0);
+  await expect.poll(() => dashboardSyncState(second)).toMatchObject({
+    dashboard: { failures: 0 },
+    dashboardSources: { koan: { count: 1 } },
+  });
+  expect(await calls(second, "auth-ensure-koan")).toBe(0);
 });
 
 test("partial bulletin sync resumes without refetching completed genres", async ({ page }) => {
