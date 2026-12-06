@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_CLE_DATA,
+  compactCleCache,
   fetchAllResults,
+  fetchCourseMaterials,
   fetchMessages,
   getCachedCourseMaterials,
   gradebookColumnsToTasks,
@@ -12,19 +14,42 @@ import {
   persistMaterialCache,
   retainMaterialCache,
   refreshCle,
+  restoreCleAnnouncements,
   resolveActiveCleCourses,
   resolveTaskStatus,
   resolveTaskStatusEvidence,
   selectTaskStatusTargets,
   withMaterialCacheWarnings,
   type CleCourse,
+  type CleData,
   type CleTask,
 } from "./cle";
+import { CLE_CACHE_KEY, loadCleCache, saveCleCache } from "./storage";
 
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+function cleResponse(body: unknown, status = 200) {
+  return { ok: true, response: { ok: status === 200, status, text: JSON.stringify(body) } };
+}
+
+function cleList(results: unknown[]) {
+  return cleResponse({ results, paging: { nextPage: null } });
+}
+
+type CleRead = { type: string; tabId?: number; request: { url: string; options: { method: string } } };
+
+function mockCleRequests(handler: (url: URL, message: CleRead) => unknown) {
+  const sendMessage = vi.fn(async (message: CleRead) => {
+    expect(message.type).toBe("cle-fetch");
+    expect(message.request.options.method).toBe("GET");
+    return handler(new URL(message.request.url), message);
+  });
+  vi.stubGlobal("chrome", { runtime: { sendMessage } });
+  return sendMessage;
+}
 
 function stubLocalStorage() {
   const values = new Map<string, string>();
@@ -1838,5 +1863,604 @@ describe("message terminal boundary verification", () => {
     expect(result.complete).toBe(false);
     expect(result.nextPage).toContain("offset=2");
     expect(result.messages.some(item => item.courseId === "cached")).toBe(true);
+  });
+});
+
+describe("CLE status lookup", () => {
+  const userId = "student-fixture";
+  const active = { code: "123456", title: "架空科目", year: "2026" };
+
+  function studentRow(id: string, changes: Record<string, unknown> = {}) {
+    return {
+      userId,
+      columnId: id,
+      submissionStatus: { status: "GRADED" },
+      canStudentViewGradeResults: true,
+      displayGrade: { score: 0 },
+      isExempt: false,
+      column: { id, contentId: `content-${id}`, visible: true, groupContent: false, anonymousGrading: false, permanentAnonymous: false },
+      lastAttempt: { id: `attempt-${id}`, userId, status: "Completed", attemptDate: "2026-12-01T10:00:00Z" },
+      ...changes,
+    };
+  }
+
+  function unopened(id: string) {
+    return studentRow(id, {
+      userId: undefined, displayGrade: undefined, canStudentViewGradeResults: undefined,
+      lastAttempt: undefined, submissionStatus: { status: "UNOPENED" },
+    });
+  }
+
+  function stubGrades(options: {
+    courseId: string;
+    ids: string[];
+    student?: ReturnType<typeof cleResponse>;
+    bulk?: ReturnType<typeof cleResponse>;
+    column?: (id: string) => ReturnType<typeof cleResponse>;
+    attempts?: (id: string) => ReturnType<typeof cleResponse>;
+  }) {
+    const paths: string[] = [];
+    mockCleRequests((url) => {
+      paths.push(url.pathname);
+      if (url.pathname.endsWith("/users/me/courses")) {
+        expect(url.searchParams.get("fields")).toContain("childCourseId,userId");
+        return cleList([{
+          courseId: options.courseId, ...(options.student ? { userId } : {}),
+          course: { id: options.courseId, courseId: "2026-01-123456-TEST", name: active.title },
+        }]);
+      }
+      if (url.pathname.endsWith("/calendars/items")) {
+        expect(url.searchParams.get("type")).toBe("GradebookColumn");
+        expect(url.searchParams.get("since")).toMatch(/:00:00\.000Z$/);
+        expect(url.searchParams.get("until")).toMatch(/:00:00\.000Z$/);
+        return cleList([]);
+      }
+      if (url.pathname.endsWith("/announcements")) {
+        expect(url.searchParams.get("includeExpired")).toBe("false");
+        expect(url.searchParams.get("fields")).toBe("id,courseId,title,body,created");
+        return cleList([]);
+      }
+      if (url.pathname.endsWith("/gradebook/columns")) {
+        return cleList(options.ids.map((id) => ({ id, name: `課題 ${id}`, contentId: `content-${id}` })));
+      }
+      if (url.pathname.endsWith("/gradebook/grades")) {
+        expect(url.searchParams.get("userId")).toBe(userId);
+        expect(url.searchParams.get("includeNoGradeItems")).toBe("true");
+        expect(url.searchParams.get("fields")).toContain("canStudentViewGradeResults");
+        return options.student ?? cleResponse({}, 404);
+      }
+      if (url.pathname.endsWith("/gradebook/users/me")) {
+        expect(url.searchParams.get("fields")).toBe("columnId,userId,score,displayGrade.score,exempt,status");
+        return options.bulk ?? cleResponse({}, 404);
+      }
+      const [, id, operation] = url.pathname.match(/\/columns\/([^/]+)\/(attempts|users\/me)$/) || [];
+      if (operation === "users/me") return options.column?.(id) ?? cleResponse({});
+      if (operation === "attempts") {
+        expect(url.searchParams.has("userId")).toBe(false);
+        return options.attempts?.(id) ?? cleList([]);
+      }
+      return cleList([]);
+    });
+    return { paths, run: (previous?: CleData, force = true) => refreshCle(previous, 1, undefined, force, { activeCourses: [active] }) };
+  }
+
+  it("uses one student gradebook GET for verified graded and unopened tasks", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "student-shortcut-course", ids: ["graded", "unopened"],
+      student: cleList([studentRow("graded"), unopened("unopened")]),
+    });
+    const result = await run();
+    expect(result.tasks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "graded", status: "採点済み", score: 0, dueAt: null }),
+      expect.objectContaining({ id: "unopened", status: "未着手", dueAt: null }),
+    ]));
+    expect(result.courses[0].userId).toBe(userId);
+    expect(paths.filter((path) => /\/gradebook\/(?:grades|users|columns\/)/.test(path))).toEqual([
+      "/learn/api/v1/courses/student-shortcut-course/gradebook/grades",
+    ]);
+  });
+
+  it("confirms scores in the public list when visibility is withheld", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "student-withheld-course", ids: ["withheld", "other"],
+      student: cleList([studentRow("withheld", { canStudentViewGradeResults: false, displayGrade: { score: 99 } }), studentRow("other")]),
+      bulk: cleList([{ columnId: "withheld", userId, score: null }, { columnId: "other", userId, score: 8 }]),
+      attempts: () => cleList([{ status: "Completed" }]),
+    });
+    const result = await run();
+    expect(result.tasks.find((task) => task.id === "withheld")).toMatchObject({ status: "採点済み" });
+    expect(result.tasks.find((task) => task.id === "withheld")?.score).toBeUndefined();
+    expect(result.tasks.find((task) => task.id === "other")?.score).toBe(8);
+    expect(paths.some((path) => path.endsWith("/gradebook/users/me"))).toBe(true);
+    expect(paths.filter((path) => path.endsWith("/attempts"))).toEqual([
+      "/learn/api/public/v2/courses/student-withheld-course/gradebook/columns/withheld/attempts",
+    ]);
+  });
+
+  it("accepts an explicit null score as no grade for a verified unopened row", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "explicit-null-grade-course", ids: ["unopened"],
+      student: cleList([studentRow("unopened", {
+        submissionStatus: { status: "UNOPENED" }, lastAttempt: null,
+        canStudentViewGradeResults: undefined, displayGrade: { score: null },
+      })]),
+    });
+    const result = await run();
+    expect(result.tasks[0].status).toBe("未着手");
+    expect(paths.some((path) => /\/columns\/unopened\//.test(path))).toBe(false);
+  });
+
+  it("verifies synthetic-only grades through public grades and checks contradictory scores", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "student-synthetic-course", ids: ["empty", "contradiction"],
+      student: cleList([unopened("empty"), unopened("contradiction")]),
+      bulk: cleList([{ columnId: "contradiction", userId, displayGrade: { score: 0 } }]),
+      attempts: () => cleList([{ status: "Completed" }]),
+    });
+    const result = await run();
+    expect(result.tasks.find((task) => task.id === "empty")?.status).toBe("未着手");
+    expect(result.tasks.find((task) => task.id === "contradiction")).toMatchObject({ status: "採点済み", score: 0 });
+    expect(paths.some((path) => path.endsWith("/gradebook/users/me"))).toBe(true);
+    expect(paths.filter((path) => path.endsWith("/attempts"))).toEqual([
+      "/learn/api/public/v2/courses/student-synthetic-course/gradebook/columns/contradiction/attempts",
+    ]);
+  });
+
+  it.each([
+    ["draft", { submissionStatus: { status: "DRAFT" } }],
+    ["submitted", { submissionStatus: { status: "NEEDS_GRADING" } }],
+    ["unknown", { submissionStatus: { status: "FUTURE_STATE" } }],
+    ["group", { groupContent: true }],
+    ["anonymous", { anonymousGrading: true }],
+    ["permanent", { permanentAnonymous: true }],
+    ["exempt", { isExempt: true }],
+    ["foreign", { lastAttempt: { id: "attempt-fixture", userId: "other-fixture", status: "Completed", attemptDate: "2026-12-01" } }],
+    ["invalid-time", { lastAttempt: { id: "attempt-fixture", userId, status: "Completed", attemptDate: "invalid" } }],
+  ])("reads full attempts for %s even when the grade projection is usable", async (id, changes) => {
+    stubLocalStorage();
+    const base = studentRow(id);
+    const column = { ...base.column, ...Object.fromEntries(Object.entries(changes).filter(([key]) => key in base.column)) };
+    const { paths, run } = stubGrades({
+      courseId: `student-${id}-course`, ids: [id],
+      student: cleList([studentRow(id, { ...changes, column, displayGrade: null })]),
+      attempts: () => cleList([{ status: "InProgress" }]),
+    });
+    const result = await run();
+    expect(result.tasks[0].status).toBe("一時保存");
+    expect(paths.some((path) => path.endsWith(`/columns/${id}/attempts`))).toBe(true);
+    expect(paths.some((path) => path.endsWith(`/columns/${id}/users/me`))).toBe(false);
+  });
+
+  it.each([403, 404])("uses the public list and skips the student endpoint for six hours after HTTP %i", async (status) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: `student-unsupported-${status}`, ids: ["a", "b"], student: cleResponse({}, status),
+      bulk: cleList([{ columnId: "a", userId, score: null, status: "Graded" }, { columnId: "b", userId, score: null }]),
+      attempts: () => cleList([{ status: "InProgress" }]),
+    });
+    const result = await run();
+    expect(result.tasks.map((task) => task.status)).toEqual(["一時保存", "一時保存"]);
+    const studentReads = () => paths.filter((path) => path.endsWith("/gradebook/grades"));
+    expect(studentReads()).toHaveLength(1);
+    const expires = Date.now() + 6 * 60 * 60 * 1000;
+    vi.setSystemTime(expires - 1);
+    await run(result);
+    expect(studentReads()).toHaveLength(1);
+    vi.setSystemTime(expires);
+    await run(result);
+    expect(studentReads()).toHaveLength(2);
+    expect(paths.filter((path) => path.endsWith("/gradebook/users/me"))).toHaveLength(3);
+    expect(paths.filter((path) => /\/columns\/.*\/users\/me$/.test(path))).toHaveLength(0);
+  });
+
+  it("falls back per column and remembers forbidden public bulk grades", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGrades({
+      courseId: "unavailable-bulk-course", ids: ["a", "b"], bulk: cleResponse({}, 404),
+    });
+    const first = await run();
+    const second = await run(first);
+    expect(second.tasks.map((task) => task.status)).toEqual(["未着手", "未着手"]);
+    expect(paths.filter((path) => path.endsWith("/gradebook/users/me"))).toHaveLength(1);
+    expect(paths.filter((path) => /\/columns\/.*\/users\/me$/.test(path))).toHaveLength(4);
+    expect(paths.filter((path) => path.endsWith("/attempts"))).toHaveLength(4);
+  });
+
+  it("backs off repeated unverified columns while other columns progress and resets on a forced success", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+    stubLocalStorage();
+    let fixed = false;
+    const { paths, run } = stubGrades({
+      courseId: "status-backoff-course", ids: ["broken", "healthy"],
+      column: (id) => id === "broken" && !fixed ? cleResponse({}, 404) : cleResponse({}),
+      attempts: (id) => id === "broken" && !fixed ? cleResponse({}, 404) : cleList([{ status: "NeedsGrading" }]),
+    });
+    const broken = (data: CleData) => data.tasks.find((task) => task.id === "broken");
+    const first = await run();
+    expect(first.taskStatusPendingCount).toBe(1);
+    expect(first.tasks.find((task) => task.id === "healthy")?.status).toBe("提出済み");
+    expect(broken(first)).toMatchObject({ status: "状態不明", statusFailureCount: 1, statusNextRetryAt: Date.now() + 60_000 });
+    expect(isCleCacheFresh(first)).toBe(true);
+
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(isCleCacheFresh(first)).toBe(false);
+    const second = await run(first, false);
+    expect(broken(second)).toMatchObject({ statusFailureCount: 2, statusNextRetryAt: Date.now() + 120_000 });
+    vi.setSystemTime(Date.now() + 60_000);
+    const cooling = await run(second, false);
+    expect(broken(cooling)).toEqual(broken(second));
+    expect(paths.filter((path) => path.endsWith("/broken/attempts"))).toHaveLength(2);
+
+    fixed = true;
+    const recovered = await run(cooling);
+    expect(broken(recovered)).toMatchObject({ status: "提出済み", statusFailureCount: 0, statusNextRetryAt: 0 });
+    expect(recovered.taskStatusPendingCount).toBe(0);
+  });
+});
+
+describe("CLE materials traversal", () => {
+  function content(id: string, parentId: string, hasChildren = false, handler = hasChildren ? "resource/x-bb-folder" : "resource/x-bb-file") {
+    return { id, parentId, title: id, hasChildren, contentHandler: { id: handler } };
+  }
+
+  const attachment = (name: string) => cleList([{ id: "attachment-fixture", fileName: `${name}.pdf` }]);
+
+  it("uses the verified recursive tree and skips visible-file IPC for named attachments", async () => {
+    stubLocalStorage();
+    const folder = content("folder-fixture", "hidden-root", true);
+    const child = content("file-fixture", folder.id);
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) {
+        expect(url.searchParams.get("fields")).toContain("id,parentId,title,position,hasChildren,availability,contentHandler,body");
+        return cleList(url.searchParams.get("recursive") === "true" ? [folder, child] : [folder]);
+      }
+      if (url.pathname.endsWith("/attachments")) return attachment("worksheet");
+      return cleResponse({}, 404);
+    });
+    const result = await fetchCourseMaterials("recursive-material-course");
+    expect(result.complete).toBe(true);
+    expect(result.materials).toEqual([expect.objectContaining({ fileName: "worksheet.pdf", folderPath: [folder.title] })]);
+    const reads = sendMessage.mock.calls.map(([message]) => new URL(message.request.url));
+    expect(reads).toHaveLength(3);
+    expect(reads.some((url) => url.pathname.endsWith("/children"))).toBe(false);
+    expect(sendMessage.mock.calls.every(([message]) => message.type === "cle-fetch")).toBe(true);
+  });
+
+  it.each(["missing-child", "orphan", "cycle", "duplicate", "inconsistent-root", "unsupported"])("falls back to children for %s recursive results", async (anomaly) => {
+    stubLocalStorage();
+    const root = content("fixture-folder", "hidden-root", true);
+    const child = content("fixture-file", root.id);
+    const responses: Record<string, unknown[]> = {
+      "missing-child": [root],
+      orphan: [root, { ...child, parentId: "absent" }],
+      cycle: [root, { ...child, parentId: child.id, hasChildren: true }],
+      duplicate: [root, child, child],
+      "inconsistent-root": [{ ...root, title: "different title" }, child],
+    };
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) {
+        if (!url.searchParams.has("recursive")) return cleList([root]);
+        return anomaly === "unsupported" ? cleResponse({}, 404) : cleList(responses[anomaly]);
+      }
+      if (url.pathname.endsWith("/children")) return cleList([child]);
+      if (url.pathname.endsWith("/attachments")) return attachment("fallback");
+      return cleResponse({}, 404);
+    });
+    const result = await fetchCourseMaterials(`anomaly-${anomaly}-course`);
+    expect(result.complete).toBe(true);
+    expect(result.materials.map((item) => item.fileName)).toEqual(["fallback.pdf"]);
+    const reads = sendMessage.mock.calls.map(([message]) => new URL(message.request.url));
+    expect(reads.some((url) => url.pathname.endsWith("/fixture-folder/children"))).toBe(true);
+  });
+
+  it("shares three slots across nested fallback folders and their attachments", async () => {
+    stubLocalStorage();
+    let active = 0;
+    let peak = 0;
+    let rootAttachmentActive = false;
+    let overlapped = false;
+    const folders = (prefix: string, parent: string) => Array.from({ length: 3 }, (_, index) => content(`${prefix}-folder-${index}`, parent, true));
+    const roots = [...folders("root", "hidden-root"), content("root-file", "hidden-root")];
+    mockCleRequests(async (url) => {
+      if (url.pathname.endsWith("/contents")) return cleList(roots);
+      const [, id, operation] = url.pathname.match(/\/contents\/([^/]+)\/(children|attachments)$/) || [];
+      peak = Math.max(peak, ++active);
+      const isRootAttachment = id === "root-file";
+      if (isRootAttachment) rootAttachmentActive = true;
+      if (operation === "children" && rootAttachmentActive) overlapped = true;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, isRootAttachment ? 20 : 1));
+        if (operation === "attachments") return attachment(id);
+        return cleList(id.startsWith("root-")
+          ? folders(`nested-${id}`, id)
+          : [content(`leaf-${id}`, id)]);
+      } finally {
+        if (isRootAttachment) rootAttachmentActive = false;
+        active -= 1;
+      }
+    });
+    const result = await fetchCourseMaterials("nested-concurrency-course");
+    expect(result.materials).toHaveLength(10);
+    expect(result.complete).toBe(true);
+    expect(peak).toBe(3);
+    expect(overlapped).toBe(true);
+  });
+
+  it("reuses the private prefix after a public permission failure and reads document links from the parent", async () => {
+    stubLocalStorage();
+    const folder = content("folder", "hidden-root", true);
+    const document = {
+      ...content("document", folder.id, false, "resource/x-bb-document"),
+      body: { fileName: "embedded.pdf", downloadUrl: "/bbcswebdav/resource/example.pdf" },
+    };
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.includes("/public/")) return cleResponse({}, 403);
+      if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, document] : [folder]);
+      if (url.pathname.endsWith("/attachments")) return cleList([]);
+      return cleResponse({}, 404);
+    });
+    const result = await fetchCourseMaterials("private-material-course");
+    expect(result.complete).toBe(true);
+    expect(result.materials.map((item) => item.fileName)).toEqual(["embedded.pdf"]);
+    const reads = sendMessage.mock.calls.map(([message]) => new URL(message.request.url));
+    expect(reads.filter((url) => url.pathname.includes("/public/"))).toHaveLength(1);
+    expect(reads.some((url) => url.pathname.endsWith("/contents/document"))).toBe(false);
+  });
+
+  it("uses only one document detail endpoint when it provides the embedded resource", async () => {
+    stubLocalStorage();
+    const folder = content("folder", "hidden-root", true);
+    const document = content("document", folder.id, false, "resource/x-bb-document");
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, document] : [folder]);
+      if (url.pathname.endsWith("/attachments")) return cleList([]);
+      if (url.pathname.endsWith("/document")) return cleResponse({ body: { fileName: "handout.pdf", href: "/bbcswebdav/handout.pdf" } });
+      return cleResponse({}, 404);
+    });
+    expect((await fetchCourseMaterials("one-document-read-course")).materials[0].fileName).toBe("handout.pdf");
+    expect(sendMessage.mock.calls.filter(([message]) => new URL(message.request.url).pathname.endsWith("/document"))).toHaveLength(1);
+  });
+
+  it("preserves cached files for a failed attachment listing", async () => {
+    stubLocalStorage();
+    const folder = content("folder", "hidden-root", true);
+    const child = content("handout", folder.id);
+    let restricted = false;
+    mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, child] : [folder]);
+      if (url.pathname.endsWith("/attachments")) return restricted ? cleResponse({}, 403) : attachment("saved");
+      return cleResponse({}, 404);
+    });
+    const first = await fetchCourseMaterials("partial-material-course");
+    restricted = true;
+    const partial = await fetchCourseMaterials("partial-material-course", undefined, true);
+    expect(partial.complete).toBe(false);
+    expect(partial.materials).toEqual(first.materials);
+    expect(getCachedCourseMaterials("partial-material-course")?.materials).toEqual(first.materials);
+  });
+
+  it.each(["folder-ids", "legacy-paths"])("preserves only the failed subtree when using %s", async (cacheFormat) => {
+    const storage = stubLocalStorage();
+    const courseId = `partial-folders-${cacheFormat}`;
+    const restricted = { ...content("restricted", "hidden-root", true), title: "配布フォルダ" };
+    const healthy = { ...content("healthy", "hidden-root", true), title: cacheFormat === "folder-ids" ? restricted.title : "確認できたフォルダ" };
+    const cached = content("retained", restricted.id);
+    const deleted = content("deleted", healthy.id);
+    let changed = false;
+    mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) return cleList([restricted, healthy]);
+      if (url.pathname.endsWith("/restricted/children")) return changed ? cleResponse({}, 403) : cleList([cached]);
+      if (url.pathname.endsWith("/healthy/children")) return cleList(changed ? [] : [deleted]);
+      if (url.pathname.endsWith("/retained/attachments")) return attachment("retained");
+      if (url.pathname.endsWith("/deleted/attachments")) return attachment("deleted");
+      return cleResponse({}, 404);
+    });
+    const first = await fetchCourseMaterials(courseId);
+    expect(first.materials.map((material) => material.contentId).sort()).toEqual(["deleted", "retained"]);
+    if (cacheFormat === "legacy-paths") {
+      const materials = first.materials.map(({ folderIds, ...material }) => material);
+      storage.set("koan-plus-cle-materials-v14", JSON.stringify({ [courseId]: { ...first, materials } }));
+    }
+    changed = true;
+    const partial = await fetchCourseMaterials(courseId, undefined, true);
+    expect(partial.complete).toBe(false);
+    expect(partial.warnings?.join(" ")).toContain(restricted.title);
+    expect(partial.materials.map((material) => material.contentId)).toEqual(["retained"]);
+    expect(getCachedCourseMaterials(courseId)?.materials.map((material) => material.contentId)).toEqual(["retained"]);
+  });
+
+  it("keeps the full cached list when the top-level materials listing fails", async () => {
+    stubLocalStorage();
+    const courseId = "unverified-material-root";
+    let unavailable = false;
+    mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) {
+        return unavailable ? cleResponse({}, 404) : cleList([content("file", "hidden-root")]);
+      }
+      return attachment("saved");
+    });
+    const first = await fetchCourseMaterials(courseId);
+    expect(first.materials).toHaveLength(1);
+    unavailable = true;
+    const fallback = await fetchCourseMaterials(courseId, undefined, true);
+    expect(fallback).toMatchObject({ complete: false, updatedAt: first.updatedAt, materials: first.materials });
+  });
+});
+
+it("discards a stale messages resume cursor when the head proves EOF", async () => {
+  const sendMessage = mockCleRequests((url) => {
+    expect(url.searchParams.get("offset")).toBe("0");
+    expect(url.searchParams.get("fields")).toBe("courseId,courseName,numUnreadMessages");
+    return cleList([{ courseId: "current-fixture", courseName: "現在の架空科目", numUnreadMessages: 1 }]);
+  });
+  const result = await fetchMessages(undefined,
+    [{ courseId: "stale-fixture", courseName: "以前の架空科目", unreadCount: 3 }], undefined,
+    "/learn/api/v1/messages/summary?offset=800&limit=100");
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(result).toMatchObject({
+    complete: true, nextPage: null, pendingCount: 0, messages: [{ courseId: "current-fixture", unreadCount: 1 }],
+  });
+});
+
+it("starts status and announcement requests while messages are pending and caps combined reads", async () => {
+  stubLocalStorage();
+  let releaseMessages!: () => void;
+  const messageGate = new Promise<void>((resolve) => { releaseMessages = resolve; });
+  const memberships = Array.from({ length: 4 }, (_, index) => ({
+    courseId: `parallel-course-${index}`,
+    course: { courseId: `2026-01-55555${index}-TEST`, name: `架空科目 ${index}` },
+  }));
+  const activeCourses = memberships.map(({ course }, index) => ({ code: `55555${index}`, title: course.name, year: "2026" }));
+  let inFlight = 0;
+  let peak = 0;
+  const started = new Set<string>();
+  mockCleRequests(async (url) => {
+    peak = Math.max(peak, ++inFlight);
+    try {
+      if (url.pathname.endsWith("/messages/summary")) {
+        await messageGate;
+        return cleList([]);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (url.pathname.endsWith("/users/me/courses")) return cleList(memberships);
+      if (url.pathname.endsWith("/gradebook/columns")) return cleList([{ id: "task", name: "架空課題", contentId: "fixture" }]);
+      if (url.pathname.endsWith("/columns/task/users/me")) {
+        started.add("statuses");
+        return cleResponse({ status: "Graded", score: 2 });
+      }
+      if (url.pathname.endsWith("/announcements")) started.add("announcements");
+      return cleList([]);
+    } finally {
+      inFlight -= 1;
+    }
+  });
+  const pending = refreshCle(undefined, undefined, undefined, true, { activeCourses });
+  try {
+    await vi.waitFor(() => expect(started).toEqual(new Set(["statuses", "announcements"])));
+  } finally {
+    releaseMessages();
+  }
+  const result = await pending;
+  expect(peak).toBe(3);
+  expect(result.tasks.map((task) => task.status)).toEqual(Array(4).fill("採点済み"));
+  expect(result.warnings).toEqual([]);
+});
+
+it("uses the merged parent for a child timetable identity and ignores organizations", async () => {
+  stubLocalStorage();
+  const sendMessage = mockCleRequests((url) => {
+    if (url.pathname.endsWith("/users/me/courses")) return cleList([
+      { courseId: "parent-fixture", childCourseId: "child-fixture", course: { courseId: "2026-01-123450-TEST", name: "架空の合同科目" } },
+      { courseId: "parent-fixture", childCourseId: "child-fixture", course: { courseId: "2026-01-123450-TEST", name: "架空の合同科目" } },
+      { courseId: "child-fixture", course: { courseId: "2026-01-123456-TEST", name: "架空の履修科目" } },
+      { courseId: "org-fixture", course: { organization: true, courseId: "2026-01-123456-ORG", name: "架空団体" } },
+    ]);
+    return cleList([]);
+  });
+  const result = await refreshCle(undefined, undefined, undefined, true, {
+    activeCourses: [{ code: "123456", title: "架空の履修科目", year: "2026" }],
+  });
+  expect(result.courses.map((course) => course.courseId)).toEqual(["parent-fixture"]);
+  const paths = sendMessage.mock.calls.map(([message]) => new URL(message.request.url).pathname);
+  expect(paths.filter((path) => path.endsWith("/gradebook/columns"))).toEqual([
+    "/learn/api/public/v2/courses/parent-fixture/gradebook/columns",
+  ]);
+});
+
+it.each([200, 404])("preserves undated tasks when the course list is empty or unavailable (HTTP %i)", async (status) => {
+  stubLocalStorage();
+  mockCleRequests((url) => url.pathname.includes("/columns/") || (status === 404 && url.pathname.endsWith("/users/me/courses"))
+    ? cleResponse({}, 404) : cleList([]));
+  const task: CleTask = {
+    id: "undated-fixture", courseId: "retained-course", courseName: "架空科目",
+    title: "期限未定の架空課題", dueAt: null, status: "状態不明",
+  };
+  const courses: CleCourse[] = status === 404
+    ? [{ courseId: "other-cached-course", displayId: "2026-01-123456-TEST", timetableCode: "123456", name: "別の架空科目" }]
+    : [];
+  const result = await refreshCle({ ...EMPTY_CLE_DATA, courses, tasks: [task] }, undefined, undefined, true);
+  expect(result.tasks).toEqual([expect.objectContaining(task)]);
+});
+
+it.each(["complete-calendar", "failed-calendar", "fresh-task-cache"])("drops an undated task missing from a verified course list with %s", async (mode) => {
+  stubLocalStorage();
+  const sendMessage = mockCleRequests((url) => {
+    if (url.pathname.endsWith("/users/me/courses")) return cleList([
+      { courseId: "current-fixture", course: { courseId: "2026-01-123456-TEST", name: "履修中の架空科目" } },
+    ]);
+    if (url.pathname.endsWith("/calendars/items") && mode === "failed-calendar") return cleResponse({}, 404);
+    if (url.pathname.includes("/columns/")) return cleResponse({}, 404);
+    return cleList([]);
+  });
+  const dropped: CleTask = {
+    id: "former-task", courseId: "former-fixture", courseName: "以前の架空科目", title: "以前の課題", dueAt: null, status: "状態不明",
+  };
+  const retained = { ...dropped, id: "current-task", courseId: "current-fixture", courseName: "履修中の架空科目" };
+  const previous = {
+    ...EMPTY_CLE_DATA, tasks: [dropped, retained],
+    tasksUpdatedAt: mode === "fresh-task-cache" ? new Date().toISOString() : null,
+  };
+  const result = await refreshCle(previous, undefined, undefined, mode !== "fresh-task-cache");
+  expect(result.tasks.map((task) => task.id)).toEqual([retained.id]);
+  expect(sendMessage.mock.calls.some(([message]) => message.request.url.includes("/former-fixture/"))).toBe(false);
+  const calendarReads = sendMessage.mock.calls.filter(([message]) => message.request.url.includes("/calendars/items"));
+  expect(calendarReads).toHaveLength(mode === "fresh-task-cache" ? 0 : 1);
+});
+
+it("retries an unresponsive tab without the pinned tab ID", async () => {
+  vi.useFakeTimers();
+  const sendMessage = mockCleRequests((_url, message) => message.tabId === 1
+    ? { ok: false, error: "CLEタブの取得が応答しませんでした。" }
+    : cleList([]));
+  const result = fetchMessages(1);
+  await vi.runAllTimersAsync();
+  expect((await result).complete).toBe(true);
+  expect(sendMessage.mock.calls.map(([message]) => message.tabId)).toEqual([1, undefined]);
+});
+
+it("starts no requests when another lease owner is observed after writing", async () => {
+  const storage = stubLocalStorage();
+  const leaseKey = "koan-plus-cle-refresh-lease-v1";
+  vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    storage.set(key, key === leaseKey ? `${Date.now() + 60_000}:different-owner` : value);
+  });
+  const sendMessage = mockCleRequests(() => cleList([]));
+  await expect(refreshCle(undefined, 1, undefined, true)).rejects.toThrow("別の画面でCLEを更新中です");
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(storage.get(leaseKey)).toContain("different-owner");
+});
+
+describe("CLE announcement cache representation", () => {
+  const older = { id: "older", courseId: "course-a", courseName: "架空科目 A", body: "<p>以前の案内</p>", title: "以前の案内", created: "2026-11-29T10:00:00Z" };
+  const newer = { id: "newer", courseId: "course-b", courseName: "架空科目 B", body: "<p>新しい案内</p>", title: "新しい案内", created: "2026-12-01T10:00:00Z" };
+
+  it("stores each body once and restores the sorted flattened list", () => {
+    const storage = stubLocalStorage();
+    const data = {
+      ...EMPTY_CLE_DATA, announcements: [newer, older],
+      announcementCourses: {
+        "course-a": { announcements: [older], updatedAt: older.created },
+        "course-b": { announcements: [newer], updatedAt: newer.created },
+      },
+    };
+    expect(saveCleCache(compactCleCache(data)).ok).toBe(true);
+    const raw = storage.get(CLE_CACHE_KEY)!;
+    expect(JSON.parse(raw).announcements).toBeUndefined();
+    expect(raw.split(newer.body)).toHaveLength(2);
+    expect(restoreCleAnnouncements(loadCleCache<CleData>()!).announcements).toEqual([newer, older]);
+  });
+
+  it.each([undefined, {}])("preserves legacy flattened lists with course map %j", (announcementCourses) => {
+    stubLocalStorage();
+    const legacy = { ...EMPTY_CLE_DATA, announcements: [older], announcementCourses };
+    expect(saveCleCache(compactCleCache(legacy)).ok).toBe(true);
+    expect(restoreCleAnnouncements(loadCleCache<CleData>()!).announcements).toEqual([older]);
   });
 });
