@@ -1,10 +1,11 @@
-import { Component, StrictMode, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, lazy, StrictMode, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import Onboarding from "./Onboarding";
 import { loadOnboardingRecord, saveOnboardingRecordResult } from "./storage";
 import { loadTheme } from "./ThemeToggle";
 import "./styles.css";
+
+const Onboarding = lazy(() => import("./Onboarding"));
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Root element not found.");
@@ -16,13 +17,15 @@ function Root() {
 
   if (!onboardingComplete) {
     return (
-      <Onboarding onComplete={(shouldOpenSettings) => {
-        const saved = saveOnboardingRecordResult();
-        if (!saved.ok) return false;
-        setOpenSettings(shouldOpenSettings);
-        setOnboardingComplete(true);
-        return true;
-      }} />
+      <Suspense>
+        <Onboarding onComplete={(shouldOpenSettings) => {
+          const saved = saveOnboardingRecordResult();
+          if (!saved.ok) return false;
+          setOpenSettings(shouldOpenSettings);
+          setOnboardingComplete(true);
+          return true;
+        }} />
+      </Suspense>
     );
   }
 

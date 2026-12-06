@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import privacyDocument from "../PRIVACY.md?raw";
 import termsDocument from "../TERMS.md?raw";
 import { loadAuthSettings, requestAuthenticationInfoPermission, saveAuthSettings } from "./auth";
@@ -19,6 +19,15 @@ function plainLegalText(document: string) {
     .replace(/^- /gm, "• ");
 }
 
+const [, privacyJapanese] = privacyDocument.split("## 日本語");
+const legalText = {
+  terms: plainLegalText(termsDocument),
+  privacy: plainLegalText(privacyJapanese
+    ? `# プライバシーポリシー\n\n${privacyJapanese.trim()}`
+    : privacyDocument),
+};
+const MemoThemeToggle = memo(ThemeToggle);
+
 export default function Onboarding({ onComplete }: OnboardingProps) {
   const [step, setStep] = useState<Step>("welcome");
   const [theme, setTheme] = useState(loadTheme);
@@ -38,9 +47,11 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
       .catch(() => setExistingCredentials(false));
   }, []);
 
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    if (!saveTheme(theme)) {
+  const toggleTheme = useCallback(() => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    if (!saveTheme(next)) {
       setStatus("表示設定をこの端末に保存できませんでした。ライトテーマで続行します。");
     }
   }, [theme]);
@@ -123,10 +134,9 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
     setLegalDocument(value);
   };
 
+  if (existingCredentials === null) return <main className="page-layout onboarding-shell" aria-busy="true" />;
+
   const stepNumber = step === "welcome" ? 1 : 2;
-  const privacyJapanese = privacyDocument.includes("## 日本語")
-    ? `# プライバシーポリシー\n\n${privacyDocument.split("## 日本語")[1].trim()}`
-    : privacyDocument;
 
   return (
     <main className="page-layout onboarding-shell">
@@ -139,7 +149,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
             </h1>
           </div>
           <div className="topbar-actions">
-            <ThemeToggle onToggle={() => setTheme(theme === "light" ? "dark" : "light")} theme={theme} />
+            <MemoThemeToggle onToggle={toggleTheme} theme={theme} />
           </div>
         </header>
 
@@ -178,7 +188,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
                 <div className="onboarding-actions-right">
                   <button
                     className="primary-action"
-                    disabled={!accepted || existingCredentials === null}
+                    disabled={!accepted}
                     onClick={() => existingCredentials ? finish(false) : setStep("credentials")}
                     type="button"
                   >
@@ -249,7 +259,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
               <h2 id={`legal-${legalDocument}-title`}>{legalDocument === "terms" ? "利用規約" : "プライバシーポリシー"}</h2>
               <button aria-label="閉じる" onClick={() => setLegalDocument(null)} type="button">閉じる</button>
             </header>
-            <pre>{plainLegalText(legalDocument === "terms" ? termsDocument : privacyJapanese)}</pre>
+            <pre>{legalText[legalDocument]}</pre>
           </section>
         </div>
       )}

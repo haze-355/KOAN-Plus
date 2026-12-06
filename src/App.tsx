@@ -1,4 +1,7 @@
 import {
+  memo,
+  useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -8,9 +11,9 @@ import {
   type ReactNode,
   type MouseEvent,
 } from "react";
-import DOMPurify from "dompurify";
 import {
   BOARD_URL,
+  COURSES_REFRESH_TTL_MS,
   GENRES,
   NOTICE_SNAPSHOT_VERSION,
   PORTAL_URL,
@@ -61,9 +64,10 @@ import {
   clearCacheStorage,
   exportCacheJson,
   getStorageUsage,
-  loadCache,
-  loadCleCache,
-  loadGradesCache,
+  recordStorageDiagnostic,
+  KOAN_CACHE_KEY,
+  CLE_CACHE_KEY,
+  GRADES_CACHE_KEY,
   saveCache,
   saveCleCache,
   saveGradesCache,
@@ -87,8 +91,7 @@ import {
   checkLoginStatus,
 } from "./auth";
 import { buildGpaTrendPoints } from "./grades";
-import QRCode from "qrcode";
-import ThemeToggle, { loadTheme, saveTheme } from "./ThemeToggle";
+import ThemeToggleControl, { loadTheme, saveTheme } from "./ThemeToggle";
 import { useEscapeKey } from "./useEscapeKey";
 import { activityDateLabel, isRecentActivity } from "./activity";
 import { groupDeadlineActions, isUniversityImportant, noticeAttentionReason, upcomingChanges } from "./dashboard";
@@ -98,12 +101,38 @@ import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, homeCommunicationGroups, type CommunicationItem } from "./communications";
 import {
   coordinateSync, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
-  MANUAL_REFRESH_TTL_MS, startSyncAttempt, syncRetryAt, type SyncTarget,
+  MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, type SyncTarget,
 } from "./sync";
 import { useAutoSync } from "./useAutoSync";
-import { KOAN_CACHE_KEY, CLE_CACHE_KEY, GRADES_CACHE_KEY } from "./storage";
-import packageJson from "../package.json";
+import { version as APP_VERSION } from "../package.json";
 
+
+const ThemeToggle = memo(ThemeToggleControl);
+const CACHE_KEYS = [KOAN_CACHE_KEY, CLE_CACHE_KEY, GRADES_CACHE_KEY] as const;
+type CacheKey = typeof CACHE_KEYS[number];
+
+function isCacheKey(key: string | null): key is CacheKey {
+  return CACHE_KEYS.some((cacheKey) => cacheKey === key);
+}
+
+function readCacheRaw(key: CacheKey) {
+  try {
+    return localStorage.getItem(key);
+  } catch (error) {
+    recordStorageDiagnostic(key, "read", error);
+    return undefined;
+  }
+}
+
+function parseCache(key: CacheKey, raw: string | null | undefined): unknown {
+  if (raw == null) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    recordStorageDiagnostic(key, "parse", error);
+    return null;
+  }
+}
 
 const EMPTY: KoanData = {
   schedule: [],
@@ -132,28 +161,33 @@ function hasRecordArrayFields(value: Record<string, unknown>, fields: string[]) 
   );
 }
 
+const KOAN_ORIGIN = "https://koan.osaka-u.ac.jp";
+const URL_WHITESPACE_OR_CONTROL = /[\s\x00-\x1f\x7f]/;
+
 function isSafeKoanHref(value: unknown) {
   if (typeof value !== "string") return false;
+  // The slash terminates the authority. Other spellings still use the URL parser.
+  if (value.startsWith(`${KOAN_ORIGIN}/`) && !URL_WHITESPACE_OR_CONTROL.test(value)) return true;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && url.origin === "https://koan.osaka-u.ac.jp";
+    return url.protocol === "https:" && url.origin === KOAN_ORIGIN;
   } catch {
     return false;
   }
 }
 
-function loadInitialKoanData(cached: unknown = loadCache<unknown>()): KoanData {
+function validateKoanCache(cached: unknown): KoanData | null {
   if (
     !isRecord(cached) ||
     !hasRecordArrayFields(cached, ["schedule", "courses", "changes", "surveys", "notices"]) ||
     !(cached.notices as unknown[]).every((notice) => isRecord(notice) && isSafeKoanHref(notice.href))
   ) {
-    return EMPTY;
+    return null;
   }
   return { ...EMPTY, ...cached } as KoanData;
 }
 
-function loadInitialCleData(cached: unknown = loadCleCache<unknown>()): CleData {
+function validateCleCache(cached: unknown): CleData | null {
   if (
     !isRecord(cached) ||
     !hasRecordArrayFields(cached, ["courses", "tasks", "messages"]) ||
@@ -165,7 +199,7 @@ function loadInitialCleData(cached: unknown = loadCleCache<unknown>()): CleData 
       !Object.values(cached.announcementCourses).every(isRecord)
     ))
   ) {
-    return EMPTY_CLE_DATA;
+    return null;
   }
   return { ...EMPTY_CLE_DATA, ...cached } as CleData;
 }
@@ -190,19 +224,24 @@ function isGradeData(value: unknown): value is GradeData {
   );
 }
 
-function loadInitialGradesData(cached: unknown = loadGradesCache<unknown>()): GradeData | null {
+function validateGradesCache(cached: unknown): GradeData | null {
   return isGradeData(cached) ? cached : null;
 }
 
+const timeFormatter = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+});
+const dueFormatter = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit",
+});
+const monthFormatter = new Intl.DateTimeFormat("ja-JP", { month: "long", year: "numeric" });
+const selectedDateFormatter = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric", day: "numeric", weekday: "short",
+});
+const weekdayFormatter = new Intl.DateTimeFormat("ja-JP", { weekday: "narrow" });
+
 const fmtTime = (value: string | null) =>
-  value
-    ? new Intl.DateTimeFormat("ja-JP", {
-        month: "numeric",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      }).format(new Date(value))
-    : "未取得";
+  value ? timeFormatter.format(new Date(value)) : "未取得";
 
 function storageWriteFailure(result: StorageWriteResult) {
   return result.ok
@@ -217,8 +256,11 @@ function formatStorageBytes(bytes: number) {
 }
 
 function latestTimestamp(...values: Array<string | null | undefined>) {
-  const timestamps = values.filter((value): value is string => Boolean(value)).sort();
-  return timestamps[timestamps.length - 1] || null;
+  let latest: string | null = null;
+  for (const value of values) {
+    if (value && (latest === null || value > latest)) latest = value;
+  }
+  return latest;
 }
 
 function isPartialStatus(value: string) {
@@ -397,20 +439,65 @@ function Modal({
   );
 }
 
+type DashboardSources = { koan: boolean; cle: boolean };
+type KoanLogin = Awaited<ReturnType<typeof ensureKoanLogin>>;
+type DashboardSource = keyof DashboardSources;
+type DashboardFailure = { count: number; failedAt: number };
+type DashboardFailures = Partial<Record<DashboardSource, DashboardFailure>>;
+type DashboardResult = Partial<Record<DashboardSource, boolean>>;
+const DASHBOARD_SOURCES = ["koan", "cle"] as const;
+const CLE_WAITING_FOR_KOAN = "KOANログイン完了後に更新します";
+
+function readDashboardSyncState() {
+  try {
+    const state: unknown = JSON.parse(localStorage.getItem(SYNC_STATE_KEY) ?? "{}");
+    return isRecord(state) ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDashboardFailures(state: Record<string, unknown> | null): DashboardFailures | null {
+  if (!isRecord(state?.dashboardSources)) return null;
+  const failures: DashboardFailures = {};
+  for (const source of DASHBOARD_SOURCES) {
+    const value = state.dashboardSources[source];
+    if (isRecord(value) && typeof value.count === "number" && Number.isSafeInteger(value.count) &&
+      value.count > 0 && typeof value.failedAt === "number" && Number.isFinite(value.failedAt)) {
+      failures[source] = { count: value.count, failedAt: value.failedAt };
+    }
+  }
+  return failures;
+}
+
+function failedDashboardSources(sources: DashboardSources): DashboardResult {
+  return {
+    koan: sources.koan ? false : undefined,
+    cle: sources.cle ? false : undefined,
+  };
+}
+
 function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const [theme, setTheme] = useState(loadTheme);
 
-  useEffect(() => {
-    const root = document.documentElement;
-    root.setAttribute("data-theme", theme);
-    saveTheme(theme);
+  const toggleTheme = useCallback(() => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    saveTheme(next);
   }, [theme]);
 
-  const [data, setData] = useState<KoanData>(loadInitialKoanData);
+  const cacheRaw = useRef<Partial<Record<CacheKey, string | null>>>({});
+  const initialCache = (key: CacheKey) => {
+    const raw = readCacheRaw(key);
+    cacheRaw.current[key] = raw;
+    return parseCache(key, raw);
+  };
+  const [data, setData] = useState(() => validateKoanCache(initialCache(KOAN_CACHE_KEY)) ?? EMPTY);
   const dataRef = useRef(data);
   dataRef.current = data;
   const [loading, setLoading] = useState(false);
-  const [cleData, setCleData] = useState<CleData>(loadInitialCleData);
+  const [cleData, setCleData] = useState(() => validateCleCache(initialCache(CLE_CACHE_KEY)) ?? EMPTY_CLE_DATA);
   const cleDataRef = useRef(cleData);
   cleDataRef.current = cleData;
   const [cleLoading, setCleLoading] = useState(false);
@@ -418,27 +505,36 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const [snapshotStatus, setSnapshotStatus] = useState("");
   const [status, setStatus] = useState("");
   const [cleLiveStatus, setCleStatus] = useState("");
-  const cleStatus = cleLiveStatus || cleCacheIssue(cleData);
+  const cachedCleStatus = useMemo(() => cleCacheIssue(cleData), [cleData]);
+  const cleStatus = cleLiveStatus || cachedCleStatus;
   const [progress, setProgress] = useState("");
-  const [query, setQuery] = useState("");
-  const [genre, setGenre] = useState("");
-  const [scope, setScope] = useState("all");
   const [view, setView] = useState<AppView>(initialView);
+  const referenceFilters = useRef<ReferenceFilters>({ query: "", genre: "", scope: "all" });
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" && navigator.onLine === false,
   );
   const pageTitleRef = useRef<HTMLHeadingElement>(null);
   const syncDetailsRef = useRef<HTMLDetailsElement>(null);
+  const [openSyncDetails, setOpenSyncDetails] = useState<HTMLDetailsElement | null>(null);
   useEffect(() => {
+    if (!openSyncDetails || openSyncDetails !== syncDetailsRef.current) return;
     const closeOutside = (event: PointerEvent) => {
       const details = syncDetailsRef.current;
       if (details?.open && !details.contains(event.target as Node)) details.open = false;
     };
     document.addEventListener("pointerdown", closeOutside);
     return () => document.removeEventListener("pointerdown", closeOutside);
-  }, []);
+  }, [openSyncDetails, view]);
   const [selectedCourseCode, setSelectedCourseCode] = useState("");
-  const [gradesData, setGradesData] = useState<GradeData | null>(loadInitialGradesData);
+  const priorityCourseCode = useRef(selectedCourseCode);
+  priorityCourseCode.current = selectedCourseCode;
+  const showNotices = useCallback(() => setView("reference"), []);
+  const selectCourse = useCallback((code: string) => {
+    setSelectedCourseCode(code);
+    setView("courses");
+  }, []);
+  const closeAnnouncement = useCallback(() => setSelectedAnnouncement(null), []);
+  const [gradesData, setGradesData] = useState(() => validateGradesCache(initialCache(GRADES_CACHE_KEY)));
   const gradesDataRef = useRef(gradesData);
   gradesDataRef.current = gradesData;
   const requestedSyncs = useRef(new Set<SyncTarget>());
@@ -447,34 +543,29 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const [gradesLoading, setGradesLoading] = useState(false);
   const [gradesStatus, setGradesStatus] = useState("");
   const updateLock = useRef(false);
+  const dashboardFailureFallback = useRef<DashboardFailures | null>(null);
   const authCheckLock = useRef(false);
   const snapshotLock = useRef(false);
   const gradesLock = useRef(false);
   const [authChecking, setAuthChecking] = useState(false);
   const [showManualLoginModal, setShowManualLoginModal] = useState(false);
   const [pendingAction, setPendingAction] = useState<"dashboard" | "grades" | null>(null);
-  const [authSettings, setAuthSettings] = useState<AuthSettings | null>(null);
+  const [authSettings, setAuthSettings] = useState<AuthSettings | null>();
+  const [authSettingsError, setAuthSettingsError] = useState("");
   const autoSyncEnabled = useRef(false);
   autoSyncEnabled.current = Boolean(authSettings?.configured && authSettings.enabled);
-  const [freshnessClock, setFreshnessClock] = useState(Date.now());
+  const [freshnessClock, setFreshnessClock] = useState(Date.now);
+  const refreshSnapshotAvailability = useCallback(() => setFreshnessClock(Date.now()), []);
   const [selectedAnnouncement, setSelectedAnnouncement] = useState<CleAnnouncement | null>(null);
-  const [materialCourse, setMaterialCourse] = useState<CourseSummary | null>(null);
-  const [materialList, setMaterialList] = useState<CleMaterialList | null>(null);
-  const [materialLoading, setMaterialLoading] = useState(false);
-  const [materialError, setMaterialError] = useState("");
-  const [materialDownloadingId, setMaterialDownloadingId] = useState("");
-  const [materialBatchProgress, setMaterialBatchProgress] = useState("");
-  const materialRequestId = useRef(0);
-  const unsavedResources = useRef(new Set<string>());
-  const recordCacheWrite = (key: string, result: StorageWriteResult) => {
-    if (result.ok) unsavedResources.current.delete(key);
-    else unsavedResources.current.add(key);
+  const unsavedResources = useRef(new Set<CacheKey>());
+  const recordCacheWrite = useCallback((key: CacheKey, result: StorageWriteResult) => {
+    if (result.ok) {
+      cacheRaw.current[key] = readCacheRaw(key);
+      unsavedResources.current.delete(key);
+    } else {
+      unsavedResources.current.add(key);
+    }
     return storageWriteFailure(result);
-  };
-
-  useEffect(() => {
-    const intervalId = window.setInterval(() => setFreshnessClock(Date.now()), 15 * 1000);
-    return () => window.clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
@@ -495,31 +586,34 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
 
   useEffect(() => {
     const refreshAuthSettings = () => {
-      void loadAuthSettings()
-        .then(setAuthSettings)
-        .catch(() => setAuthSettings(null));
+      void loadAuthSettings().then((settings) => {
+        setAuthSettings(settings);
+        setAuthSettingsError("");
+      }).catch((error: unknown) => {
+        setAuthSettings(null);
+        setAuthSettingsError(error instanceof Error ? error.message : String(error));
+      });
     };
     refreshAuthSettings();
     window.addEventListener("focus", refreshAuthSettings);
     return () => window.removeEventListener("focus", refreshAuthSettings);
   }, []);
 
-  const updateKoan = async (refreshRecent = false): Promise<KoanData | null> => {
+  const updateKoan = useCallback(async (
+    refreshRecent: boolean,
+    authTask: Promise<KoanLogin> | undefined,
+  ): Promise<KoanData | null> => {
     setLoading(true);
     setStatus("ログイン状態を確認しています");
     try {
       const data = dataRef.current;
-      if (isKoanCacheFresh(data, refreshRecent)) {
-        setStatus(`キャッシュ表示中 / 更新 ${fmtTime(data.lightUpdatedAt)}`);
-        return data;
-      }
-      const auth = await ensureKoanLogin();
-      if (auth.loginStarted) setStatus("自動ログイン完了 / データを取得しています");
+      const auth = await authTask;
+      if (auth?.loginStarted) setStatus("自動ログイン完了 / データを取得しています");
       else setStatus("データを取得しています");
       const result = await refreshLight(data, {
         refreshRecent,
-        portalHtml: auth.portalHtml,
-        portalUrl: auth.portalUrl,
+        portalHtml: auth?.portalHtml,
+        portalUrl: auth?.portalUrl,
         onProgress: (value) => {
           if (value) setStatus(value);
         },
@@ -544,19 +638,25 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [recordCacheWrite]);
 
-  const updateCle = async (
-    refreshRecent = false,
-    activeCoursesTask: Promise<CourseRegistration[]> = Promise.resolve(data.courses),
+  const updateCle = useCallback(async (
+    refreshRecent: boolean,
+    activeCoursesTask: Promise<CourseRegistration[]>,
+    koanAuthBeforeCle: Promise<KoanLogin> | undefined,
   ) => {
     setCleLoading(true);
-    setCleStatus("ログイン状態を確認しています");
+    setCleStatus(koanAuthBeforeCle ? CLE_WAITING_FOR_KOAN : "ログイン状態を確認しています");
     try {
       const cleData = cleDataRef.current;
-      if (isCleCacheFresh(cleData, refreshRecent)) {
-        setCleStatus(`キャッシュ表示中 / 更新 ${fmtTime(cleData.updatedAt)}`);
-        return true;
+      if (koanAuthBeforeCle) {
+        try {
+          await koanAuthBeforeCle;
+        } catch {
+          setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました");
+          return undefined;
+        }
+        setCleStatus("ログイン状態を確認しています");
       }
       const [auth, activeCourses] = await Promise.all([
         ensureCleLogin(),
@@ -575,7 +675,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
             title: course.title,
             year: course.year,
           })),
-          priorityCourseCode: selectedCourseCode,
+          priorityCourseCode: priorityCourseCode.current,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -592,7 +692,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
             title: course.title,
             year: course.year,
           })),
-          priorityCourseCode: selectedCourseCode,
+          priorityCourseCode: priorityCourseCode.current,
           bypassBackoff: true,
         });
       }
@@ -620,96 +720,14 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     } finally {
       setCleLoading(false);
     }
-  };
+  }, [recordCacheWrite]);
 
-  const openMaterials = async (course: CourseSummary, force = false) => {
-    if (!course.cleCourse || materialDownloadingId || materialBatchProgress) return;
-    const requestId = materialRequestId.current + 1;
-    materialRequestId.current = requestId;
-    const cached = getCachedCourseMaterials(course.cleCourse.courseId);
-    setMaterialCourse(course);
-    setMaterialList(cached);
-    setMaterialError(
-      cached?.complete === false
-        ? cached.warnings?.join(" / ") || "資料一覧の一部を取得できていません。"
-        : "",
-    );
-    setMaterialBatchProgress("");
-    const cacheCanBeShownWithoutRefresh = Boolean(
-      !force && cached && isMaterialCacheFresh(cached),
-    );
-    setMaterialLoading(!cacheCanBeShownWithoutRefresh);
-    if (cacheCanBeShownWithoutRefresh) return;
-
-    try {
-      // A cached list is useful even when CLE needs to reconnect. Show it
-      // immediately and let the refresh continue behind the list.
-      const auth = await ensureCleLogin();
-      if (requestId !== materialRequestId.current) return;
-      const result = await fetchCourseMaterials(course.cleCourse.courseId, auth.tabId, force);
-      if (requestId !== materialRequestId.current) return;
-      setMaterialList(result);
-      setMaterialError(
-        result.complete === false
-          ? result.warnings?.join(" / ") || "資料一覧の一部を取得できませんでした。"
-          : "",
-      );
-    } catch (error) {
-      if (requestId === materialRequestId.current) {
-        setMaterialError(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      if (requestId === materialRequestId.current) setMaterialLoading(false);
-    }
-  };
-
-  const materialsBusy = Boolean(materialDownloadingId || materialBatchProgress);
-
-  const downloadMaterial = async (material: CleMaterial) => {
-    setMaterialError("");
-    setMaterialDownloadingId(material.id);
-    try {
-      await downloadCourseMaterial(material);
-    } catch (error) {
-      setMaterialError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setMaterialDownloadingId("");
-    }
-  };
-
-  const downloadAllMaterials = async () => {
-    if (!materialCourse || !materialList?.materials.length) return;
-    setMaterialError("");
-    setMaterialBatchProgress(`${materialList.materials.length}件を保存中…`);
-    try {
-      const usedPaths = new Set<string>();
-      const courseFolder = safeDownloadName(materialCourse.koan.title) || "CLE資料";
-      const entries = materialList.materials.map((material, index) => {
-        const basePath = [courseFolder, ...material.folderPath, material.fileName]
-          .map(safeDownloadName)
-          .filter(Boolean)
-          .join("/") || `material-${index + 1}`;
-        const path = uniqueDownloadPath(basePath, usedPaths);
-        usedPaths.add(path);
-        return { material, filePath: path };
-      });
-      const result = await downloadCourseMaterialBatch(entries);
-      if (result.failed.length) {
-        setMaterialError(
-          `${result.failed.length}件のダウンロードに失敗しました: ${result.failed
-            .slice(0, 3)
-            .map((failure) => failure.fileName.split("/").pop())
-            .join("、")}${result.failed.length > 3 ? " ほか" : ""}`,
-        );
-      }
-    } catch (error) {
-      setMaterialError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setMaterialBatchProgress("");
-    }
-  };
-
-  const executeUpdate = async (refreshRecent = false, sequential = false) => {
+  const executeUpdate = useCallback(async (
+    refreshRecent: boolean,
+    sources: DashboardSources,
+    sequentialLogin: boolean,
+    koanAlreadyVerified = false,
+  ) => {
     if (updateLock.current) return;
     updateLock.current = true;
     try {
@@ -719,61 +737,57 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         setSyncFeedback((previous) => ({ ...previous, dashboard: "保存済みデータを表示中 · 更新は自動で再試行します" }));
         return;
       }
-      if (sequential) {
-        setCleStatus("KOANログイン完了後に更新します");
-        const refreshedKoan = await updateKoan(refreshRecent);
-        if (!refreshedKoan) {
-          setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました");
-          return false;
-        }
-        const cle = await updateCle(refreshRecent, Promise.resolve(refreshedKoan.courses));
-        return cle && !refreshedKoan.warnings?.length;
-      } else {
-        const koanTask = updateKoan(refreshRecent);
-        const activeCoursesTask = koanTask.then(
-          (refreshedKoan) => refreshedKoan?.courses || data.courses,
-        );
-        const [koan, cle] = await Promise.all([
-          koanTask,
-          updateCle(refreshRecent, activeCoursesTask),
-        ]);
-        return Boolean(koan && !koan.warnings?.length && cle);
-      }
+
+      const cachedKoan = dataRef.current;
+      // Manual status verification already established the session. refreshLight
+      // can consume the portal directly, without a separate ensure-login IPC.
+      const koanAuth = sources.koan && !koanAlreadyVerified ? ensureKoanLogin() : undefined;
+      const koanTask = sources.koan ? updateKoan(refreshRecent, koanAuth) : Promise.resolve(null);
+      const activeCoursesTask = !sources.koan || isSyncFresh(cachedKoan.coursesUpdatedAt, COURSES_REFRESH_TTL_MS)
+        ? Promise.resolve(cachedKoan.courses)
+        : koanTask.then((refreshed) => refreshed?.courses ?? cachedKoan.courses);
+
+      const [koan, cle] = await Promise.all([
+        koanTask,
+        sources.cle ? updateCle(refreshRecent, activeCoursesTask, sequentialLogin ? koanAuth : undefined) : undefined,
+      ]);
+      return { koan: sources.koan ? Boolean(koan && !koan.warnings?.length) : undefined, cle };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setStatus(message);
-      setCleStatus(message);
-      return false;
+      if (sources.koan) setStatus(message);
+      if (sources.cle) setCleStatus(message);
+      return failedDashboardSources(sources);
     } finally {
       updateLock.current = false;
     }
-  };
+  }, [updateKoan, updateCle]);
 
-  const prepareAuthenticatedAction = async (
+  const prepareAuthenticatedAction = useCallback(async (
     action: "dashboard" | "grades",
-  ): Promise<{ manualMode: boolean; mfaEnabled: boolean } | null> => {
+    sources?: DashboardSources,
+  ): Promise<{ mfaEnabled: boolean; koanAlreadyVerified: boolean } | null> => {
     const currentAuthSettings = await loadAuthSettings();
     setAuthSettings(currentAuthSettings);
     if (currentAuthSettings.configured && currentAuthSettings.enabled) {
-      return { manualMode: false, mfaEnabled: currentAuthSettings.mfaEnabled };
+      return { mfaEnabled: currentAuthSettings.mfaEnabled, koanAlreadyVerified: false };
     }
 
     const loginStatus = await checkLoginStatus();
-    const loggedIn = action === "dashboard"
-      ? loginStatus.koanLoggedIn && loginStatus.cleLoggedIn
+    const loggedIn = action === "dashboard" && sources
+      ? (!sources.koan || loginStatus.koanLoggedIn) && (!sources.cle || loginStatus.cleLoggedIn)
       : loginStatus.koanLoggedIn;
-    if (loggedIn) return { manualMode: true, mfaEnabled: currentAuthSettings.mfaEnabled };
+    if (loggedIn) return { mfaEnabled: currentAuthSettings.mfaEnabled, koanAlreadyVerified: loginStatus.koanLoggedIn };
 
     if (action === "dashboard") {
-      setStatus("手動ログインの完了を待っています");
-      setCleStatus("手動ログインの完了を待っています");
+      if (sources?.koan) setStatus("手動ログインの完了を待っています");
+      if (sources?.cle) setCleStatus("手動ログインの完了を待っています");
     } else {
       setGradesStatus("手動ログインの完了を待っています");
     }
     setPendingAction(action);
     setShowManualLoginModal(true);
     return null;
-  };
+  }, []);
 
   const cancelManualLogin = () => {
     setShowManualLoginModal(false);
@@ -786,31 +800,29 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     setPendingAction(null);
   };
 
-  const runUpdate = async (refreshRecent = false) => {
+  const runUpdate = useCallback(async (refreshRecent: boolean, sources: DashboardSources) => {
     if (authCheckLock.current || updateLock.current) return;
     authCheckLock.current = true;
     setAuthChecking(true);
-    setStatus("ログイン状態を確認しています");
-    setCleStatus("ログイン状態を確認しています");
-    let sequential = false;
+    if (sources.koan) setStatus("ログイン状態を確認しています");
+    if (sources.cle) setCleStatus("ログイン状態を確認しています");
+    let prepared;
     try {
-      const prepared = await prepareAuthenticatedAction("dashboard");
+      prepared = await prepareAuthenticatedAction("dashboard", sources);
       if (!prepared) return;
-      sequential = !prepared.mfaEnabled;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setStatus(`ログイン状態を確認できませんでした: ${message}`);
-      setCleStatus(`ログイン状態を確認できませんでした: ${message}`);
-      return;
+      if (sources.koan) setStatus(`ログイン状態を確認できませんでした: ${message}`);
+      if (sources.cle) setCleStatus(`ログイン状態を確認できませんでした: ${message}`);
+      return failedDashboardSources(sources);
     } finally {
       authCheckLock.current = false;
       setAuthChecking(false);
     }
-    return executeUpdate(refreshRecent, sequential);
-  };
-  const update = () => requestSync("dashboard", true);
+    return executeUpdate(refreshRecent, sources, !prepared.mfaEnabled, prepared.koanAlreadyVerified);
+  }, [executeUpdate, prepareAuthenticatedAction]);
 
-  const syncSnapshot = async () => {
+  const syncSnapshot = useCallback(async () => {
     if (snapshotLock.current) return;
     snapshotLock.current = true;
     setSnapshotLoading(true);
@@ -845,9 +857,9 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       setSnapshotLoading(false);
       snapshotLock.current = false;
     }
-  };
+  }, [recordCacheWrite]);
 
-  const executeGradesUpdate = async () => {
+  const executeGradesUpdate = useCallback(async () => {
     if (gradesLock.current) return;
     gradesLock.current = true;
     setGradesLoading(true);
@@ -871,9 +883,9 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       setGradesLoading(false);
       gradesLock.current = false;
     }
-  };
+  }, [recordCacheWrite]);
 
-  const updateGrades = async () => {
+  const updateGrades = useCallback(async () => {
     if (authCheckLock.current || gradesLock.current) return;
     authCheckLock.current = true;
     setAuthChecking(true);
@@ -890,53 +902,80 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       setAuthChecking(false);
     }
     return executeGradesUpdate();
-  };
+  }, [executeGradesUpdate, prepareAuthenticatedAction]);
 
-  // Read other tabs' completed writes before deciding which endpoints are due.
-  // Updating refs as well as React state keeps this decision synchronous.
-  const adoptSharedCache = () => {
-    const koan = loadCache<unknown>();
-    const nextKoan = loadInitialKoanData(koan);
-    if (koan && !unsavedResources.current.has(KOAN_CACHE_KEY) && JSON.stringify(nextKoan) !== JSON.stringify(dataRef.current)) {
-      if (nextKoan.lightUpdatedAt !== dataRef.current.lightUpdatedAt) {
-        setStatus(nextKoan.warnings?.length ? `一部未取得です: ${nextKoan.warnings.join(" / ")}` : "");
+  // Reuse the raw fingerprint used to hydrate each resource. Invalid writes
+  // and removals from another tab do not discard the last usable data in memory.
+  const adoptSharedCache = useCallback((targetKey?: CacheKey) => {
+    for (const key of targetKey ? [targetKey] : CACHE_KEYS) {
+      if (unsavedResources.current.has(key)) continue;
+      const raw = readCacheRaw(key);
+      if (raw === undefined || raw === cacheRaw.current[key]) continue;
+      cacheRaw.current[key] = raw;
+      const cached = parseCache(key, raw);
+      if (key === KOAN_CACHE_KEY) {
+        const next = validateKoanCache(cached);
+        if (!next) continue;
+        if (next.lightUpdatedAt !== dataRef.current.lightUpdatedAt) {
+          setStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
+        }
+        if (next.snapshotUpdatedAt !== dataRef.current.snapshotUpdatedAt) setSnapshotStatus("");
+        dataRef.current = next;
+        setData(next);
+      } else if (key === CLE_CACHE_KEY) {
+        const next = validateCleCache(cached);
+        if (!next) continue;
+        cleDataRef.current = next;
+        setCleData(next);
+        setCleStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
+      } else {
+        const next = validateGradesCache(cached);
+        if (!next) continue;
+        gradesDataRef.current = next;
+        setGradesData(next);
+        setGradesStatus("");
       }
-      if (nextKoan.snapshotUpdatedAt !== dataRef.current.snapshotUpdatedAt) setSnapshotStatus("");
-      dataRef.current = nextKoan;
-      setData(nextKoan);
     }
-    const cle = loadCleCache<unknown>();
-    const nextCle = loadInitialCleData(cle);
-    if (cle && !unsavedResources.current.has(CLE_CACHE_KEY) && JSON.stringify(nextCle) !== JSON.stringify(cleDataRef.current)) {
-      cleDataRef.current = nextCle;
-      setCleData(nextCle);
-      setCleStatus(nextCle.warnings?.length ? `一部未取得です: ${nextCle.warnings.join(" / ")}` : "");
-    }
-    const grades = loadInitialGradesData();
-    if (grades && !unsavedResources.current.has(GRADES_CACHE_KEY) && JSON.stringify(grades) !== JSON.stringify(gradesDataRef.current)) {
-      gradesDataRef.current = grades;
-      setGradesData(grades);
-      setGradesStatus("");
-    }
-  };
+  }, []);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if ([KOAN_CACHE_KEY, CLE_CACHE_KEY, GRADES_CACHE_KEY].includes(event.key || "") &&
-          !updateLock.current && !snapshotLock.current && !gradesLock.current) adoptSharedCache();
+      if (isCacheKey(event.key) && !updateLock.current && !snapshotLock.current && !gradesLock.current) {
+        adoptSharedCache(event.key);
+      }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [adoptSharedCache]);
 
-  const syncIsDue = (target: SyncTarget, manual: boolean) => {
+  const syncIsDue = useCallback((target: SyncTarget, manual: boolean) => {
     if (target === "dashboard") return !isKoanCacheFresh(dataRef.current, manual) || !isCleCacheFresh(cleDataRef.current, manual);
     if (target === "grades") return !isSyncFresh(gradesDataRef.current?.updatedAt, manual ? MANUAL_REFRESH_TTL_MS : GRADES_REFRESH_TTL_MS);
     return dataRef.current.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
       dataRef.current.snapshotComplete === false || !isSyncFresh(dataRef.current.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
-  };
+  }, []);
 
-  const requestSync = async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
+  const recordDashboardResult = useCallback((result: DashboardResult) => {
+    const state = readDashboardSyncState();
+    const failures = { ...(dashboardFailureFallback.current ?? readDashboardFailures(state)) };
+    const failedAt = Date.now();
+    for (const source of DASHBOARD_SOURCES) {
+      if (result[source] === true) delete failures[source];
+      if (result[source] === false) {
+        failures[source] = { count: Math.min((failures[source]?.count ?? 0) + 1, 6), failedAt };
+      }
+    }
+    // The coordinator lock covers this write and the shared attempt update.
+    // Keep both in the same storage record so cache cleanup clears both.
+    dashboardFailureFallback.current = failures;
+    if (!state) return;
+    try {
+      localStorage.setItem(SYNC_STATE_KEY, JSON.stringify({ ...state, dashboardSources: failures }));
+      dashboardFailureFallback.current = null;
+    } catch { /* Keep enforcing backoff in the current tab if storage is unavailable. */ }
+  }, []);
+
+  const requestSync = useCallback(async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
     if (manual) requestedSyncs.current.add(target);
     const feedback = (message: string) => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
     if (navigator.onLine === false) {
@@ -951,18 +990,36 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         if (manual) feedback("直近の確認結果を、通信せずに表示しています");
         return;
       }
-      const resourceRetryAt = target === "reference" ? getSnapshotAvailability().blockedUntil
-        : target === "grades" ? getGradesRetryAt()
-        : Math.max(
-          isKoanCacheFresh(dataRef.current, manual) ? 0 : getLightRetryAt(),
-          isCleCacheFresh(cleDataRef.current, manual) ? 0 : getCleRetryAt(),
-        );
-      // The upgraded terminal check gets one attempt without inheriting the
-      // legacy pagination failure's scheduler penalty. Resource leases and
-      // the one-minute request cooldown remain in force.
-      const recoveryUpgrade = target === "dashboard" && needsMessageRecoveryUpgrade(cleDataRef.current);
-      const retryAt = Math.max(resourceRetryAt, recoveryUpgrade ? 0 : syncRetryAt(target, manual && !scheduled));
-      if (retryAt > Date.now() && !loginApproved) {
+      const now = Date.now();
+      const explicitRetry = manual && !scheduled;
+      const retryAt = syncRetryAt(target, explicitRetry);
+      let sources: DashboardSources | null = null;
+      let blocked: boolean;
+      if (target === "dashboard") {
+        const failures = dashboardFailureFallback.current ?? readDashboardFailures(readDashboardSyncState());
+        const sharedCooldown = explicitRetry ? retryAt : syncRetryAt(target, true);
+        const sourceReady = (source: DashboardSource, resourceRetryAt: number) => {
+          const failure = failures?.[source];
+          const ownRetryAt = failure
+            ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
+            : 0;
+          const recoveryUpgrade = source === "cle" && !failure && needsMessageRecoveryUpgrade(cleDataRef.current);
+          // Keep the full scheduler floor for failing sources and old records
+          // without source attribution. A healthy peer keeps the shared cooldown.
+          const sharedRetryAt = loginApproved || recoveryUpgrade ? 0
+            : failure || !failures ? retryAt : sharedCooldown;
+          return Math.max(resourceRetryAt, ownRetryAt, sharedRetryAt) <= now;
+        };
+        sources = {
+          koan: !isKoanCacheFresh(dataRef.current, manual) && sourceReady("koan", getLightRetryAt()),
+          cle: !isCleCacheFresh(cleDataRef.current, manual) && sourceReady("cle", getCleRetryAt()),
+        };
+        blocked = !sources.koan && !sources.cle;
+      } else {
+        const resourceRetryAt = target === "grades" ? getGradesRetryAt() : getSnapshotAvailability().blockedUntil;
+        blocked = Math.max(resourceRetryAt, retryAt) > now && !loginApproved;
+      }
+      if (blocked) {
         if (manual) feedback("保存済みデータを表示中 · 更新は自動で再試行します");
         return;
       }
@@ -974,13 +1031,22 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       let succeeded = false;
       let completedAttempt = false;
       try {
-        const result = target === "dashboard"
-          ? await (loginApproved ? executeUpdate(manual, true) : runUpdate(manual))
+        const result = sources
+          ? await (loginApproved ? executeUpdate(manual, sources, true) : runUpdate(manual, sources))
           : target === "reference" ? await syncSnapshot()
           : await (loginApproved ? executeGradesUpdate() : updateGrades());
-        succeeded = result === true;
         completedAttempt = result !== undefined;
-        if (manual && completedAttempt && (result === false || syncIsDue(target, false))) requestedSyncs.current.add(target);
+        let failed = result === false;
+        if (typeof result === "object") {
+          recordDashboardResult(result);
+          succeeded = result.koan === true || result.cle === true;
+          failed = result.koan === false || result.cle === false;
+        } else {
+          succeeded = result === true;
+        }
+        if (manual && completedAttempt && (failed || syncIsDue(target, target === "dashboard"))) {
+          requestedSyncs.current.add(target);
+        }
       } finally {
         // A denied lease or a login prompt did not attempt a resource fetch.
         if (completedAttempt) finishSyncAttempt(target, succeeded);
@@ -998,7 +1064,9 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       return true;
     });
     if (!acquired && manual) feedback("別の更新が進行中です · 完了後に自動で確認します");
-  };
+  }, [adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
+
+  const update = useCallback(() => void requestSync("dashboard", true), [requestSync]);
 
   useAutoSync(async () => {
     if (showManualLoginModal || authCheckLock.current) return;
@@ -1012,53 +1080,66 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     }
   }, `${view}:${Boolean(authSettings?.configured && authSettings.enabled)}`);
 
-  const notices = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return data.notices
-      .filter((notice) => {
-        const text = [notice.title, notice.department, notice.author]
-          .join(" ")
-          .toLowerCase();
-        if (needle && !text.includes(needle)) return false;
-        if (genre && notice.genre !== genre) return false;
-        if (scope === "unread" && !notice.unread) return false;
-        if (scope === "important" && !isImportantNotice(notice)) return false;
-        if (scope === "attention" && attentionScore(notice) < 120) return false;
-        if (scope === "benefits" && !noticeBenefit(notice)) return false;
-        return true;
-      })
-      .sort((a, b) => Number(isImportantNotice(b)) - Number(isImportantNotice(a)) || attentionScore(b) - attentionScore(a));
-  }, [data.notices, genre, query, scope]);
-
   const snapshotExpired =
     data.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
     isExpired(data.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
-  const snapshotAvailability = getSnapshotAvailability();
+  const snapshotAvailability = useMemo(
+    () => view === "reference" ? getSnapshotAvailability() : null,
+    [view, freshnessClock, snapshotLoading, data.snapshotUpdatedAt],
+  );
   const snapshotNow = Math.max(freshnessClock, Date.now());
-  const snapshotBlocked = snapshotAvailability.blockedUntil > snapshotNow;
+  const snapshotBlockedUntil = snapshotAvailability?.blockedUntil ?? 0;
+  const snapshotBlocked = snapshotBlockedUntil > snapshotNow;
+  useEffect(() => {
+    if (view !== "reference") return;
+    let interval: number | undefined;
+    const resetTimer = () => {
+      window.clearInterval(interval);
+      if (snapshotBlocked && document.visibilityState !== "hidden") {
+        interval = window.setInterval(refreshSnapshotAvailability, 15_000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") refreshSnapshotAvailability();
+      resetTimer();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (document.visibilityState !== "hidden" &&
+        /^koan-plus-(?:snapshot-|notice-resolve-lease-)/.test(event.key ?? "")) refreshSnapshotAvailability();
+    };
+    resetTimer();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("storage", onStorage);
+      window.clearInterval(interval);
+    };
+  }, [view, snapshotBlocked, refreshSnapshotAvailability]);
   const snapshotWaitMinutes = Math.max(
     1,
-    Math.ceil((snapshotAvailability.blockedUntil - snapshotNow) / (60 * 1000)),
+    Math.ceil((snapshotBlockedUntil - snapshotNow) / (60 * 1000)),
   );
-  const snapshotBlockedStatus = snapshotAvailability.reason === "syncing"
+  const snapshotBlockedStatus = snapshotAvailability?.reason === "syncing"
     ? "別の画面で掲示を同期中です"
-    : snapshotAvailability.reason === "resolving"
+    : snapshotAvailability?.reason === "resolving"
       ? "掲示を検索中です"
-      : snapshotAvailability.reason === "completed"
+      : snapshotAvailability?.reason === "completed"
         ? `掲示同期 ${fmtTime(data.snapshotUpdatedAt)}`
         : `掲示同期の再試行まで約${snapshotWaitMinutes}分`;
-  const markNoticeRead = (openedNotice: Notice) => {
+  const markNoticeRead = useCallback((openedNotice: Notice) => {
     const openedKey = noticeKey(openedNotice);
     const current = dataRef.current;
+    if (!openedNotice.unread && !current.notices.some((notice) => notice.unread && noticeKey(notice) === openedKey)) return;
     const notices = current.notices.map((notice) =>
-      noticeKey(notice) === openedKey ? { ...notice, unread: false } : notice,
+      notice.unread && noticeKey(notice) === openedKey ? { ...notice, unread: false } : notice,
     );
     const next = { ...current, notices };
     const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
     dataRef.current = next;
     setData(next);
     if (writeFailure) setStatus(writeFailure);
-  };
+  }, [recordCacheWrite]);
 
   const updateTimes = [
     data.scheduleUpdatedAt,
@@ -1073,12 +1154,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     cleData.messagesUpdatedAt,
     cleData.taskStatusesUpdatedAt,
   ];
-  const latestUpdatedAt = updateTimes.every(Boolean)
-    ? (() => {
-      const sorted = [...(updateTimes as string[])].sort();
-      return sorted[sorted.length - 1] || null;
-    })()
-    : null;
+  const latestUpdatedAt = updateTimes.every(Boolean) ? latestTimestamp(...updateTimes) : null;
   const viewTitle = {
     dashboard: "ホーム",
     courses: "授業",
@@ -1181,10 +1257,13 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       />
 
       <header className={`app-topbar${activeSync ? " is-syncing" : ""}`}>
+        {activeSync && <span className="sync-sweep-track" aria-hidden="true" />}
         <h1 ref={pageTitleRef} tabIndex={-1}>{viewTitle}</h1>
         <div className="topbar-actions">
           <div className="update-group">
-            <details ref={syncDetailsRef} key={view} className="sync-details" onBlur={(event) => {
+            <details ref={syncDetailsRef} key={view} className="sync-details" onToggle={(event) => {
+              setOpenSyncDetails(event.currentTarget.open ? event.currentTarget : null);
+            }} onBlur={(event) => {
               if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
             }} onKeyDown={(event) => {
               if (event.key === "Escape") {
@@ -1250,7 +1329,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
               {topbarState.label}
             </button>
           </div>
-          <ThemeToggle onToggle={() => setTheme(theme === "light" ? "dark" : "light")} theme={theme} />
+          <ThemeToggle onToggle={toggleTheme} theme={theme} />
         </div>
       </header>
 
@@ -1266,52 +1345,23 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
             koanIssue={hasKoanError || hasKoanPartial ? status : ""}
             cleIssue={hasCleError || hasClePartial ? cleStatus : ""}
             onRetry={update}
-            onShowNotices={() => setView("reference")}
+            onShowNotices={showNotices}
             data={data}
             loading={loading || authChecking}
             onOpenNotice={markNoticeRead}
-            onSelectCourse={(code) => {
-              setSelectedCourseCode(code);
-              setView("courses");
-            }}
+            onSelectCourse={selectCourse}
             onOpenAnnouncement={setSelectedAnnouncement}
-          />
-        ) : view === "courses" ? (
-          <CoursesPage
-            cleData={cleData}
-            data={data}
-            loading={loading || cleLoading || authChecking}
-            status={courseStatus}
-            error={showUpdateError}
-            loaded={koanLoaded || cleLoaded}
-            onOpenNotice={markNoticeRead}
-            selectedCode={selectedCourseCode}
-            onSelectCode={setSelectedCourseCode}
-            onOpenAnnouncement={setSelectedAnnouncement}
-            onOpenMaterials={openMaterials}
-            materialsBusy={materialsBusy}
-            materialsPanel={materialCourse?.code === selectedCourseCode ? <CourseMaterialsContent
-              list={materialList} loading={materialLoading} error={materialError}
-              downloadingId={materialDownloadingId} batchProgress={materialBatchProgress}
-              onDownload={downloadMaterial} onDownloadAll={downloadAllMaterials}
-              onRefresh={() => void openMaterials(materialCourse, true)}
-            /> : null}
           />
         ) : view === "reference" ? (
           <ReferenceDesk
-            genre={genre}
+            filters={referenceFilters}
             allNotices={data.notices}
-            notices={notices}
             loading={snapshotLoading}
             error={snapshotError ? snapshotStatus : ""}
             partial={snapshotPartial ? snapshotStatus : ""}
             loaded={Boolean(data.snapshotUpdatedAt || data.noticesUpdatedAt)}
-            onGenreChange={setGenre}
             onOpen={markNoticeRead}
-            onQueryChange={setQuery}
-            onScopeChange={setScope}
-            query={query}
-            scope={scope}
+            onAvailabilityChange={refreshSnapshotAvailability}
           />
         ) : view === "grades" ? (
           <Grades
@@ -1319,7 +1369,26 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
             loading={gradesLoading || authChecking}
             status={gradesStatus}
           />
-        ) : <Settings onAuthSettingsChange={setAuthSettings} />}
+        ) : view === "settings" ? (
+          <Settings
+            initialSettings={authSettings}
+            initialSettingsError={authSettings === null ? authSettingsError : ""}
+            onAuthSettingsChange={setAuthSettings}
+          />
+        ) : null}
+        <CoursesPage
+          active={view === "courses"}
+          cleData={cleData}
+          data={data}
+          loading={loading || cleLoading || authChecking}
+          status={courseStatus}
+          error={showUpdateError}
+          loaded={koanLoaded || cleLoaded}
+          onOpenNotice={markNoticeRead}
+          selectedCode={selectedCourseCode}
+          onSelectCode={setSelectedCourseCode}
+          onOpenAnnouncement={setSelectedAnnouncement}
+        />
       </main>
 
       {showManualLoginModal && (
@@ -1352,38 +1421,54 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       )}
 
       {selectedAnnouncement && (
-        <Modal
-          className="announcement-modal"
-          labelledBy="announcement-modal-title"
-          onDismiss={() => setSelectedAnnouncement(null)}
-        >
-          <h3 className="modal-title" id="announcement-modal-title">{selectedAnnouncement.title}</h3>
-          <p className="modal-meta">
-            {courseDisplayName(selectedAnnouncement.courseName)} / {fmtDue(selectedAnnouncement.created)}
-          </p>
-          <div
-            className="announcement-modal-body markdown-body"
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(selectedAnnouncement.body) }}
-          />
-          <div className="modal-actions">
-            <button className="modal-btn cancel" onClick={() => setSelectedAnnouncement(null)} type="button">
-              閉じる
-            </button>
-          </div>
-        </Modal>
+        <AnnouncementModal announcement={selectedAnnouncement} onClose={closeAnnouncement} />
       )}
-
 
     </div>
   );
 }
+
+const AnnouncementModal = memo(function AnnouncementModal({
+  announcement, onClose,
+}: {
+  announcement: CleAnnouncement;
+  onClose: () => void;
+}) {
+  const [sanitization, setSanitization] = useState<{ body: string; html: string | null } | null>(null);
+  const { body } = announcement;
+  const result = sanitization?.body === body ? sanitization : null;
+  useEffect(() => {
+    let active = true;
+    void import("dompurify").then(({ default: purifier }) => {
+      if (active) setSanitization({ body, html: purifier.sanitize(body) });
+    }).catch(() => {
+      if (active) setSanitization({ body, html: null });
+    });
+    return () => { active = false; };
+  }, [body]);
+
+  return (
+    <Modal className="announcement-modal" labelledBy="announcement-modal-title" onDismiss={onClose}>
+      <h3 className="modal-title" id="announcement-modal-title">{announcement.title}</h3>
+      <p className="modal-meta">{courseDisplayName(announcement.courseName)} / {fmtDue(announcement.created)}</p>
+      {result?.html === null ? (
+        <div className="announcement-modal-body markdown-body">{body}</div>
+      ) : (
+        <div className="announcement-modal-body markdown-body" dangerouslySetInnerHTML={{ __html: result?.html ?? "" }} />
+      )}
+      <div className="modal-actions">
+        <button className="modal-btn cancel" onClick={onClose} type="button">閉じる</button>
+      </div>
+    </Modal>
+  );
+});
 
 function getContactUrl(includeUserAgent = true) {
   const baseUrl = "https://docs.google.com/forms/d/e/1FAIpQLSdo3KmL2KnbDLtqgQfjtqO2NG7W6M0rTVeEJ4I5aPyJ2HsQyA/viewform";
   const chromeObj = typeof window !== "undefined" ? (window as any).chrome : undefined;
   const version = chromeObj && chromeObj.runtime?.getManifest
     ? chromeObj.runtime.getManifest().version
-    : packageJson.version;
+    : APP_VERSION;
 
   const params = new URLSearchParams();
   params.append("entry.206461699", version);
@@ -1395,7 +1480,7 @@ function getContactUrl(includeUserAgent = true) {
   return `${baseUrl}?${params.toString()}`;
 }
 
-function Sidebar({
+const Sidebar = memo(function Sidebar({
   onViewChange,
   view,
 }: {
@@ -1410,8 +1495,8 @@ function Sidebar({
     ["settings", "設定"],
   ] as const;
 
-  const firefox = isFirefoxDataConsentEnv();
-  const contactUrl = getContactUrl(!firefox);
+  const firefox = useMemo(isFirefoxDataConsentEnv, []);
+  const contactUrl = useMemo(() => getContactUrl(!firefox), [firefox]);
   const handleContactClick = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!firefox) return;
     event.preventDefault();
@@ -1455,7 +1540,7 @@ function Sidebar({
       </div>
     </aside>
   );
-}
+});
 
 // Normal navigation starts immediately. If the session expired, the official
 // page redirects to login and auth-content.js applies the user's saved settings.
@@ -1491,18 +1576,21 @@ const EMPTY_AUTH_SETTINGS: AuthSettings = {
   idHint: "",
 };
 
-function Settings({
+const Settings = memo(function Settings({
+  initialSettings,
+  initialSettingsError,
   onAuthSettingsChange,
 }: {
-  onAuthSettingsChange?: (settings: AuthSettings) => void;
+  initialSettings: AuthSettings | null | undefined;
+  initialSettingsError: string;
+  onAuthSettingsChange: (settings: AuthSettings) => void;
 }) {
-  const [settings, setSettings] = useState(EMPTY_AUTH_SETTINGS);
-  const [persistedSettings, setPersistedSettings] = useState(EMPTY_AUTH_SETTINGS);
+  const [settings, setSettings] = useState(initialSettings ?? EMPTY_AUTH_SETTINGS);
   const [id, setId] = useState("");
   const [password, setPassword] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
-  const [mfaConsent, setMfaConsent] = useState(false);
-  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaConsent, setMfaConsent] = useState(initialSettings?.mfaEnabled ?? false);
+  const [mfaEnabled, setMfaEnabled] = useState(initialSettings?.mfaEnabled ?? false);
   const [status, setStatus] = useState("");
   const [saving, setSaving] = useState(false);
   const [editingCredentials, setEditingCredentials] = useState(false);
@@ -1526,53 +1614,59 @@ function Settings({
   const mfaRegistrationTabIdRef = useRef<number | null>(null);
   const mfaRegistrationCleanupRef = useRef<(() => void) | null>(null);
   const settingsMountedRef = useRef(true);
-  const [storageUsage, setStorageUsage] = useState(() => getStorageUsage());
+  const [storageUsage, setStorageUsage] = useState<ReturnType<typeof getStorageUsage> | null>(null);
   const [showCacheDeleteModal, setShowCacheDeleteModal] = useState(false);
   const [cacheClearing, setCacheClearing] = useState(false);
+
+  const readSavedMfaSecrets = useCallback(async () => {
+    try {
+      const secrets = await getSavedMfaSecrets();
+      if (secrets.configured && secrets.totpSecret) {
+        return { totpSecret: secrets.totpSecret, temporaryCancelCode: secrets.temporaryCancelCode || "" };
+      }
+    } catch (error) {
+      console.error("Failed to load saved MFA secrets:", error);
+    }
+    return null;
+  }, []);
 
   const reloadSettings = async () => {
     try {
       const next = await loadAuthSettings();
-      setSettings(next);
-      setPersistedSettings(next);
-      onAuthSettingsChange?.(next);
-      setMfaEnabled(next.mfaEnabled);
-      setMfaConsent(next.mfaEnabled);
-      if (next.configured) setSetupStarted(false);
-      try {
-        const secrets = await getSavedMfaSecrets();
-        if (secrets.configured && secrets.totpSecret) {
-          const nextSecrets = {
-            totpSecret: secrets.totpSecret,
-            temporaryCancelCode: secrets.temporaryCancelCode || "",
-          };
-          setSavedSecrets(nextSecrets);
-          return nextSecrets;
-        }
-      } catch (e) {
-        console.error("Failed to load saved MFA secrets:", e);
-      }
-      setSavedSecrets(null);
-      return null;
+      const secrets = await readSavedMfaSecrets();
+      applyAuthSettings(next);
+      setSavedSecrets(secrets);
+      onAuthSettingsChange(next);
+      return secrets;
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
       return null;
     }
   };
 
-  useEffect(() => {
-    void reloadSettings();
+  const appliedAuthSettings = useRef<AuthSettings | null>(null);
+  const applyAuthSettings = useCallback((next: AuthSettings) => {
+    appliedAuthSettings.current = next;
+    setSettings(next);
+    setMfaEnabled(next.mfaEnabled);
+    setMfaConsent(next.mfaEnabled);
+    if (next.configured) setSetupStarted(false);
+  }, []);
 
-    const handleFocus = () => {
-      void reloadSettings();
+  useEffect(() => {
+    if (!initialSettings) return;
+    if (appliedAuthSettings.current === initialSettings) return;
+    applyAuthSettings(initialSettings);
+    let active = true;
+    void readSavedMfaSecrets().then((secrets) => {
+      if (active && appliedAuthSettings.current === initialSettings) setSavedSecrets(secrets);
+    });
+    return () => {
+      active = false;
+      // StrictMode's effect replay still needs to load the secrets.
+      if (appliedAuthSettings.current === initialSettings) appliedAuthSettings.current = null;
     };
-    window.addEventListener("focus", handleFocus);
-    return () => window.removeEventListener("focus", handleFocus);
-  }, []);
-
-  useEffect(() => {
-    setStorageUsage(getStorageUsage());
-  }, []);
+  }, [initialSettings, applyAuthSettings, readSavedMfaSecrets]);
 
   useEffect(() => {
     if (!showMfaWizardModal) return;
@@ -1604,9 +1698,9 @@ function Settings({
   const canSaveManualTotp = !saving && settings.mfaEnabled && Boolean(totpSecret.trim());
 
   const refreshStorageUsage = () => setStorageUsage(getStorageUsage());
-  const managedStorageBytes = storageUsage.entries
-    .filter((entry) => entry.managed)
-    .reduce((total, entry) => total + entry.utf8Bytes, 0);
+  const managedStorageBytes = storageUsage?.entries.reduce(
+    (total, entry) => entry.managed ? total + entry.utf8Bytes : total, 0,
+  ) ?? 0;
 
   const exportCache = () => {
     const result = exportCacheJson();
@@ -1623,6 +1717,7 @@ function Settings({
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      refreshStorageUsage();
       setStatus(`キャッシュを書き出しました（${formatStorageBytes(result.bytes)}）。認証情報は含まれていません。`);
     } catch (error) {
       setStatus(`キャッシュを書き出せませんでした: ${error instanceof Error ? error.message : String(error)}`);
@@ -1804,39 +1899,35 @@ function Settings({
     setMfaWizardStep("consent");
   };
 
-  const qrCanvasRef = (node: HTMLCanvasElement | null) => {
-    if (node && savedSecrets?.totpSecret) {
-      const uri = `otpauth://totp/osaka-u?secret=${savedSecrets.totpSecret}&issuer=osaka-u`;
-      QRCode.toCanvas(node, uri, { width: 200, margin: 2 }, (error) => {
-        if (error) console.error("Failed to generate QR code:", error);
-      });
-    }
-  };
-
+  const qrCanvasRef = useRef<HTMLCanvasElement>(null);
+  const savedTotpSecret = savedSecrets?.totpSecret;
+  useEffect(() => {
+    if (!showMfaWizardModal || mfaWizardStep !== "qr" || !savedTotpSecret) return;
+    const canvas = qrCanvasRef.current;
+    if (!canvas) return;
+    let active = true;
+    void import("qrcode").then(({ default: qrCode }) => {
+      if (!active) return;
+      const uri = `otpauth://totp/osaka-u?secret=${savedTotpSecret}&issuer=osaka-u`;
+      return qrCode.toCanvas(canvas, uri, { width: 200, margin: 2 });
+    }).catch((error) => {
+      if (active) console.error("Failed to generate QR code:", error);
+    });
+    return () => { active = false; };
+  }, [showMfaWizardModal, mfaWizardStep, savedTotpSecret]);
 
   const run = async (task: () => Promise<AuthSettings>, success: string) => {
     setSaving(true);
     try {
       const next = await task();
-      setSettings(next);
-      setPersistedSettings(next);
-      onAuthSettingsChange?.(next);
+      applyAuthSettings(next);
+      onAuthSettingsChange(next);
       setId("");
       setPassword("");
       setTotpSecret("");
-      setMfaEnabled(next.mfaEnabled);
-      setMfaConsent(next.mfaEnabled);
       setEditingCredentials(false);
       setSetupStarted(false);
-      try {
-        const secrets = await getSavedMfaSecrets();
-        setSavedSecrets(secrets.configured && secrets.totpSecret ? {
-          totpSecret: secrets.totpSecret,
-          temporaryCancelCode: secrets.temporaryCancelCode || "",
-        } : null);
-      } catch {
-        setSavedSecrets(null);
-      }
+      setSavedSecrets(await readSavedMfaSecrets());
       setStatus(success);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
@@ -1984,7 +2075,7 @@ function Settings({
       <div className="settings-container">
         {/* 左カラム：操作系 */}
         <div className="settings-main">
-          {!settings.configured ? (
+          {initialSettings === undefined ? null : !settings.configured ? (
             <section className="section settings-card setup-card">
               {!setupStarted ? (
                 <>
@@ -2288,7 +2379,9 @@ function Settings({
               </section>
             </>
           )}
-          <details className="section settings-card storage-management-card">
+          <details className="section settings-card storage-management-card" onToggle={(event) => {
+            if (event.currentTarget.open) refreshStorageUsage();
+          }}>
             <summary className="storage-management-summary"><h2>データ管理</h2><span>キャッシュ・バックアップ</span></summary>
             <div className="storage-management-body">
               <dl className="storage-usage-summary">
@@ -2298,10 +2391,10 @@ function Settings({
                 </div>
                 <div>
                   <dt>全体の使用量</dt>
-                  <dd>{storageUsage.ok ? formatStorageBytes(storageUsage.totalUtf8Bytes) : "確認できません"}</dd>
+                  <dd>{storageUsage?.ok ? formatStorageBytes(storageUsage.totalUtf8Bytes) : "確認できません"}</dd>
                 </div>
               </dl>
-              {!storageUsage.ok && (
+              {storageUsage?.ok === false && (
                 <p className="storage-management-error" role="alert">
                   保存領域を確認できません。{storageUsage.error?.message || "ブラウザの設定を確認してください。"}
                 </p>
@@ -2310,7 +2403,7 @@ function Settings({
                 書き出しにはKOAN/CLEのキャッシュだけが含まれ、認証情報・テーマ・同意情報は含まれません。キャッシュ削除後もそれらは保持されます。
               </p>
               <div className="storage-management-actions">
-                <button className="secondary-action" disabled={!storageUsage.ok} onClick={exportCache} type="button">
+                <button className="secondary-action" disabled={!storageUsage?.ok} onClick={exportCache} type="button">
                   キャッシュを書き出す
                 </button>
                 <button className="danger-text-action" disabled={cacheClearing} onClick={() => setShowCacheDeleteModal(true)} type="button">
@@ -2322,9 +2415,9 @@ function Settings({
               </button>
             </div>
           </details>
-          {status && (
+          {(status || initialSettingsError) && (
             <p className="settings-status" aria-live="polite" role="status">
-              {status}
+              {status || initialSettingsError}
             </p>
           )}
         </div>
@@ -2619,17 +2712,10 @@ function Settings({
     </div>
 
   );
-}
+});
 
 function fmtDue(value: string | null) {
-  if (!value) return "期限なし";
-  return new Intl.DateTimeFormat("ja-JP", {
-    month: "numeric",
-    day: "numeric",
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(value));
+  return value ? dueFormatter.format(new Date(value)) : "期限なし";
 }
 
 function dueLabel(value: string | null) {
@@ -2654,8 +2740,12 @@ function taskLabel(task: CleTask) {
   return dueLabel(task.dueAt);
 }
 
+function isCompletedTask(task: CleTask) {
+  return task.status === "提出済み" || task.status === "採点済み";
+}
+
 function taskDisplayStatus(task: CleTask): CleTask["status"] {
-  if (["提出済み", "採点済み"].includes(task.status)) return task.status;
+  if (isCompletedTask(task)) return task.status;
   if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() < Date.now())) {
     return "期限切れ";
   }
@@ -2680,25 +2770,35 @@ function taskTone(task: CleTask) {
   return "neutral";
 }
 
+const COURSE_CODE_PREFIX = /^[^:]+:\s*\d+\s*/;
+const COURSE_NAME_SEPARATOR = /\s*\/\s*/;
+const COURSE_NAME_ANNOTATION = /\s*【[^】]*】/g;
+const COURSE_NAME_SLOT = /\s+[月火水木金土日]\d+\s*$/;
+const CANCELLED_COURSE = /【取消】|取消/;
+const CANCELLED_PREFIX = /^【取消】/;
+const COURSE_NAME_SPACES = /[ 　]+/g;
+const CLE_TIMETABLE_CODE = /^\d{4}-\d{2}-(\d{6})-/;
+const COURSE_SLOT = /([月火水木金土日])\s*(\d+)/g;
+
 function courseDisplayName(value: string) {
-  const withoutCode = value.replace(/^[^:]+:\s*\d+\s*/, "");
-  const japanese = withoutCode.split(/\s*\/\s*/)[0];
+  const withoutCode = value.replace(COURSE_CODE_PREFIX, "");
+  const japanese = withoutCode.split(COURSE_NAME_SEPARATOR)[0];
   return japanese
-    .replace(/\s*【[^】]*】/g, "")
-    .replace(/\s+[月火水木金土日]\d+\s*$/, "")
+    .replace(COURSE_NAME_ANNOTATION, "")
+    .replace(COURSE_NAME_SLOT, "")
     .trim() || value;
 }
 
 function normalizeCourseTitle(value: string) {
   return courseDisplayName(value)
-    .replace(/^【取消】/, "")
-    .replace(/\s*【[^】]*】/g, "")
-    .replace(/[ 　]+/g, "")
+    .replace(CANCELLED_PREFIX, "")
+    .replace(COURSE_NAME_ANNOTATION, "")
+    .replace(COURSE_NAME_SPACES, "")
     .toLowerCase();
 }
 
 function timetableCodeFromCleDisplay(value: string) {
-  return value.match(/^\d{4}-\d{2}-(\d{6})-/)?.[1] || "";
+  return value.match(CLE_TIMETABLE_CODE)?.[1] || "";
 }
 
 type CourseSummary = {
@@ -2713,91 +2813,133 @@ type CourseSummary = {
   schedules: ScheduleItem[];
 };
 
-function courseMatchesText(course: CourseRegistration, value: string) {
-  const courseTitle = normalizeCourseTitle(course.title);
-  const text = normalizeCourseTitle(value);
-  return Boolean(courseTitle && text && (text.includes(courseTitle) || courseTitle.includes(text)));
+function addToBucket<K, V>(buckets: Map<K, V[]>, key: K, value: V) {
+  const bucket = buckets.get(key);
+  if (bucket) bucket.push(value);
+  else buckets.set(key, [value]);
+}
+
+// Match both directions of the existing substring rule. A prefix hit finds
+// titles contained in the text, and a trigram hit finds titles containing it.
+function createCourseTitleMatcher<T>(items: T[], titleOf: (item: T) => string) {
+  const titles = items.map((item) => normalizeCourseTitle(titleOf(item)));
+  const prefixes = new Map<string, number[]>();
+  const trigrams = new Map<string, number[]>();
+  const shortTitles: number[] = [];
+  const matches = new Map<string, T[]>();
+  titles.forEach((title, index) => {
+    if (!title) return;
+    if (title.length < 3) {
+      shortTitles.push(index);
+      return;
+    }
+    addToBucket(prefixes, title.slice(0, 3), index);
+    const grams = new Set<string>();
+    for (let start = 0; start <= title.length - 3; start += 1) {
+      grams.add(title.slice(start, start + 3));
+    }
+    for (const gram of grams) addToBucket(trigrams, gram, index);
+  });
+
+  return (value: string): T[] => {
+    const cached = matches.get(value);
+    if (cached) return cached;
+    const text = normalizeCourseTitle(value);
+    if (!text) return [];
+    const candidates = new Set<number>(text.length < 3 ? items.keys() : shortTitles);
+    if (text.length >= 3) {
+      for (const index of trigrams.get(text.slice(0, 3)) ?? []) candidates.add(index);
+      for (let start = 0; start <= text.length - 3; start += 1) {
+        for (const index of prefixes.get(text.slice(start, start + 3)) ?? []) candidates.add(index);
+      }
+    }
+    const result = [...candidates].filter((index) => {
+      const title = titles[index];
+      return title && (text.includes(title) || title.includes(text));
+    }).sort((left, right) => left - right).map((index) => items[index]);
+    matches.set(value, result);
+    return result;
+  };
 }
 
 function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[] {
   const cleByCode = new Map<string, CleCourse>();
   const cleCodeByCourseId = new Map<string, string>();
-  for (const course of cleData.courses || []) {
+  const findCleCourses = createCourseTitleMatcher(cleData.courses, (course) => course.name);
+  for (const course of cleData.courses) {
     const code = course.timetableCode || timetableCodeFromCleDisplay(course.displayId);
     if (!code) continue;
     cleByCode.set(code, course);
     cleCodeByCourseId.set(course.courseId, code);
   }
-  return (data.courses || []).filter((course) => !/【取消】|取消/.test(course.title)).map((course) => {
-    let cleCourse = cleByCode.get(course.code);
-    if (cleCourse) {
-      const hasAvailableAlternative = (cleData.courses || []).find(
-        (c) => c.courseId !== cleCourse!.courseId && c.available === true && courseMatchesText(course, c.name)
-      );
-      if (hasAvailableAlternative && cleCourse.available !== true) {
-        cleCourse = hasAvailableAlternative;
-      }
-    } else {
-      const alternative = (cleData.courses || []).find(
-        (c) => c.available !== false && courseMatchesText(course, c.name)
-      );
-      if (alternative) cleCourse = alternative;
-    }
-    const tasks = cleData.tasks.filter((task) => {
-      if (cleCourse && task.courseId === cleCourse.courseId) return true;
-      const code = cleCodeByCourseId.get(task.courseId) || timetableCodeFromCleDisplay(task.courseName);
-      return code ? code === course.code : courseMatchesText(course, task.courseName);
-    });
-    const messages = cleData.messages.filter((message) => {
-      if (cleCourse && message.courseId === cleCourse.courseId) return true;
-      const code = cleCodeByCourseId.get(message.courseId) || timetableCodeFromCleDisplay(message.courseName);
-      return code ? code === course.code : courseMatchesText(course, message.courseName);
-    });
-    const announcements = (cleData.announcements || []).filter((ann) => {
-      if (cleCourse && ann.courseId === cleCourse.courseId) return true;
-      const code = cleCodeByCourseId.get(ann.courseId) || timetableCodeFromCleDisplay(ann.courseName);
-      return code ? code === course.code : courseMatchesText(course, ann.courseName);
-    });
-    const schedules = data.schedule.filter((item) => courseMatchesText(course, item.title));
-    const changes = data.changes.filter((item) => courseMatchesText(course, item.course));
-    const notices = data.notices
-      .filter((notice) => courseMatchesText(course, notice.title))
-      .sort((left, right) => attentionScore(right) - attentionScore(left));
-    return {
-      code: course.code,
-      koan: course,
-      cleCourse,
-      tasks: tasks.sort((left, right) => {
-        const getTaskPriority = (task: CleTask) => {
-          const status = taskDisplayStatus(task);
-          const isDone = ["提出済み", "採点済み"].includes(status);
-          if (isDone) return 3;
-          const isOverdue = status === "期限切れ";
-          if (isOverdue) return 2;
-          return 1;
-        };
-        const leftPriority = getTaskPriority(left);
-        const rightPriority = getTaskPriority(right);
-        if (leftPriority !== rightPriority) {
-          return leftPriority - rightPriority;
-        }
-        return compareTaskDueAt(left, right);
-      }),
-      messages,
-      announcements: announcements.sort((left, right) => right.created.localeCompare(left.created)),
-      notices,
-      changes,
-      schedules,
+
+  const summaries: CourseSummary[] = [];
+  const summariesByCode = new Map<string, CourseSummary[]>();
+  const summariesByCleId = new Map<string, CourseSummary[]>();
+  for (const koan of data.courses) {
+    if (CANCELLED_COURSE.test(koan.title)) continue;
+    const matched = cleByCode.get(koan.code);
+    const cleCourse = matched?.available === true ? matched : findCleCourses(koan.title).find(
+      (course) => matched
+        ? course.available === true && course.courseId !== matched.courseId
+        : course.available !== false,
+    ) ?? matched;
+    const summary: CourseSummary = {
+      code: koan.code, koan, cleCourse,
+      tasks: [], messages: [], announcements: [], notices: [], changes: [], schedules: [],
     };
-  });
+    summaries.push(summary);
+    addToBucket(summariesByCode, summary.code, summary);
+    if (cleCourse) addToBucket(summariesByCleId, cleCourse.courseId, summary);
+  }
+  const findSummaries = createCourseTitleMatcher(summaries, (summary) => summary.koan.title);
+  const assignCleItems = <T extends { courseId: string; courseName: string }>(
+    items: T[],
+    collection: (summary: CourseSummary) => T[],
+  ) => {
+    for (const item of items) {
+      const byId = summariesByCleId.get(item.courseId);
+      const code = cleCodeByCourseId.get(item.courseId) || timetableCodeFromCleDisplay(item.courseName);
+      const byCodeOrTitle = code ? summariesByCode.get(code) : findSummaries(item.courseName);
+      for (const summary of byId ?? []) collection(summary).push(item);
+      for (const summary of byCodeOrTitle ?? []) {
+        if (summary.cleCourse?.courseId !== item.courseId) collection(summary).push(item);
+      }
+    }
+  };
+  assignCleItems(cleData.tasks, (summary) => summary.tasks);
+  assignCleItems(cleData.messages, (summary) => summary.messages);
+  assignCleItems(cleData.announcements ?? [], (summary) => summary.announcements);
+  for (const item of data.schedule) {
+    for (const summary of findSummaries(item.title)) summary.schedules.push(item);
+  }
+  for (const change of data.changes) {
+    for (const summary of findSummaries(change.course)) summary.changes.push(change);
+  }
+  for (const notice of data.notices) {
+    for (const summary of findSummaries(notice.title)) summary.notices.push(notice);
+  }
+
+  const now = Date.now();
+  for (const summary of summaries) {
+    summary.tasks = summary.tasks.map((task) => {
+      const dueMs = task.dueAt ? Date.parse(task.dueAt) : NaN;
+      const priority = isCompletedTask(task) ? 3 : task.status === "期限切れ" || dueMs < now ? 2 : 1;
+      return { task, priority };
+    }).sort((left, right) => left.priority - right.priority || compareTaskDueAt(left.task, right.task))
+      .map(({ task }) => task);
+    summary.announcements.sort((left, right) => right.created.localeCompare(left.created));
+    summary.notices = summary.notices.map((notice) => ({ notice, score: attentionScore(notice) }))
+      .sort((left, right) => right.score - left.score).map(({ notice }) => notice);
+  }
+  return summaries;
 }
 
 const timetableDays = ["月", "火", "水", "木", "金", "土"] as const;
 const timetablePeriods = ["1", "2", "3", "4", "5", "6"];
 
 function courseSlots(course: CourseRegistration) {
-  const slotPattern = /([月火水木金土日])\s*(\d+)/g;
-  const slots = [...course.period.matchAll(slotPattern)]
+  const slots = [...course.period.matchAll(COURSE_SLOT)]
     .map((match) => ({ day: match[1], period: match[2] }));
   if (slots.length) return slots;
   const period = periodNumber(course.period);
@@ -3032,7 +3174,8 @@ function SourceStatus({
             ? "stale"
             : "fresh";
   const message = loading
-    ? loaded ? "保存済みを表示中 · 最新情報を確認しています" : "初回のデータを取得しています"
+    ? status === CLE_WAITING_FOR_KOAN ? status
+      : loaded ? "保存済みを表示中 · 最新情報を確認しています" : "初回のデータを取得しています"
     : error
       ? status || "取得に失敗しました"
       : partial
@@ -3055,7 +3198,8 @@ function SourceStatus({
   );
 }
 
-function CoursesPage({
+const CoursesPage = memo(function CoursesPage({
+  active,
   cleData,
   data,
   loading,
@@ -3066,10 +3210,8 @@ function CoursesPage({
   selectedCode,
   onSelectCode,
   onOpenAnnouncement,
-  onOpenMaterials,
-  materialsPanel,
-  materialsBusy,
 }: {
+  active: boolean;
   cleData: CleData;
   data: KoanData;
   loading: boolean;
@@ -3080,23 +3222,124 @@ function CoursesPage({
   selectedCode: string;
   onSelectCode: (code: string) => void;
   onOpenAnnouncement: (ann: CleAnnouncement) => void;
-  onOpenMaterials: (course: CourseSummary) => void;
-  materialsPanel: ReactNode;
-  materialsBusy: boolean;
 }) {
+  const [materialCourse, setMaterialCourse] = useState<CourseSummary | null>(null);
+  const [materialList, setMaterialList] = useState<CleMaterialList | null>(null);
+  const [materialLoading, setMaterialLoading] = useState(false);
+  const [materialError, setMaterialError] = useState("");
+  const [materialDownloadingId, setMaterialDownloadingId] = useState("");
+  const [materialBatchProgress, setMaterialBatchProgress] = useState("");
+  const materialRequestId = useRef(0);
+  useEffect(() => () => {
+    materialRequestId.current += 1;
+  }, []);
+  const materialsBusy = Boolean(materialDownloadingId || materialBatchProgress);
+  const openMaterials = useCallback(async (course: CourseSummary, force = false) => {
+    if (!course.cleCourse || materialsBusy) return;
+    const requestId = materialRequestId.current + 1;
+    materialRequestId.current = requestId;
+    const cached = getCachedCourseMaterials(course.cleCourse.courseId);
+    setMaterialCourse(course);
+    setMaterialList(cached);
+    setMaterialError(
+      cached?.complete === false
+        ? cached.warnings?.join(" / ") || "資料一覧の一部を取得できていません。"
+        : "",
+    );
+    setMaterialBatchProgress("");
+    const cacheCanBeShownWithoutRefresh = Boolean(
+      !force && cached && isMaterialCacheFresh(cached),
+    );
+    setMaterialLoading(!cacheCanBeShownWithoutRefresh);
+    if (cacheCanBeShownWithoutRefresh) return;
+
+    try {
+      // A cached list is useful even when CLE needs to reconnect. Show it
+      // immediately and let the refresh continue behind the list.
+      const auth = await ensureCleLogin();
+      if (requestId !== materialRequestId.current) return;
+      const result = await fetchCourseMaterials(course.cleCourse.courseId, auth.tabId, force);
+      if (requestId !== materialRequestId.current) return;
+      setMaterialList(result);
+      setMaterialError(
+        result.complete === false
+          ? result.warnings?.join(" / ") || "資料一覧の一部を取得できませんでした。"
+          : "",
+      );
+    } catch (error) {
+      if (requestId === materialRequestId.current) {
+        setMaterialError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (requestId === materialRequestId.current) setMaterialLoading(false);
+    }
+  }, [materialsBusy]);
+
+  const downloadMaterial = async (material: CleMaterial) => {
+    setMaterialError("");
+    setMaterialDownloadingId(material.id);
+    try {
+      await downloadCourseMaterial(material);
+    } catch (error) {
+      setMaterialError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setMaterialDownloadingId("");
+    }
+  };
+
+  const downloadAllMaterials = async () => {
+    if (!materialCourse || !materialList?.materials.length) return;
+    setMaterialError("");
+    setMaterialBatchProgress(`${materialList.materials.length}件を保存中…`);
+    try {
+      const usedPaths = new Set<string>();
+      const courseFolder = safeDownloadName(materialCourse.koan.title) || "CLE資料";
+      const entries = materialList.materials.map((material, index) => {
+        const basePath = [courseFolder, ...material.folderPath, material.fileName]
+          .map(safeDownloadName)
+          .filter(Boolean)
+          .join("/") || `material-${index + 1}`;
+        const path = uniqueDownloadPath(basePath, usedPaths);
+        usedPaths.add(path);
+        return { material, filePath: path };
+      });
+      const result = await downloadCourseMaterialBatch(entries);
+      if (result.failed.length) {
+        setMaterialError(
+          `${result.failed.length}件のダウンロードに失敗しました: ${result.failed
+            .slice(0, 3)
+            .map((failure) => failure.fileName.split("/").pop())
+            .join("、")}${result.failed.length > 3 ? " ほか" : ""}`,
+        );
+      }
+    } catch (error) {
+      setMaterialError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setMaterialBatchProgress("");
+    }
+  };
+
   const partial = !error && isPartialStatus(status);
-  const courses = useMemo(() => buildCourseSummaries(data, cleData), [cleData, data]);
+  const courses = useMemo(() => active ? buildCourseSummaries(data, cleData) : [], [active, cleData, data]);
   useEffect(() => {
-    if (selectedCode && !courses.some((course) => course.code === selectedCode)) {
+    if (active && selectedCode && !courses.some((course) => course.code === selectedCode)) {
       onSelectCode("");
     }
-  }, [courses, selectedCode, onSelectCode]);
+  }, [active, courses, selectedCode, onSelectCode]);
   const selected = courses.find((course) => course.code === selectedCode);
-  const regularCourses = courses.filter((course) => !course.koan.isIntensive && courseSlots(course.koan).some((slot) =>
-    timetableDays.includes(slot.day as typeof timetableDays[number]) &&
-    timetablePeriods.includes(slot.period),
-  ));
-  const irregularCourses = courses.filter((course) => !regularCourses.includes(course));
+  const { regularCourses, irregularCourses } = useMemo(() => {
+    const regularCourses: CourseSummary[] = [];
+    const irregularCourses: CourseSummary[] = [];
+    for (const course of courses) {
+      const regular = !course.koan.isIntensive && courseSlots(course.koan).some((slot) =>
+        timetableDays.includes(slot.day as typeof timetableDays[number]) &&
+        timetablePeriods.includes(slot.period),
+      );
+      (regular ? regularCourses : irregularCourses).push(course);
+    }
+    return { regularCourses, irregularCourses };
+  }, [courses]);
+  if (!active) return null;
   return (
     <div className="courses-page">
       <div className="course-timetable-pane">
@@ -3154,12 +3397,17 @@ function CoursesPage({
             allNotices={data.notices}
             cleData={cleData}
             data={data}
-            materialsPanel={materialsPanel}
+            materialsPanel={materialCourse?.code === selectedCode ? <CourseMaterialsContent
+              list={materialList} loading={materialLoading} error={materialError}
+              downloadingId={materialDownloadingId} batchProgress={materialBatchProgress}
+              onDownload={downloadMaterial} onDownloadAll={downloadAllMaterials}
+              onRefresh={() => void openMaterials(materialCourse, true)}
+            /> : null}
             materialsBusy={materialsBusy}
             course={selected}
             onOpenNotice={onOpenNotice}
             onOpenAnnouncement={onOpenAnnouncement}
-            onOpenMaterials={onOpenMaterials}
+            onOpenMaterials={openMaterials}
           />
         ) : courses.length ? (
           <CourseDefaultDetail />
@@ -3167,9 +3415,9 @@ function CoursesPage({
       </div>
     </div>
   );
-}
+});
 
-function CourseTimetable({
+const CourseTimetable = memo(function CourseTimetable({
   courses,
   onSelect,
   selectedCode,
@@ -3178,6 +3426,21 @@ function CourseTimetable({
   onSelect: (code: string) => void;
   selectedCode: string;
 }) {
+  const bySlot = useMemo(() => {
+    const bySlot = new Map<string, { course: CourseSummary; activeTaskCount: number }[]>();
+    const oldestDeadline = Date.now() - EXPIRED_TASK_VISIBLE_MS;
+    for (const course of courses) {
+      let activeTaskCount = 0;
+      for (const task of course.tasks) {
+        if (!isCompletedTask(task) && (!task.dueAt || Date.parse(task.dueAt) >= oldestDeadline)) {
+          activeTaskCount += 1;
+        }
+      }
+      const slots = new Set(courseSlots(course.koan).map(({ day, period }) => `${day}-${period}`));
+      for (const slot of slots) addToBucket(bySlot, slot, { course, activeTaskCount });
+    }
+    return bySlot;
+  }, [courses]);
   return (
     <div className="course-timetable" role="table" aria-label="授業時間割">
       <div className="timetable-header" role="row">
@@ -3188,29 +3451,21 @@ function CourseTimetable({
         <div className="timetable-row" role="row" key={period}>
           <div className="timetable-period" role="rowheader">{period}</div>
           {timetableDays.map((day) => {
-            const slotCourses = courses.filter((course) =>
-              courseSlots(course.koan).some((slot) => slot.day === day && slot.period === period),
-            );
             return (
               <div className="timetable-cell" role="cell" key={`${day}-${period}`}>
-                {slotCourses.map((course) => {
-                  const activeTasks = course.tasks.filter((task) => {
-                    if (["提出済み", "採点済み"].includes(task.status)) return false;
-                    if (!task.dueAt) return true;
-                    return new Date(task.dueAt).getTime() >= Date.now() - EXPIRED_TASK_VISIBLE_MS;
-                  });
+                {bySlot.get(`${day}-${period}`)?.map(({ course, activeTaskCount }) => {
                   return (
                     <button
                       className={course.code === selectedCode ? "timetable-course selected" : "timetable-course"}
                       key={course.code}
                       onClick={() => onSelect(course.code)}
-                      title={`${course.koan.title}${activeTasks.length ? ` / 未完了課題 ${activeTasks.length}件` : ""}`}
+                      title={`${course.koan.title}${activeTaskCount ? ` / 未完了課題 ${activeTaskCount}件` : ""}`}
                       type="button"
                     >
                       <b>{course.koan.title}</b>
-                      {!!activeTasks.length && (
+                      {activeTaskCount > 0 && (
                         <span
-                          aria-label={`未完了課題 ${activeTasks.length}件`}
+                          aria-label={`未完了課題 ${activeTaskCount}件`}
                           className="timetable-task-indicator"
                         />
                       )}
@@ -3224,7 +3479,7 @@ function CourseTimetable({
       ))}
     </div>
   );
-}
+});
 
 function CourseDefaultDetail() {
   return (
@@ -3239,7 +3494,7 @@ function CourseDefaultDetail() {
   );
 }
 
-function CourseDetail({
+const CourseDetail = memo(function CourseDetail({
   allNotices, course, cleData, data, onOpenNotice, onOpenAnnouncement, onOpenMaterials,
   materialsPanel, materialsBusy, uncertain,
 }: {
@@ -3254,24 +3509,44 @@ function CourseDetail({
   materialsBusy: boolean;
   uncertain: boolean;
 }) {
-  const teacherRoom = courseTeacherRoom(course.koan.teacherAndRoom);
+  const teacherRoom = useMemo(() => courseTeacherRoom(course.koan.teacherAndRoom), [course.koan.teacherAndRoom]);
   const [tab, setTab] = useState<"tasks" | "communications" | "materials">("tasks");
   const panels = useRef<HTMLDivElement>(null);
-  const currentChanges = upcomingChanges(course.changes);
-  const otherChanges = course.changes.filter((change) => !currentChanges.includes(change));
-  const activeTasks = course.tasks.filter((task) => !["提出済み", "採点済み"].includes(task.status));
-  const completedTasks = course.tasks.filter((task) => ["提出済み", "採点済み"].includes(task.status));
-  const now = Date.now();
-  const expired = activeTasks.filter((task) => task.dueAt && Date.parse(task.dueAt) < now);
-  const actionable = activeTasks.filter((task) => !expired.includes(task)).sort(compareTaskDueAt);
-  const todayTasks = activeTasks.filter((task) => task.dueAt && dateKey(new Date(task.dueAt)) === dateKey(new Date()));
-  const items = communicationItems(course.notices, course.announcements, course.messages);
-  const unread = items.reduce((sum, item) => sum + item.unreadCount, 0);
-  const recent = course.announcements.filter((ann) => isRecentActivity(ann.created)).length;
+  const { currentChanges, otherChanges } = useMemo(() => {
+    const currentChanges = upcomingChanges(course.changes);
+    const upcoming = new Set(currentChanges);
+    return { currentChanges, otherChanges: course.changes.filter((change) => !upcoming.has(change)) };
+  }, [course.changes]);
+  const { completedTasks, expired, actionable, todayTaskCount } = useMemo(() => {
+    const completedTasks: CleTask[] = [];
+    const expired: CleTask[] = [];
+    const actionable: CleTask[] = [];
+    const now = Date.now();
+    const today = dateKey(new Date(now));
+    let todayTaskCount = 0;
+    for (const task of course.tasks) {
+      if (isCompletedTask(task)) {
+        completedTasks.push(task);
+        continue;
+      }
+      const dueAt = task.dueAt ? Date.parse(task.dueAt) : NaN;
+      if (task.dueAt && dateKey(new Date(dueAt)) === today) todayTaskCount += 1;
+      (dueAt < now ? expired : actionable).push(task);
+    }
+    actionable.sort(compareTaskDueAt);
+    return { completedTasks, expired, actionable, todayTaskCount };
+  }, [course.tasks]);
+  const { items, unread, recent } = useMemo(() => {
+    const items = communicationItems(course.notices, course.announcements, course.messages);
+    const unread = items.reduce((sum, item) => sum + item.unreadCount, 0);
+    const now = Date.now();
+    const recent = course.announcements.filter((ann) => isRecentActivity(ann.created, now)).length;
+    return { items, unread, recent };
+  }, [course.notices, course.announcements, course.messages]);
   const tasksKnown = !!course.cleCourse && !uncertain && !!cleData.tasksUpdatedAt && !cleData.taskStatusPendingCount;
   const communicationsKnown = !!course.cleCourse && !!cleData.announcementsUpdatedAt && !uncertain && !!(data.noticesUpdatedAt || data.snapshotUpdatedAt) && !!cleData.messagesUpdatedAt && cleData.messagesComplete !== false && !cleData.announcementsPendingCount;
   const tabs = [
-    { id: "tasks" as const, label: "課題", attention: todayTasks.length ? `今日 ${todayTasks.length}` : "" },
+    { id: "tasks" as const, label: "課題", attention: todayTaskCount ? `今日 ${todayTaskCount}` : "" },
     { id: "communications" as const, label: "連絡・掲示", attention: unread ? `未読 ${unread}` : recent ? `新着 ${recent}` : "" },
     { id: "materials" as const, label: "資料", attention: "" },
   ];
@@ -3331,7 +3606,7 @@ function CourseDetail({
         {tab === "tasks" && <>
           {!!course.tasks.length && <p className="task-link-note">CLEの成績・課題一覧で開きます</p>}
           {taskRows(actionable)}
-          {!activeTasks.length && <EmptyState icon={tasksKnown ? "check-circle" : "info"} title={tasksKnown ? "提出が必要な課題はありません" : "課題の取得状況は未確認です"} description={tasksKnown ? undefined : "ヘッダーの同期の詳細を確認してください。"} variant="subtle" />}
+          {!actionable.length && !expired.length && <EmptyState icon={tasksKnown ? "check-circle" : "info"} title={tasksKnown ? "提出が必要な課題はありません" : "課題の取得状況は未確認です"} description={tasksKnown ? undefined : "ヘッダーの同期の詳細を確認してください。"} variant="subtle" />}
           {!!expired.length && <details className="expired-tasks"><summary>期限切れ {expired.length}件</summary>{taskRows(expired)}</details>}
           {!!completedTasks.length && <details className="expired-tasks"><summary>提出済み・採点済み {completedTasks.length}件</summary>{taskRows(completedTasks)}</details>}
         </>}
@@ -3348,7 +3623,7 @@ function CourseDetail({
       </div>
     </div>
   );
-}
+});
 
 function CourseMaterialsContent({ list, loading, error, downloadingId, batchProgress, onDownload, onDownloadAll, onRefresh }: {
   list: CleMaterialList | null;
@@ -3405,7 +3680,7 @@ function CollectionFeedback({ states, onRetry, hasContent = false }: { states: C
   );
 }
 
-function Dashboard({
+const Dashboard = memo(function Dashboard({
   cleData,
   cleLoading,
   koanIssue,
@@ -3430,35 +3705,46 @@ function Dashboard({
   onSelectCourse: (code: string) => void;
   onOpenAnnouncement: (ann: CleAnnouncement) => void;
 }) {
-  const [today, setToday] = useState(() => dateKey(new Date()));
-  const [selectedDate, setSelectedDate] = useState(today);
-  const previousToday = useRef(today);
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const updateToday = () => setToday(dateKey(new Date()));
-    updateToday();
-    const interval = window.setInterval(updateToday, 60 * 1000);
-    return () => window.clearInterval(interval);
+    let timer: number | undefined;
+    const updateNow = () => setNow(Date.now());
+    const updateTimer = () => {
+      window.clearInterval(timer);
+      if (document.visibilityState === "hidden") return;
+      updateNow();
+      timer = window.setInterval(updateNow, 60_000);
+    };
+    updateTimer();
+    document.addEventListener("visibilitychange", updateTimer);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", updateTimer);
+    };
   }, []);
-  useEffect(() => {
-    if (previousToday.current !== today) {
-      const wasToday = previousToday.current;
-      previousToday.current = today;
-      setSelectedDate((current) => current === wasToday ? today : current);
-    }
-  }, [today]);
-  const selectedSchedule = data.schedule.filter((item) => (item.date || today) === selectedDate);
-  const selectedChanges = changesForDate(data.changes, selectedDate, today);
-  const koanState = (name: string, timestamp: string | null): CollectionState => ({
-    name, loaded: Boolean(timestamp), loading, issue: koanIssue || data.warnings?.join(" / ") || "",
-  });
-  const cleState = (name: string, timestamp: string | null): CollectionState => ({
-    name, loaded: Boolean(timestamp), loading: cleLoading, issue: cleIssue || cleData.warnings?.join(" / ") || "",
-  });
-  const tasksState = { ...cleState("CLEの課題", cleData.tasksUpdatedAt), issue: cleCollectionIssue(cleData, "tasks", cleIssue) };
-  const surveysState = koanState("KOANのアンケート", data.surveysUpdatedAt);
-  const scheduleState = koanState("時間割", data.scheduleUpdatedAt);
-  const messagesState = { ...cleState("CLEの連絡", cleData.messagesUpdatedAt), issue: cleCollectionIssue(cleData, "messages", cleIssue) };
-  const noticesState = koanState("KOANの掲示", data.noticesUpdatedAt || data.snapshotUpdatedAt);
+  const today = dateKey(new Date(now));
+  const pendingSurveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
+  const matchCourse = useMemo(() => createCourseTitleMatcher(data.courses, (course) => course.title), [data.courses]);
+  const { surveysState, scheduleState, noticesState } = useMemo(() => {
+    const koanState = (name: string, timestamp: string | null): CollectionState => ({
+      name, loaded: Boolean(timestamp), loading, issue: koanIssue || data.warnings?.join(" / ") || "",
+    });
+    return {
+      surveysState: koanState("KOANのアンケート", data.surveysUpdatedAt),
+      scheduleState: koanState("時間割", data.scheduleUpdatedAt),
+      noticesState: koanState("KOANの掲示", data.noticesUpdatedAt || data.snapshotUpdatedAt),
+    };
+  }, [data, loading, koanIssue]);
+  const { tasksState, messagesState, announcementsState } = useMemo(() => {
+    const cleState = (name: string, timestamp: string | null, issue: string): CollectionState => ({
+      name, loaded: Boolean(timestamp), loading: cleLoading, issue,
+    });
+    return {
+      tasksState: cleState("CLEの課題", cleData.tasksUpdatedAt, cleCollectionIssue(cleData, "tasks", cleIssue)),
+      messagesState: cleState("CLEの連絡", cleData.messagesUpdatedAt, cleCollectionIssue(cleData, "messages", cleIssue)),
+      announcementsState: cleState("CLEの授業連絡", cleData.announcementsUpdatedAt || null, cleIssue || cleData.warnings?.join(" / ") || ""),
+    };
+  }, [cleData, cleLoading, cleIssue]);
   return (
     <>
       <section className="dashboard-main">
@@ -3466,13 +3752,14 @@ function Dashboard({
           tasksState={tasksState}
           surveysState={surveysState}
           onRetry={onRetry}
-          data={cleData}
-          surveys={data.surveys}
+          tasks={cleData.tasks}
+          pendingSurveys={pendingSurveys}
+          now={now}
         />
-        <UpcomingChanges changes={data.changes} courses={data.courses} onSelectCourse={onSelectCourse} />
+        <UpcomingChanges changes={data.changes} today={today} matchCourse={matchCourse} onSelectCourse={onSelectCourse} />
         <NewActivity
           messagesState={messagesState}
-          announcementsState={cleState("CLEの授業連絡", cleData.announcementsUpdatedAt || null)}
+          announcementsState={announcementsState}
           noticesState={noticesState}
           onRetry={onRetry}
           onShowNotices={onShowNotices}
@@ -3486,76 +3773,70 @@ function Dashboard({
       <DashboardRightRail
         scheduleState={scheduleState}
         onRetry={onRetry}
-        changes={selectedChanges}
-        onSelectDate={setSelectedDate}
-        schedule={selectedSchedule}
-        selectedDate={selectedDate}
-        surveys={data.surveys}
+        changes={data.changes}
+        schedule={data.schedule}
+        today={today}
+        pendingSurveys={pendingSurveys}
         tasks={cleData.tasks}
-        allScheduleEmpty={data.schedule.length === 0}
-        courses={data.courses || []}
+        matchCourse={matchCourse}
         onSelectCourse={onSelectCourse}
       />
     </>
   );
-}
+});
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SURVEY_ACTION_WINDOW_MS = 90 * DAY_MS;
 const EXPIRED_TASK_VISIBLE_MS = 30 * DAY_MS;
 
-function actionableSurveys(surveys: KoanSurvey[], now = Date.now()) {
-  return surveys
-    .filter((survey) => {
-      if (survey.completed || !survey.endAt) return false;
-      if (survey.status && !/受付|回答|実施/.test(survey.status)) return false;
-      const endAt = new Date(survey.endAt).getTime();
-      return Number.isFinite(endAt) &&
-        endAt >= now &&
-        endAt - now <= SURVEY_ACTION_WINDOW_MS;
-    })
-    .sort((left, right) =>
-      new Date(left.endAt!).getTime() - new Date(right.endAt!).getTime(),
-    );
+const ACTIVE_SURVEY_STATUS = /受付|回答|実施/;
+
+function actionableSurveys(surveys: KoanSurvey[], now: number) {
+  return surveys.filter((survey) => {
+    if (survey.completed || !survey.endAt) return false;
+    if (survey.status && !ACTIVE_SURVEY_STATUS.test(survey.status)) return false;
+    const endAt = Date.parse(survey.endAt);
+    return endAt >= now && endAt - now <= SURVEY_ACTION_WINDOW_MS;
+  });
 }
 
-function NextActions({
-  tasksState,
-  surveysState,
-  onRetry,
-  data,
-  surveys,
+const NextActions = memo(function NextActions({
+  tasksState, surveysState, onRetry, tasks, pendingSurveys, now,
 }: {
   tasksState: CollectionState;
   surveysState: CollectionState;
   onRetry: () => void;
-  data: CleData;
-  surveys: KoanSurvey[];
+  tasks: CleTask[];
+  pendingSurveys: KoanSurvey[];
+  now: number;
 }) {
-  const now = Date.now();
-  const pendingSurveys = actionableSurveys(surveys, now);
-  const tasks = data.tasks.filter(
-    (task) => !["提出済み", "採点済み"].includes(task.status),
-  );
-  const upcomingTasks = tasks
-    .filter((task) => task.dueAt && new Date(task.dueAt).getTime() >= now)
-    .sort(compareTaskDueAt);
-  const noDueTasks = tasks
-    .filter((task) => !task.dueAt)
-    .sort(compareTaskDueAt);
-  const expiredTasks = tasks
-    .filter((task) => {
-      if (!task.dueAt) return false;
-      const dueAt = new Date(task.dueAt).getTime();
-      return dueAt < now && dueAt >= now - EXPIRED_TASK_VISIBLE_MS;
-    })
-    .sort((left, right) => compareTaskDueAt(right, left));
-  const archivedExpiredCount = tasks.filter((task) =>
-    task.dueAt && new Date(task.dueAt).getTime() < now - EXPIRED_TASK_VISIBLE_MS,
-  ).length;
+  const { actionGroups, expiredTasks, archivedExpiredCount, activeTaskCount } = useMemo(() => {
+    const upcomingTasks: CleTask[] = [];
+    const noDueTasks: CleTask[] = [];
+    const expiredTasks: CleTask[] = [];
+    const oldestDeadline = now - EXPIRED_TASK_VISIBLE_MS;
+    let archivedExpiredCount = 0;
+    let activeTaskCount = 0;
+    for (const task of tasks) {
+      if (isCompletedTask(task)) continue;
+      activeTaskCount += 1;
+      if (!task.dueAt) {
+        noDueTasks.push(task);
+        continue;
+      }
+      const deadline = Date.parse(task.dueAt);
+      if (deadline >= now) upcomingTasks.push(task);
+      else if (deadline >= oldestDeadline) expiredTasks.push(task);
+      else if (deadline < oldestDeadline) archivedExpiredCount += 1;
+    }
+    upcomingTasks.sort(compareTaskDueAt);
+    noDueTasks.sort(compareTaskDueAt);
+    expiredTasks.sort((left, right) => compareTaskDueAt(right, left));
+    const actionGroups = groupDeadlineActions([...upcomingTasks, ...noDueTasks], pendingSurveys, now);
+    return { actionGroups, expiredTasks, archivedExpiredCount, activeTaskCount };
+  }, [tasks, pendingSurveys, now]);
   const states = [tasksState, surveysState];
   const ready = states.every(collectionReady);
-  const actionGroups = groupDeadlineActions([...upcomingTasks, ...noDueTasks], pendingSurveys, now);
   return (
     <section className="section next-actions">
       <div className="section-heading">
@@ -3603,7 +3884,7 @@ function NextActions({
             {expiredTasks.map((task) => <CleTaskRow task={task} key={task.id} />)}
           </details>
         )}
-        {!!tasks.length && <p className="task-link-note">CLE課題は、各授業の成績・課題一覧で開きます。</p>}
+        {activeTaskCount > 0 && <p className="task-link-note">CLE課題は、各授業の成績・課題一覧で開きます。</p>}
         {!!archivedExpiredCount && (
           <p className="archived-task-note">
             30日より前の期限切れ {archivedExpiredCount}件は授業詳細で確認できます。
@@ -3612,7 +3893,7 @@ function NextActions({
       </div>
     </section>
   );
-}
+});
 
 function CleTaskRow({ task }: { task: CleTask }) {
   return (
@@ -3626,28 +3907,7 @@ function CleTaskRow({ task }: { task: CleTask }) {
   );
 }
 
-function noticeRecencyTime(notice: Notice) {
-  const match = notice.period.match(/(\d{4})[/-](\d{1,2})[/-](\d{1,2})|(\d{1,2})[/-](\d{1,2})/);
-  if (!match) return 0;
-  const currentYear = new Date().getFullYear();
-  const year = match[1] ? Number(match[1]) : currentYear;
-  const month = Number(match[2] || match[4]);
-  const day = Number(match[3] || match[5]);
-  return new Date(year, month - 1, day).getTime();
-}
-
-function scopeNoticeReason(notice: Notice) {
-  return attentionScore(notice) >= 120
-    ? <p className="notice-candidate-reason">候補の理由：{noticeAttentionReason(notice)}</p>
-    : null;
-}
-
-function isImportantNotice(notice: Notice) {
-  return isUniversityImportant(notice);
-}
-
-
-function Grades({
+const Grades = memo(function Grades({
   data,
   loading,
   status,
@@ -3748,14 +4008,14 @@ function Grades({
       )}
     </div>
   );
-}
+});
 
-function GpaTrend({
+const GpaTrend = memo(function GpaTrend({
   termGpas,
 }: {
   termGpas: GradeData["termGpas"];
 }) {
-  const points = buildGpaTrendPoints(termGpas);
+  const points = useMemo(() => buildGpaTrendPoints(termGpas), [termGpas]);
   const chartRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 590, height: 285 });
 
@@ -3824,9 +4084,9 @@ function GpaTrend({
       </div>
     </section>
   );
-}
+});
 
-function GradeTable({ courses }: { courses: GradeData["courses"] }) {
+const GradeTable = memo(function GradeTable({ courses }: { courses: GradeData["courses"] }) {
   const categories = [...new Set(courses.map(course => course.majorCategory))];
   const commonCategory = categories.length === 1 ? categories[0] : "";
   return (
@@ -3848,7 +4108,7 @@ function GradeTable({ courses }: { courses: GradeData["courses"] }) {
       </div>
     </div>
   );
-}
+});
 
 const dateKey = (date: Date) =>
   [
@@ -3874,36 +4134,23 @@ function dateFromKey(value: string) {
   return new Date(year, month - 1, day);
 }
 
-function monthGrid(monthDate: Date) {
-  const firstDay = new Date(monthDate.getFullYear(), monthDate.getMonth(), 1);
+function monthGrid(year: number, month: number) {
+  const firstDay = new Date(year, month, 1);
   const start = addDays(firstDay, -firstDay.getDay());
   return Array.from({ length: 42 }, (_, index) => {
     const date = addDays(start, index);
     return {
-      date,
-      inMonth: date.getMonth() === monthDate.getMonth(),
+      day: date.getDate(),
+      inMonth: date.getMonth() === month,
       key: dateKey(date),
+      label: selectedDateFormatter.format(date),
     };
   });
 }
 
-function monthLabel(date: Date) {
-  return new Intl.DateTimeFormat("ja-JP", { month: "long", year: "numeric" }).format(date);
-}
-
-function selectedDateLabel(value: string) {
-  return new Intl.DateTimeFormat("ja-JP", {
-    month: "numeric",
-    day: "numeric",
-    weekday: "short",
-  }).format(dateFromKey(value));
-}
-
 function selectedClassHeading(value: string) {
   const date = dateFromKey(value);
-  return `${date.getMonth() + 1}/${date.getDate()} (${new Intl.DateTimeFormat("ja-JP", {
-    weekday: "narrow",
-  }).format(date)}) の授業`;
+  return `${date.getMonth() + 1}/${date.getDate()} (${weekdayFormatter.format(date)}) の授業`;
 }
 
 function periodNumber(value: string) {
@@ -3911,66 +4158,88 @@ function periodNumber(value: string) {
 }
 
 
-function DashboardRightRail({
-  scheduleState,
-  onRetry,
-  changes,
-  onSelectDate,
-  schedule,
-  selectedDate,
-  surveys,
-  tasks,
-  allScheduleEmpty,
-  courses,
-  onSelectCourse,
+const DashboardRightRail = memo(function DashboardRightRail({
+  scheduleState, onRetry, changes, schedule, today, pendingSurveys, tasks, matchCourse, onSelectCourse,
 }: {
   scheduleState: CollectionState;
   onRetry: () => void;
   changes: ChangeItem[];
-  onSelectDate: (date: string) => void;
   schedule: ScheduleItem[];
-  selectedDate: string;
-  surveys: KoanSurvey[];
+  today: string;
+  pendingSurveys: KoanSurvey[];
   tasks: CleTask[];
-  allScheduleEmpty: boolean;
-  courses: CourseRegistration[];
+  matchCourse: (title: string) => CourseRegistration[];
   onSelectCourse: (code: string) => void;
 }) {
-  const today = dateKey(new Date());
-  const [visibleMonth, setVisibleMonth] = useState(() => new Date());
-  const moveMonth = (months: number) => setVisibleMonth((current) => addMonths(current, months));
-  const selectCalendarDate = (date: string) => {
-    onSelectDate(date);
+  const [selectedDate, setSelectedDate] = useState(today);
+  const previousToday = useRef(today);
+  useEffect(() => {
+    const wasToday = previousToday.current;
+    if (wasToday !== today) {
+      previousToday.current = today;
+      setSelectedDate((current) => current === wasToday ? today : current);
+    }
+  }, [today]);
+  const [visibleMonth, setVisibleMonth] = useState(() => dateFromKey(today));
+  const nextMonth = useCallback(() => setVisibleMonth((current) => addMonths(current, 1)), []);
+  const previousMonth = useCallback(() => setVisibleMonth((current) => addMonths(current, -1)), []);
+  const selectCalendarDate = useCallback((date: string) => {
+    setSelectedDate(date);
     const nextDate = dateFromKey(date);
     setVisibleMonth((current) => (
       current.getFullYear() === nextDate.getFullYear() && current.getMonth() === nextDate.getMonth()
         ? current
         : new Date(nextDate.getFullYear(), nextDate.getMonth(), 1)
     ));
-  };
-  const periods = ["1", "2", "3", "4", "5", "6"];
-  const activeTasks = useMemo(
-    () => tasks.filter((task) => !["提出済み", "採点済み"].includes(task.status)),
-    [tasks],
-  );
-  const activeSurveys = useMemo(() => actionableSurveys(surveys), [surveys]);
-  const deadlineDates = useMemo(
-    () => new Set([
-      ...activeTasks
-        .filter((task) => task.dueAt)
-        .map((task) => dateKey(new Date(task.dueAt!))),
-      ...activeSurveys.map((survey) => dateKey(new Date(survey.endAt!))),
-    ]),
-    [activeSurveys, activeTasks],
-  );
+  }, []);
+  const taskDeadlineDates = useMemo(() => {
+    const dates = new Set<string>();
+    for (const task of tasks) {
+      if (!isCompletedTask(task) && task.dueAt) dates.add(dateKey(new Date(task.dueAt)));
+    }
+    return dates;
+  }, [tasks]);
+  const deadlineDates = useMemo(() => {
+    const dates = new Set(taskDeadlineDates);
+    for (const survey of pendingSurveys) dates.add(dateKey(new Date(survey.endAt!)));
+    return dates;
+  }, [taskDeadlineDates, pendingSurveys]);
+  const { scheduleByPeriod, changeByItem, otherItems, otherChanges } = useMemo(() => {
+    const selectedChanges = changesForDate(changes, selectedDate, today);
+    const changesByPeriod = new Map<string, ChangeItem[]>();
+    for (const change of selectedChanges) {
+      if (change.period) addToBucket(changesByPeriod, change.period, change);
+    }
+    const datedChanges = new Set(selectedChanges.filter((change) => changeMatchesDate(change, selectedDate)));
+    const scheduleByPeriod = new Map<string, ScheduleItem>();
+    const changeByItem = new Map<ScheduleItem, ChangeItem>();
+    const matchedChanges = new Set<ChangeItem>();
+    const otherItems: ScheduleItem[] = [];
+    for (const item of schedule) {
+      if ((item.date || today) !== selectedDate) continue;
+      const period = periodNumber(item.period);
+      if (!period) otherItems.push(item);
+      else if (!scheduleByPeriod.has(period)) scheduleByPeriod.set(period, item);
+      for (const change of changesByPeriod.get(item.period) ?? []) {
+        if (item.date && !datedChanges.has(change)) continue;
+        if (!change.course || (!change.course.includes(item.title) && !item.title.includes(change.course))) continue;
+        if (!changeByItem.has(item)) changeByItem.set(item, change);
+        matchedChanges.add(change);
+      }
+    }
+    return {
+      scheduleByPeriod, changeByItem, otherItems,
+      otherChanges: selectedChanges.filter((change) => !matchedChanges.has(change)),
+    };
+  }, [changes, schedule, selectedDate, today]);
   return (
     <aside className="dashboard-right-rail">
       <section className="rail-section calendar-panel">
         <MonthCalendar
           deadlineDates={deadlineDates}
           month={visibleMonth}
-          onNextMonth={() => moveMonth(1)}
-          onPreviousMonth={() => moveMonth(-1)}
+          onNextMonth={nextMonth}
+          onPreviousMonth={previousMonth}
           onSelectDate={selectCalendarDate}
           selectedDate={selectedDate}
           today={today}
@@ -3982,9 +4251,9 @@ function DashboardRightRail({
             <h2>{selectedClassHeading(selectedDate)}</h2>
           </div>
         </div>
-        <CollectionFeedback states={[scheduleState]} onRetry={onRetry} hasContent={!!schedule.length} />
+        <CollectionFeedback states={[scheduleState]} onRetry={onRetry} hasContent={scheduleByPeriod.size > 0 || otherItems.length > 0} />
         <div className="rail-schedule-list">
-          {allScheduleEmpty ? (collectionReady(scheduleState) ? (
+          {!schedule.length ? (collectionReady(scheduleState) ? (
             <EmptyState
               icon="calendar"
               title="この期間の時間割はありません"
@@ -3992,12 +4261,10 @@ function DashboardRightRail({
             />
           ) : null) : (
             <>
-              {periods.map((period) => {
-                const item = schedule.find((scheduleItem) => periodNumber(scheduleItem.period) === period);
-                const change = item ? changeFor(item, changes) : null;
-                const matchedCourse = item
-                  ? courses.find((course) => courseMatchesText(course, item.title))
-                  : null;
+              {timetablePeriods.map((period) => {
+                const item = scheduleByPeriod.get(period);
+                const change = item && changeByItem.get(item);
+                const matchedCourse = item && matchCourse(item.title)[0];
 
                 if (matchedCourse && item) {
                   return (
@@ -4035,9 +4302,7 @@ function DashboardRightRail({
                   </div>
                 );
               })}
-              {schedule
-                .filter((item) => !periodNumber(item.period))
-                .map((item, index) => (
+              {otherItems.map((item, index) => (
                   <div
                     className="rail-change-row"
                     key={`${item.date}-${item.title}-${index}`}
@@ -4049,9 +4314,7 @@ function DashboardRightRail({
                     </span>
                   </div>
                 ))}
-              {changes
-                .filter((change) => !schedule.some((item) => changeFor(item, [change])))
-                .map((item, index) => (
+              {otherChanges.map((item, index) => (
                   <div className="rail-change-row" key={`${item.date}-${item.period}-${index}`}>
                     <b>{item.type}</b>
                     <span>{item.period}<small>{item.course}</small></span>
@@ -4064,9 +4327,9 @@ function DashboardRightRail({
 
     </aside>
   );
-}
+});
 
-function MonthCalendar({
+const MonthCalendar = memo(function MonthCalendar({
   deadlineDates,
   month,
   onNextMonth,
@@ -4083,7 +4346,9 @@ function MonthCalendar({
   selectedDate: string;
   today: string;
 }) {
-  const days = monthGrid(month);
+  const year = month.getFullYear();
+  const monthIndex = month.getMonth();
+  const days = useMemo(() => monthGrid(year, monthIndex), [year, monthIndex]);
   return (
     <div className="month-calendar">
       <div className="month-heading">
@@ -4092,7 +4357,7 @@ function MonthCalendar({
             <path d="m15 18-6-6 6-6"/>
           </svg>
         </button>
-        <h3>{monthLabel(month)}</h3>
+        <h3>{monthFormatter.format(month)}</h3>
         <button aria-label="次の月" onClick={onNextMonth} type="button">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon chevron-right">
             <path d="m9 18 6-6-6-6"/>
@@ -4107,7 +4372,7 @@ function MonthCalendar({
           return (
             <button
               aria-current={day.key === today ? "date" : undefined}
-              aria-label={`${selectedDateLabel(day.key)}を選択${deadlineDates.has(day.key) ? "、締切あり" : ""}`}
+              aria-label={`${day.label}を選択${deadlineDates.has(day.key) ? "、締切あり" : ""}`}
               aria-pressed={day.key === selectedDate}
               className={[
                 day.inMonth ? "" : "outside",
@@ -4119,14 +4384,14 @@ function MonthCalendar({
               onClick={() => onSelectDate(day.key)}
               type="button"
             >
-              <span>{day.date.getDate()}</span>
+              <span>{day.day}</span>
             </button>
           );
         })}
       </div>
     </div>
   );
-}
+});
 
 function changeMatchesDate(change: ChangeItem, date: string) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(change.date)) {
@@ -4144,20 +4409,10 @@ function changesForDate(changes: ChangeItem[], date: string, today: string) {
   );
 }
 
-function changeFor(schedule: ScheduleItem, changes: ChangeItem[]) {
-  return changes.find((change) => {
-    const sameDate = !schedule.date || changeMatchesDate(change, schedule.date);
-    const samePeriod = change.period && change.period === schedule.period;
-    const sameCourse =
-      change.course &&
-      (change.course.includes(schedule.title) || schedule.title.includes(change.course));
-    return sameDate && samePeriod && sameCourse;
-  });
-}
+const EMPTY_ANNOUNCEMENTS: CleAnnouncement[] = [];
 
-
-function NewActivity({
-  messagesState, announcementsState, noticesState, onRetry, onShowNotices, messages, announcements = [], notices,
+const NewActivity = memo(function NewActivity({
+  messagesState, announcementsState, noticesState, onRetry, onShowNotices, messages, announcements = EMPTY_ANNOUNCEMENTS, notices,
   onOpen, onOpenAnnouncement,
 }: {
   messagesState: CollectionState;
@@ -4175,8 +4430,11 @@ function NewActivity({
   const [messageLimit, setMessageLimit] = useState(2);
   const [cleLimit, setCleLimit] = useState(3);
   const [koanLimit, setKoanLimit] = useState(3);
-  const groups = homeCommunicationGroups(notices, announcements, messages);
-  const important = groups.koan.filter((item) => item.kind === "notice" && isUniversityImportant(item.notice));
+  const { groups, important } = useMemo(() => {
+    const groups = homeCommunicationGroups(notices, announcements, messages);
+    const important = groups.koan.filter((item) => item.kind === "notice" && isUniversityImportant(item.notice));
+    return { groups, important };
+  }, [notices, announcements, messages]);
   const koanItems = importantOnly ? important : groups.koan;
   const cleStates = [messagesState, announcementsState];
   const list = (items: CommunicationItem[]) => <CommunicationList items={items} snapshotNotices={notices} onOpenNotice={onOpen} onOpenAnnouncement={onOpenAnnouncement} showSource={false} />;
@@ -4205,7 +4463,7 @@ function NewActivity({
       {more("KOANのお知らせ", koanItems.length - koanLimit, () => setKoanLimit((value) => value + 6))}
     </section>
   </>;
-}
+});
 
 function CommunicationList({ items, snapshotNotices, onOpenNotice, onOpenAnnouncement, showSource = true }: {
   showSource?: boolean;
@@ -4233,7 +4491,9 @@ function CommunicationList({ items, snapshotNotices, onOpenNotice, onOpenAnnounc
   })}</div>;
 }
 
-async function openNoticePage(notice: Notice, notices: Notice[], onOpen: (notice: Notice) => void) {
+async function openNoticePage(
+  notice: Notice, notices: Notice[], onOpen: (notice: Notice) => void, onAvailabilityChange?: () => void,
+) {
   const knownUrl = getKnownNoticeUrl(notice, notices);
   // Use the click's activation, including when lookup will need a network call.
   const detailWindow = window.open(knownUrl || "", "_blank");
@@ -4248,13 +4508,17 @@ async function openNoticePage(notice: Notice, notices: Notice[], onOpen: (notice
   try {
     await ensureKoanLogin();
     if (detailWindow.closed) return;
-    const url = await resolveNoticeUrl(notice, notices);
+    const resolving = resolveNoticeUrl(notice, notices);
+    onAvailabilityChange?.();
+    const url = await resolving;
     if (detailWindow.closed) return;
     detailWindow.location.replace(url || BOARD_URL);
     if (url) onOpen(notice);
   } catch (error) {
     if (!detailWindow.closed) detailWindow.location.replace(BOARD_URL);
     throw error;
+  } finally {
+    onAvailabilityChange?.();
   }
 }
 
@@ -4279,57 +4543,76 @@ function ActivityNotice({ notice, snapshotNotices, onOpen, showSource }: {
   </button>{openError && <p className="inline-error" role="alert">{openError}</p>}</>;
 }
 
-function UpcomingChanges({ changes, courses, onSelectCourse }: {
-  changes: ChangeItem[]; courses: CourseRegistration[]; onSelectCourse: (code: string) => void;
+const UpcomingChanges = memo(function UpcomingChanges({ changes, today, matchCourse, onSelectCourse }: {
+  changes: ChangeItem[];
+  today: string;
+  matchCourse: (title: string) => CourseRegistration[];
+  onSelectCourse: (code: string) => void;
 }) {
-  const upcoming = upcomingChanges(changes);
+  const upcoming = useMemo(() => upcomingChanges(changes, dateFromKey(today).getTime()).map(
+    (change) => ({ change, course: matchCourse(change.course)[0] }),
+  ), [changes, today, matchCourse]);
   if (!upcoming.length) return null;
   return <section className="upcoming-changes" aria-label="直近の休講・変更">
     <div className="section-heading"><h2>直近の休講・変更</h2><span className="changes-period">今後7日間</span></div>
-    {upcoming.map((change, i) => {
-      const course = courses.find((item) => courseMatchesText(item, change.course));
+    {upcoming.map(({ change, course }, i) => {
       const content = <><strong>{change.type}</strong><span>{change.course}<small>{change.date === "今週" ? "今週（日付未確定）" : change.date} {change.period && `${change.period.replace(/限$/, "")}限`}</small></span></>;
       return course ? <button type="button" className="upcoming-change-row" key={i} onClick={() => onSelectCourse(course.code)}>{content}</button> : <div className="upcoming-change-row" key={i}>{content}</div>;
     })}
   </section>;
-}
+});
 
-function ReferenceDesk({
-  allNotices,
-  genre,
-  notices,
-  loading,
-  error,
-  partial,
-  loaded,
-  onGenreChange,
-  onOpen,
-  onQueryChange,
-  onScopeChange,
-  query,
-  scope,
+type ReferenceFilters = { query: string; genre: string; scope: string };
+type ReferenceNotice = {
+  notice: Notice;
+  score: number;
+  important: boolean;
+  benefit: ReturnType<typeof noticeBenefit>;
+  key: string;
+};
+
+const ReferenceDesk = memo(function ReferenceDesk({
+  allNotices, filters, loading, error, partial, loaded, onOpen, onAvailabilityChange,
 }: {
   allNotices: Notice[];
-  genre: string;
-  notices: Notice[];
+  filters: { current: ReferenceFilters };
   loading: boolean;
   error: string;
   partial: string;
   loaded: boolean;
-  onGenreChange: (value: string) => void;
   onOpen: (notice: Notice) => void;
-  onQueryChange: (value: string) => void;
-  onScopeChange: (value: string) => void;
-  query: string;
-  scope: string;
+  onAvailabilityChange: () => void;
 }) {
-  const summary = {
-    all: allNotices.length,
-    unread: allNotices.filter((notice) => notice.unread).length,
-    attention: allNotices.filter((notice) => attentionScore(notice) >= 120).length,
-    important: allNotices.filter(isImportantNotice).length,
-    benefits: allNotices.filter((notice) => noticeBenefit(notice)).length,
-  };
+  const [query, setQuery] = useState(filters.current.query);
+  const [genre, setGenre] = useState(filters.current.genre);
+  const [scope, setScope] = useState(filters.current.scope);
+  const deferredQuery = useDeferredValue(query);
+  const { summary, rankedNotices } = useMemo(() => {
+    const summary = { all: allNotices.length, unread: 0, attention: 0, important: 0, benefits: 0 };
+    const rankedNotices = allNotices.map((notice): ReferenceNotice => {
+      const score = attentionScore(notice);
+      const important = isUniversityImportant(notice);
+      const benefit = noticeBenefit(notice);
+      if (notice.unread) summary.unread += 1;
+      if (score >= 120) summary.attention += 1;
+      if (important) summary.important += 1;
+      if (benefit) summary.benefits += 1;
+      return { notice, score, important, benefit, key: noticeKey(notice) };
+    });
+    rankedNotices.sort((a, b) => Number(b.important) - Number(a.important) || b.score - a.score);
+    return { summary, rankedNotices };
+  }, [allNotices]);
+  const notices = useMemo(() => {
+    const needle = deferredQuery.trim().toLowerCase();
+    return rankedNotices.filter(({ notice, score, important, benefit }) => {
+      if (genre && notice.genre !== genre) return false;
+      if (scope === "unread" && !notice.unread) return false;
+      if (scope === "important" && !important) return false;
+      if (scope === "attention" && score < 120) return false;
+      if (scope === "benefits" && !benefit) return false;
+      return !needle || [notice.title, notice.department, notice.author].join(" ").toLowerCase().includes(needle);
+    });
+  }, [rankedNotices, deferredQuery, genre, scope]);
   const tabs = [
     ["important", "重要", summary.important],
     ["attention", "要確認", summary.attention],
@@ -4347,7 +4630,7 @@ function ReferenceDesk({
               aria-pressed={scope === value}
               className={scope === value ? "active" : ""}
               key={value}
-              onClick={() => onScopeChange(value)}
+              onClick={() => { filters.current.scope = value; setScope(value); }}
               type="button"
             >
               <span>{label}</span>
@@ -4356,8 +4639,8 @@ function ReferenceDesk({
           ))}
         </div>
         <div className="notice-tools">
-          <input aria-label="掲示を検索" value={query} onChange={(event) => onQueryChange(event.target.value)} placeholder="掲示を検索" />
-          <select aria-label="ジャンルで絞り込む" value={genre} onChange={(event) => onGenreChange(event.target.value)}>
+          <input aria-label="掲示を検索" value={query} onChange={(event) => { filters.current.query = event.target.value; setQuery(event.target.value); }} placeholder="掲示を検索" />
+          <select aria-label="ジャンルで絞り込む" value={genre} onChange={(event) => { filters.current.genre = event.target.value; setGenre(event.target.value); }}>
             <option value="">全ジャンル</option>
             {GENRES.map((item) => <option key={item}>{item}</option>)}
           </select>
@@ -4375,13 +4658,14 @@ function ReferenceDesk({
           showBenefits={scope === "benefits"}
           notices={notices}
           onOpen={onOpen}
+          onAvailabilityChange={onAvailabilityChange}
         />
       </section>
     </div>
   );
-}
+});
 
-function NoticeList({
+const NoticeList = memo(function NoticeList({
   showBenefits,
   showReasons,
   allNotices,
@@ -4391,6 +4675,7 @@ function NoticeList({
   loading,
   notices,
   onOpen,
+  onAvailabilityChange,
 }: {
   showReasons: boolean;
   showBenefits: boolean;
@@ -4399,18 +4684,26 @@ function NoticeList({
   partial: string;
   loaded: boolean;
   loading: boolean;
-  notices: Notice[];
+  notices: ReferenceNotice[];
   onOpen: (notice: Notice) => void;
+  onAvailabilityChange: () => void;
 }) {
   const [opening, setOpening] = useState("");
   const [openError, setOpenError] = useState("");
   const openNotice = async (notice: Notice) => {
     setOpening(noticeKey(notice));
     setOpenError("");
-    try { await openNoticePage(notice, allNotices, onOpen); }
+    try { await openNoticePage(notice, allNotices, onOpen, onAvailabilityChange); }
     catch (error) { setOpenError(error instanceof Error ? error.message : String(error)); }
     finally { setOpening(""); }
   };
+
+  const { importantNotices, otherNotices } = useMemo(() => {
+    const importantNotices: ReferenceNotice[] = [];
+    const otherNotices: ReferenceNotice[] = [];
+    for (const item of notices) (item.important ? importantNotices : otherNotices).push(item);
+    return { importantNotices, otherNotices };
+  }, [notices]);
 
   const state = loading && !notices.length
     ? (
@@ -4464,18 +4757,15 @@ function NoticeList({
           )
           : null;
   if (state) return state;
-  const importantNotices = notices.filter(isImportantNotice);
-  const otherNotices = notices.filter((notice) => !isImportantNotice(notice));
   const showGroups = Boolean(importantNotices.length && otherNotices.length);
-  const renderRows = (items: Notice[]) => items.map((notice) => {
-    const key = noticeKey(notice);
+  const renderRows = (items: ReferenceNotice[]) => items.map(({ notice, key, score, important, benefit }) => {
     const openingThis = opening === key;
     return (
       <button
         className={[
           "notice-row",
           notice.unread ? "unread" : "",
-          isImportantNotice(notice) ? "important" : "",
+          important ? "important" : "",
         ].filter(Boolean).join(" ")}
         type="button"
         disabled={Boolean(opening)}
@@ -4486,15 +4776,15 @@ function NoticeList({
           <div className="notice-row-meta">
             <span className="notice-chip genre-chip">{notice.genre}</span>
             {notice.unread && <span className="notice-chip state-chip">未読</span>}
-            {isImportantNotice(notice) && <span className="notice-chip state-chip important-chip" title="大学の重要指定">重要</span>}
-            {!showReasons && !isImportantNotice(notice) && attentionScore(notice) >= 120 && <span className="notice-chip candidate-chip" title={noticeAttentionReason(notice)}>要確認</span>}
+            {important && <span className="notice-chip state-chip important-chip" title="大学の重要指定">重要</span>}
+            {!showReasons && !important && score >= 120 && <span className="notice-chip candidate-chip" title={noticeAttentionReason(notice)}>要確認</span>}
             {notice.isNew && <span className="notice-chip state-chip">新着</span>}
             {openingThis && <span className="notice-chip state-chip">取得中</span>}
           </div>
           <h3 title={notice.title}>{notice.title}</h3>
           <p>{[notice.department, notice.author].filter(Boolean).join(" / ") || "発信元未取得"}</p>
-          {showReasons && scopeNoticeReason(notice)}
-          {showBenefits && noticeBenefit(notice) && <p className="notice-benefit-reason">{noticeBenefit(notice)!.label}</p>}
+          {showReasons && score >= 120 && <p className="notice-candidate-reason">候補の理由：{noticeAttentionReason(notice)}</p>}
+          {showBenefits && benefit && <p className="notice-benefit-reason">{benefit.label}</p>}
         </div>
         <time>{notice.period || "期間未取得"}</time>
       </button>
@@ -4520,6 +4810,6 @@ function NoticeList({
       ) : renderRows(notices)}
     </div>
   );
-}
+});
 
 export default App;

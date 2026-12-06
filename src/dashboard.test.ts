@@ -32,6 +32,18 @@ describe("deadline order", () => {
     expect(groups[0].actions.map((a) => a.kind === "task" && a.task.id)).toEqual(["午前", "午後"]);
     expect(groups[1].label).toBe("期限未設定");
   });
+
+  it("preserves ties across offsets and between undated entries", () => {
+    const groups = groupDeadlineActions([
+      task("first", "2026-09-07T10:00:00+09:00"),
+      task("unknown", null),
+      task("second", "2026-09-07T01:00:00Z"),
+      task("invalid", "invalid"),
+    ], [survey("survey", "2026-09-07T01:00:00Z")], new Date("2026-09-07T00:00:00Z").getTime());
+    expect(groups.flatMap((group) => group.actions.map((action) =>
+      action.kind === "task" ? action.task.id : action.survey.title,
+    ))).toEqual(["first", "second", "survey", "unknown", "invalid"]);
+  });
 });
 
 describe("notice provenance", () => {
@@ -60,5 +72,11 @@ describe("near-term course changes", () => {
     const dates = ["1/6", "2026/12/29", "1/2", "12/30", "今週", "未定"];
     expect(upcomingChanges(dates.map(date => ({ date })), now).map(x => x.date))
       .toEqual(["12/30", "今週", "1/2"]);
+  });
+  it("retains distinct changes on the same day in their source order", () => {
+    const changes = [
+      { date: "1/2", id: "short" }, { date: "12/31", id: "earlier" }, { date: "2027/1/2", id: "full" },
+    ];
+    expect(upcomingChanges(changes, now).map((change) => change.id)).toEqual(["earlier", "short", "full"]);
   });
 });
