@@ -68,6 +68,9 @@ import {
   KOAN_CACHE_KEY,
   CLE_CACHE_KEY,
   GRADES_CACHE_KEY,
+  loadCache,
+  loadCleCache,
+  loadGradesCache,
   saveCache,
   saveCleCache,
   saveGradesCache,
@@ -101,7 +104,7 @@ import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, homeCommunicationGroups, type CommunicationItem } from "./communications";
 import {
   coordinateSync, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
-  MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, type SyncTarget,
+  MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, withStorageLock, type SyncTarget,
 } from "./sync";
 import { useAutoSync } from "./useAutoSync";
 import { version as APP_VERSION } from "../package.json";
@@ -121,16 +124,6 @@ function readCacheRaw(key: CacheKey) {
   } catch (error) {
     recordStorageDiagnostic(key, "read", error);
     return undefined;
-  }
-}
-
-function parseCache(key: CacheKey, raw: string | null | undefined): unknown {
-  if (raw == null) return null;
-  try {
-    return JSON.parse(raw);
-  } catch (error) {
-    recordStorageDiagnostic(key, "parse", error);
-    return null;
   }
 }
 
@@ -440,7 +433,8 @@ function Modal({
 }
 
 type DashboardSources = { koan: boolean; cle: boolean };
-type KoanLogin = Awaited<ReturnType<typeof ensureKoanLogin>>;
+type KoanLogin = Pick<Awaited<ReturnType<typeof ensureKoanLogin>>, "loginStarted" | "portalHtml" | "portalUrl">;
+type LoginStatus = Awaited<ReturnType<typeof checkLoginStatus>>;
 type DashboardSource = keyof DashboardSources;
 type DashboardFailure = { count: number; failedAt: number };
 type DashboardFailures = Partial<Record<DashboardSource, DashboardFailure>>;
@@ -491,13 +485,13 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const initialCache = (key: CacheKey) => {
     const raw = readCacheRaw(key);
     cacheRaw.current[key] = raw;
-    return parseCache(key, raw);
+    return raw ?? null;
   };
-  const [data, setData] = useState(() => validateKoanCache(initialCache(KOAN_CACHE_KEY)) ?? EMPTY);
+  const [data, setData] = useState(() => validateKoanCache(loadCache(initialCache(KOAN_CACHE_KEY))) ?? EMPTY);
   const dataRef = useRef(data);
   dataRef.current = data;
   const [loading, setLoading] = useState(false);
-  const [cleData, setCleData] = useState(() => validateCleCache(initialCache(CLE_CACHE_KEY)) ?? EMPTY_CLE_DATA);
+  const [cleData, setCleData] = useState(() => validateCleCache(loadCleCache(initialCache(CLE_CACHE_KEY))) ?? EMPTY_CLE_DATA);
   const cleDataRef = useRef(cleData);
   cleDataRef.current = cleData;
   const [cleLoading, setCleLoading] = useState(false);
@@ -534,12 +528,12 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     setView("courses");
   }, []);
   const closeAnnouncement = useCallback(() => setSelectedAnnouncement(null), []);
-  const [gradesData, setGradesData] = useState(() => validateGradesCache(initialCache(GRADES_CACHE_KEY)));
+  const [gradesData, setGradesData] = useState(() => validateGradesCache(loadGradesCache(initialCache(GRADES_CACHE_KEY))));
   const gradesDataRef = useRef(gradesData);
   gradesDataRef.current = gradesData;
   const requestedSyncs = useRef(new Set<SyncTarget>());
   const [syncFeedback, setSyncFeedback] = useState<Partial<Record<SyncTarget, string>>>({});
-  const [activeSync, setActiveSync] = useState<SyncTarget | null>(null);
+  const [activeSyncs, setActiveSyncs] = useState<SyncTarget[]>([]);
   const [gradesLoading, setGradesLoading] = useState(false);
   const [gradesStatus, setGradesStatus] = useState("");
   const updateLock = useRef(false);
@@ -560,13 +554,26 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const unsavedResources = useRef(new Set<CacheKey>());
   const recordCacheWrite = useCallback((key: CacheKey, result: StorageWriteResult) => {
     if (result.ok) {
-      cacheRaw.current[key] = readCacheRaw(key);
+      cacheRaw.current[key] = result.serialized;
       unsavedResources.current.delete(key);
     } else {
       unsavedResources.current.add(key);
     }
     return storageWriteFailure(result);
   }, []);
+
+  const commitKoanCache = useCallback((merge: (current: KoanData) => KoanData) =>
+    withStorageLock(KOAN_CACHE_KEY, () => {
+      const raw = readCacheRaw(KOAN_CACHE_KEY);
+      const shared = raw != null && raw !== cacheRaw.current[KOAN_CACHE_KEY]
+        ? validateKoanCache(loadCache(raw))
+        : null;
+      const next = merge(shared ?? dataRef.current);
+      const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
+      dataRef.current = next;
+      setData(next);
+      return { next, writeFailure };
+    }), [recordCacheWrite]);
 
   useEffect(() => {
     const handleOnline = () => setIsOffline(false);
@@ -606,11 +613,11 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     setLoading(true);
     setStatus("ログイン状態を確認しています");
     try {
-      const data = dataRef.current;
       const auth = await authTask;
       if (auth?.loginStarted) setStatus("自動ログイン完了 / データを取得しています");
       else setStatus("データを取得しています");
-      const result = await refreshLight(data, {
+      const data = dataRef.current;
+      const { rebaseNotices, ...result } = await refreshLight(data, {
         refreshRecent,
         portalHtml: auth?.portalHtml,
         portalUrl: auth?.portalUrl,
@@ -618,32 +625,33 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
           if (value) setStatus(value);
         },
       });
-      const next = { ...dataRef.current, ...result };
-      const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
-      dataRef.current = next;
-      setData(next);
-      const refreshedData = next;
+      const { next, writeFailure } = await commitKoanCache((current) => ({
+        ...current,
+        ...result,
+        ...(current.notices === data.notices ? {} : rebaseNotices(current.notices)),
+      }));
       setStatus(
         [
-          result.warnings?.length
-            ? `一部を以前のデータで表示しています: ${result.warnings.join(" / ")}`
+          next.warnings?.length
+            ? `一部を以前のデータで表示しています: ${next.warnings.join(" / ")}`
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
       );
-      return refreshedData;
+      return next;
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
       return null;
     } finally {
       setLoading(false);
     }
-  }, [recordCacheWrite]);
+  }, [commitKoanCache]);
 
   const updateCle = useCallback(async (
     refreshRecent: boolean,
     activeCoursesTask: Promise<CourseRegistration[]>,
     koanAuthBeforeCle: Promise<KoanLogin> | undefined,
+    verifiedTabId?: number,
   ) => {
     setCleLoading(true);
     setCleStatus(koanAuthBeforeCle ? CLE_WAITING_FOR_KOAN : "ログイン状態を確認しています");
@@ -659,7 +667,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         setCleStatus("ログイン状態を確認しています");
       }
       const [auth, activeCourses] = await Promise.all([
-        ensureCleLogin(),
+        verifiedTabId === undefined ? ensureCleLogin() : { tabId: verifiedTabId, loginStarted: false },
         activeCoursesTask,
       ]);
       if (auth.loginStarted) setCleStatus("自動ログイン完了 / データを取得しています");
@@ -726,7 +734,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     refreshRecent: boolean,
     sources: DashboardSources,
     sequentialLogin: boolean,
-    koanAlreadyVerified = false,
+    loginStatus?: LoginStatus,
   ) => {
     if (updateLock.current) return;
     updateLock.current = true;
@@ -739,9 +747,9 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       }
 
       const cachedKoan = dataRef.current;
-      // Manual status verification already established the session. refreshLight
-      // can consume the portal directly, without a separate ensure-login IPC.
-      const koanAuth = sources.koan && !koanAlreadyVerified ? ensureKoanLogin() : undefined;
+      const koanAuth = !sources.koan ? undefined
+        : loginStatus?.koanLoggedIn ? Promise.resolve(loginStatus) : ensureKoanLogin();
+      const koanAuthBeforeCle = sequentialLogin && !loginStatus?.koanLoggedIn ? koanAuth : undefined;
       const koanTask = sources.koan ? updateKoan(refreshRecent, koanAuth) : Promise.resolve(null);
       const activeCoursesTask = !sources.koan || isSyncFresh(cachedKoan.coursesUpdatedAt, COURSES_REFRESH_TTL_MS)
         ? Promise.resolve(cachedKoan.courses)
@@ -749,7 +757,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
 
       const [koan, cle] = await Promise.all([
         koanTask,
-        sources.cle ? updateCle(refreshRecent, activeCoursesTask, sequentialLogin ? koanAuth : undefined) : undefined,
+        sources.cle ? updateCle(refreshRecent, activeCoursesTask, koanAuthBeforeCle, loginStatus?.cleTabId) : undefined,
       ]);
       return { koan: sources.koan ? Boolean(koan && !koan.warnings?.length) : undefined, cle };
     } catch (error) {
@@ -765,18 +773,20 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
   const prepareAuthenticatedAction = useCallback(async (
     action: "dashboard" | "grades",
     sources?: DashboardSources,
-  ): Promise<{ mfaEnabled: boolean; koanAlreadyVerified: boolean } | null> => {
+  ): Promise<{ mfaEnabled: boolean; loginStatus?: LoginStatus } | null> => {
     const currentAuthSettings = await loadAuthSettings();
     setAuthSettings(currentAuthSettings);
     if (currentAuthSettings.configured && currentAuthSettings.enabled) {
-      return { mfaEnabled: currentAuthSettings.mfaEnabled, koanAlreadyVerified: false };
+      return { mfaEnabled: currentAuthSettings.mfaEnabled };
     }
 
-    const loginStatus = await checkLoginStatus();
+    const loginStatus = await checkLoginStatus(action === "grades"
+      ? { koan: true, cle: false, includePortalHtml: false, requireKoanTab: true }
+      : sources);
     const loggedIn = action === "dashboard" && sources
       ? (!sources.koan || loginStatus.koanLoggedIn) && (!sources.cle || loginStatus.cleLoggedIn)
       : loginStatus.koanLoggedIn;
-    if (loggedIn) return { mfaEnabled: currentAuthSettings.mfaEnabled, koanAlreadyVerified: loginStatus.koanLoggedIn };
+    if (loggedIn) return { mfaEnabled: currentAuthSettings.mfaEnabled, loginStatus };
 
     if (action === "dashboard") {
       if (sources?.koan) setStatus("手動ログインの完了を待っています");
@@ -819,7 +829,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       authCheckLock.current = false;
       setAuthChecking(false);
     }
-    return executeUpdate(refreshRecent, sources, !prepared.mfaEnabled, prepared.koanAlreadyVerified);
+    return executeUpdate(refreshRecent, sources, !prepared.mfaEnabled, prepared.loginStatus);
   }, [executeUpdate, prepareAuthenticatedAction]);
 
   const syncSnapshot = useCallback(async () => {
@@ -829,21 +839,17 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     setSnapshotStatus("更新しています");
     try {
       setProgress("KOANログイン状態を確認中");
-      await ensureKoanLogin();
-      const snapshot = await refreshSnapshot(dataRef.current, setProgress);
-      const current = dataRef.current;
-      const next = {
+      await ensureKoanLogin({ includePortalHtml: false });
+      const { warnings, ...snapshot } = await refreshSnapshot(dataRef.current, setProgress);
+      const { writeFailure } = await commitKoanCache((current) => ({
         ...current,
         ...snapshot,
         notices: mergeNotices([...snapshot.notices, ...current.notices]),
-      };
-      const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
-      dataRef.current = next;
-      setData(next);
+      }));
       setSnapshotStatus(
         [
           snapshot.snapshotComplete === false
-            ? `一部未取得です: ${snapshot.warnings?.join(" / ") || "次回の同期で続きを取得します"}`
+            ? `一部未取得です: ${warnings.join(" / ") || "次回の同期で続きを取得します"}`
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
@@ -857,20 +863,20 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       setSnapshotLoading(false);
       snapshotLock.current = false;
     }
-  }, [recordCacheWrite]);
+  }, [commitKoanCache]);
 
-  const executeGradesUpdate = useCallback(async () => {
+  const executeGradesUpdate = useCallback(async (verifiedTabId?: number) => {
     if (gradesLock.current) return;
     gradesLock.current = true;
     setGradesLoading(true);
     setGradesStatus("ログイン状態を確認しています");
     try {
-      const auth = await ensureKoanLogin({ requireTab: true });
-      if (!auth.tabId) {
+      const tabId = verifiedTabId ?? (await ensureKoanLogin({ requireTab: true, includePortalHtml: false })).tabId;
+      if (!tabId) {
         throw new Error("成績取得に使用するKOANタブを準備できませんでした。");
       }
       setGradesStatus("更新しています");
-      const next = await refreshGrades(setGradesStatus, auth.tabId);
+      const next = await refreshGrades(setGradesStatus, tabId);
       const writeFailure = recordCacheWrite(GRADES_CACHE_KEY, saveGradesCache(next));
       gradesDataRef.current = next;
       setGradesData(next);
@@ -890,8 +896,9 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     authCheckLock.current = true;
     setAuthChecking(true);
     setGradesStatus("ログイン状態を確認しています");
+    let prepared;
     try {
-      const prepared = await prepareAuthenticatedAction("grades");
+      prepared = await prepareAuthenticatedAction("grades");
       if (!prepared) return;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -901,7 +908,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       authCheckLock.current = false;
       setAuthChecking(false);
     }
-    return executeGradesUpdate();
+    return executeGradesUpdate(prepared.loginStatus?.koanTabId);
   }, [executeGradesUpdate, prepareAuthenticatedAction]);
 
   // Reuse the raw fingerprint used to hydrate each resource. Invalid writes
@@ -912,9 +919,8 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       const raw = readCacheRaw(key);
       if (raw === undefined || raw === cacheRaw.current[key]) continue;
       cacheRaw.current[key] = raw;
-      const cached = parseCache(key, raw);
       if (key === KOAN_CACHE_KEY) {
-        const next = validateKoanCache(cached);
+        const next = validateKoanCache(loadCache(raw));
         if (!next) continue;
         if (next.lightUpdatedAt !== dataRef.current.lightUpdatedAt) {
           setStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
@@ -923,13 +929,13 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         dataRef.current = next;
         setData(next);
       } else if (key === CLE_CACHE_KEY) {
-        const next = validateCleCache(cached);
+        const next = validateCleCache(loadCleCache(raw));
         if (!next) continue;
         cleDataRef.current = next;
         setCleData(next);
         setCleStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
       } else {
-        const next = validateGradesCache(cached);
+        const next = validateGradesCache(loadGradesCache(raw));
         if (!next) continue;
         gradesDataRef.current = next;
         setGradesData(next);
@@ -940,9 +946,11 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (isCacheKey(event.key) && !updateLock.current && !snapshotLock.current && !gradesLock.current) {
-        adoptSharedCache(event.key);
-      }
+      if (!isCacheKey(event.key)) return;
+      if (event.key === KOAN_CACHE_KEY && (updateLock.current || snapshotLock.current)) return;
+      if (event.key === CLE_CACHE_KEY && updateLock.current) return;
+      if (event.key === GRADES_CACHE_KEY && gradesLock.current) return;
+      adoptSharedCache(event.key);
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -965,7 +973,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         failures[source] = { count: Math.min((failures[source]?.count ?? 0) + 1, 6), failedAt };
       }
     }
-    // The coordinator lock covers this write and the shared attempt update.
+    // The shared state lock covers this write and the attempt update.
     // Keep both in the same storage record so cache cleanup clears both.
     dashboardFailureFallback.current = failures;
     if (!state) return;
@@ -1025,34 +1033,32 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       }
       requestedSyncs.current.delete(target);
       feedback("");
-      startSyncAttempt(target);
+      await withStorageLock(SYNC_STATE_KEY, () => startSyncAttempt(target));
       attemptStarted = true;
-      setActiveSync(target);
-      let succeeded = false;
-      let completedAttempt = false;
+      setActiveSyncs((active) => [...active, target]);
       try {
         const result = sources
           ? await (loginApproved ? executeUpdate(manual, sources, true) : runUpdate(manual, sources))
           : target === "reference" ? await syncSnapshot()
           : await (loginApproved ? executeGradesUpdate() : updateGrades());
-        completedAttempt = result !== undefined;
-        let failed = result === false;
-        if (typeof result === "object") {
-          recordDashboardResult(result);
-          succeeded = result.koan === true || result.cle === true;
-          failed = result.koan === false || result.cle === false;
-        } else {
-          succeeded = result === true;
-        }
-        if (manual && completedAttempt && (failed || syncIsDue(target, target === "dashboard"))) {
+        // A denied lease or a login prompt did not attempt a resource fetch.
+        if (result === undefined) return;
+        const failed = typeof result === "object" ? result.koan === false || result.cle === false : !result;
+        await withStorageLock(SYNC_STATE_KEY, () => {
+          if (typeof result === "object") {
+            recordDashboardResult(result);
+            finishSyncAttempt(target, result.koan === true || result.cle === true);
+          } else {
+            finishSyncAttempt(target, result);
+          }
+        });
+        if (manual && (failed || syncIsDue(target, target === "dashboard"))) {
           requestedSyncs.current.add(target);
         }
       } finally {
-        // A denied lease or a login prompt did not attempt a resource fetch.
-        if (completedAttempt) finishSyncAttempt(target, succeeded);
-        setActiveSync(null);
+        setActiveSyncs((active) => active.filter((sync) => sync !== target));
       }
-    }).catch((error: unknown) => {
+    }, target).catch(async (error: unknown) => {
       feedback("");
       const message = error instanceof Error ? error.message : String(error);
       if (target === "grades") setGradesStatus(message);
@@ -1060,7 +1066,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       else setStatus(message);
       // Authentication or extension messaging may fail before a resource starts.
       if (manual) requestedSyncs.current.add(target);
-      if (!attemptStarted) finishSyncAttempt(target, false);
+      if (!attemptStarted) await withStorageLock(SYNC_STATE_KEY, () => finishSyncAttempt(target, false));
       return true;
     });
     if (!acquired && manual) feedback("別の更新が進行中です · 完了後に自動で確認します");
@@ -1127,19 +1133,17 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       : snapshotAvailability?.reason === "completed"
         ? `掲示同期 ${fmtTime(data.snapshotUpdatedAt)}`
         : `掲示同期の再試行まで約${snapshotWaitMinutes}分`;
-  const markNoticeRead = useCallback((openedNotice: Notice) => {
+  const markNoticeRead = useCallback(async (openedNotice: Notice) => {
     const openedKey = noticeKey(openedNotice);
-    const current = dataRef.current;
-    if (!openedNotice.unread && !current.notices.some((notice) => notice.unread && noticeKey(notice) === openedKey)) return;
-    const notices = current.notices.map((notice) =>
-      notice.unread && noticeKey(notice) === openedKey ? { ...notice, unread: false } : notice,
-    );
-    const next = { ...current, notices };
-    const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
-    dataRef.current = next;
-    setData(next);
+    if (!openedNotice.unread && !dataRef.current.notices.some((notice) => notice.unread && noticeKey(notice) === openedKey)) return;
+    const { writeFailure } = await commitKoanCache((current) => ({
+      ...current,
+      notices: current.notices.map((notice) =>
+        notice.unread && noticeKey(notice) === openedKey ? { ...notice, unread: false } : notice,
+      ),
+    }));
     if (writeFailure) setStatus(writeFailure);
-  }, [recordCacheWrite]);
+  }, [commitKoanCache]);
 
   const updateTimes = [
     data.scheduleUpdatedAt,
@@ -1222,6 +1226,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
         : `最終更新 ${fmtTime(latestUpdatedAt)}`,
   };
   const currentSyncTarget: SyncTarget = view === "reference" ? "reference" : view === "grades" ? "grades" : "dashboard";
+  const activeSync = activeSyncs.includes(currentSyncTarget) ? currentSyncTarget : activeSyncs[0];
   const currentFeedback = topbarState.busy ? "" : syncFeedback[currentSyncTarget];
   const topbarStatus = currentFeedback || (
     topbarState.busy && currentSyncTarget === "dashboard"

@@ -13,7 +13,10 @@ expensive synchronization tasks.
 - Manual refresh reuses the last minute of recent bulletin, current class-change,
   CLE assignment-list, and message data while preserving longer-lived caches.
   Deferred requests retry automatically while visible and online. Web Locks
-  serialize synchronization across tabs; completed cache writes are shared.
+  prevent duplicate dashboard, bulletin, and grade refreshes across tabs, with
+  a separate lock for each target. A bulletin crawl can run alongside a
+  dashboard or grade refresh once each meets its own refresh conditions.
+  Tabs share completed cache writes, and resource cooldowns and leases still apply.
 - Concurrent KOAN portal authentication checks share an active request. CLE
   readiness checks do the same for each tab. Completed authentication results
   are not cached.
@@ -22,10 +25,13 @@ expensive synchronization tasks.
   reuse that tab without navigating away from an unfinished OTP form. Closed
   tabs or tabs moved to unrelated sites are replaced; successful authentication
   releases ownership. Polling deadlines and synchronization backoff are unchanged.
-- KOAN checks the current login state immediately. While awaiting login, it
-  checks the portal every five seconds for up to 90 seconds. It checks locally
-  every second whether the authentication tab has closed.
+- KOAN checks the current login state immediately and waits up to 90 seconds
+  for login. It rechecks the portal when the authentication tab reaches a
+  loaded KOAN page and continues periodic checks about every five seconds.
+  Closing the authentication tab ends the wait.
 - Dashboard refresh fetches only the categories whose cache lifetime has expired.
+  KOAN and CLE failures are tracked separately. Either service can refresh
+  during the other's backoff, subject to its cache lifetime and request limits.
 - KOAN refreshes reuse category caches: this week's class changes and unread
   bulletins use a short interval, survey listings and the current schedule use
   a medium interval, schedule and class-change pages up to eight weeks ahead
@@ -35,6 +41,8 @@ expensive synchronization tasks.
   Assignment status enrichment uses status-aware intervals because it costs
   additional per-assignment requests.
 - CLE assignment status enrichment prioritizes nearby unfinished assignments.
+  When student-specific or course-wide gradebook data is available, it reduces
+  per-assignment requests. These reads use GET only.
   Normal refreshes inspect assignments due between 30 days ago and 14 days
   ahead, plus assignments without a due date. Submitted work remains eligible
   outside this window so posted grades can be detected. Graded,
@@ -71,11 +79,11 @@ that would be discarded immediately after reaching the traversal limit.
 
 ## Explicit retries
 
-A user-initiated retry can shorten the dashboard scheduler's wait to one minute,
+A user-initiated retry can shorten the target's scheduler wait to one minute,
 but resource-specific limits still apply. It does not guarantee a university
 request after one minute. Bulletin snapshot sync requires at least ten minutes
-between attempts and six hours after a completed sync. Active work in another
-tab must also finish before a new sync starts.
+between attempts and six hours after a completed sync. An active bulletin
+sync in another tab must also finish before a new bulletin sync starts.
 
 Automatic retries wait longer after repeated failures. Both manual and automatic
 retries preserve cross-tab exclusion and resource-specific waiting periods.

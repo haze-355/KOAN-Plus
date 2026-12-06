@@ -1449,6 +1449,27 @@ export function mergeNotices(notices: Notice[], warningSink?: string[]) {
   return retained.notices;
 }
 
+function mergeLightNotices(
+  previous: Notice[],
+  unread: Notice[] | null,
+  warningSink?: string[],
+  preserveLiveLinks = false,
+) {
+  const index = new Map<string, Notice>();
+  for (const notice of previous) {
+    mergeNotice(index, noticeKey(notice), unread
+      ? { ...notice, isNew: false, live: preserveLiveLinks && notice.live, unread: false }
+      : notice);
+  }
+  for (const notice of unread ?? []) {
+    const key = noticeKey(notice);
+    mergeNotice(index, key, { ...notice, isNew: index.get(key)?.isNew ?? true });
+  }
+  const retained = retainNotices([...index.values()]);
+  warningSink?.push(...retained.warnings);
+  return retained.notices;
+}
+
 export function attentionScore(notice: Notice) {
   return (
     (notice.unread ? 100 : 0) +
@@ -1660,19 +1681,11 @@ export async function refreshLight(
         !futureScheduleFresh,
       )
       : previous.schedule;
-    const noticeIndex = new Map<string, Notice>();
-    for (const notice of previous.notices) {
-      mergeNotice(noticeIndex, noticeKey(notice), boardResult.unread
-        ? { ...notice, isNew: false, live: false, unread: false }
-        : notice);
-    }
-    for (const notice of boardResult.unread ?? []) {
-      const key = noticeKey(notice);
-      const isNew = noticeIndex.get(key)?.isNew ?? true;
-      mergeNotice(noticeIndex, key, { ...notice, isNew });
-    }
-    const retained = retainNotices([...noticeIndex.values()]);
-    warnings.push(...retained.warnings);
+    const rebaseNotices = (cachedNotices: Notice[]) => {
+      const mergedWarnings = [...warnings];
+      const notices = mergeLightNotices(cachedNotices, boardResult.unread, mergedWarnings, cachedNotices !== previous.notices);
+      return { notices, warnings: mergedWarnings };
+    };
     const lightUpdatedAt = latestTimestamp([
       scheduleResult.updatedAt,
       scheduleResult.futureUpdatedAt,
@@ -1691,7 +1704,8 @@ export async function refreshLight(
       courses: coursesResult.courses,
       changes: changesResult.changes,
       surveys: surveysResult.surveys,
-      notices: retained.notices,
+      ...rebaseNotices(previous.notices),
+      rebaseNotices,
       lightUpdatedAt,
       scheduleUpdatedAt: scheduleResult.updatedAt,
       futureScheduleUpdatedAt: scheduleResult.futureUpdatedAt,
@@ -1700,7 +1714,6 @@ export async function refreshLight(
       futureChangesUpdatedAt: changesResult.futureUpdatedAt,
       surveysUpdatedAt: surveysResult.updatedAt,
       noticesUpdatedAt: boardResult.updatedAt,
-      warnings,
     };
     safeStorageRemove(LIGHT_FAILURE_KEY);
     return result;

@@ -1440,12 +1440,15 @@ async function authResponse(message, sender) {
       message.koan === false ? null : probeKoanLogin(),
       message.cle === false ? null : findReadyCleTab(),
     ]);
+    const koanTab = koanProbe?.ok && message.requireKoanTab === true ? await ensureKoanTab(false) : null;
     return {
       ok: true,
       koanLoggedIn: koanProbe?.ok === true,
       cleLoggedIn: Boolean(cleTab),
-      ...(koanProbe?.ok ? { portalHtml: koanProbe.text, portalUrl: koanProbe.url } : {}),
+      ...(koanProbe?.ok && message.includePortalHtml !== false
+        ? { portalHtml: koanProbe.text, portalUrl: koanProbe.url } : {}),
       ...(cleTab ? { cleTabId: cleTab.id } : {}),
+      ...(koanTab ? { koanTabId: koanTab.id } : {}),
     };
   }
 

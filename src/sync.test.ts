@@ -111,6 +111,38 @@ describe("sync coordination", () => {
     expect(sync.syncRetryAt("grades")).toBe(0);
   });
 
+  it("preserves dashboardSources while merging failed attempts with another tab's writes", async () => {
+    const { SYNC_STATE_KEY, finishSyncAttempt, startSyncAttempt, syncRetryAt } = await import("./sync");
+    const original = { koan: { count: 1, failedAt: 1 } };
+    const updated = { cle: { count: 2, failedAt: 2 } };
+    const read = () => JSON.parse(localStorage.getItem(SYNC_STATE_KEY)!);
+    localStorage.setItem(SYNC_STATE_KEY, JSON.stringify({ dashboardSources: original }));
+
+    startSyncAttempt("reference");
+    expect(read().dashboardSources).toEqual(original);
+    const write = vi.spyOn(localStorage, "setItem");
+    write.mockImplementationOnce(() => { throw new Error("transient quota"); });
+    finishSyncAttempt("reference", false);
+    expect(read().dashboardSources).toEqual(original);
+    const pendingRetry = syncRetryAt("reference");
+
+    localStorage.setItem(SYNC_STATE_KEY, JSON.stringify({ ...read(), dashboardSources: updated }));
+    const readItem = vi.spyOn(localStorage, "getItem");
+    readItem.mockImplementationOnce(() => { throw new Error("transient read"); });
+    expect(syncRetryAt("reference")).toBe(pendingRetry);
+
+    const updatedRaw = localStorage.getItem(SYNC_STATE_KEY);
+    const failRead = () => { throw new Error("transient read"); };
+    readItem.mockImplementationOnce(failRead).mockImplementationOnce(failRead);
+    startSyncAttempt("grades");
+    expect(localStorage.getItem(SYNC_STATE_KEY)).toBe(updatedRaw);
+    expect(syncRetryAt("grades")).toBeGreaterThan(Date.now());
+    finishSyncAttempt("grades", true);
+    expect(read()).toMatchObject({ dashboardSources: updated, reference: { failures: 1, retryAt: pendingRetry } });
+    expect(read().dashboardSources).toEqual(updated);
+    expect(read().grades.failures).toBe(0);
+  });
+
   it("expires at the boundary and rejects future and invalid timestamps", async () => {
     const { isSyncFresh } = await import("./sync");
     const now = Date.now();

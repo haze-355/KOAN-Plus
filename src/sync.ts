@@ -4,7 +4,7 @@ export const MANUAL_REFRESH_TTL_MS = 60 * 1000;
 export const GRADES_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 
 type Attempt = { retryAt: number; failures: number; updatedAt?: number };
-type SyncState = Partial<Record<SyncTarget, Attempt>>;
+type SyncState = Partial<Record<SyncTarget, Attempt>> & { dashboardSources?: unknown };
 let memory: SyncState = {};
 const runningLocks = new Set<string>();
 const failedWrites = new Set<SyncTarget>();
@@ -19,7 +19,7 @@ function attemptTime(attempt: Attempt) {
   return attempt.retryAt - MANUAL_REFRESH_TTL_MS * 2 ** Math.min(attempt.failures || 0, 6);
 }
 
-function readState(): SyncState {
+function readState(): SyncState | undefined {
   try {
     const parsed = JSON.parse(localStorage.getItem(SYNC_STATE_KEY) || "{}");
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -37,11 +37,10 @@ function readState(): SyncState {
       return state;
     }
   } catch { /* Keep the in-memory retry guard when storage is unavailable. */ }
-  return memory;
 }
 
 function readAttempt(target: SyncTarget): Attempt {
-  const value = readState()[target];
+  const value = (readState() ?? memory)[target];
   const { retryAt = 0, failures = 0 } = value ?? {};
   return {
     retryAt: Number.isFinite(retryAt) ? retryAt : 0,
@@ -60,9 +59,15 @@ export function syncRetryAt(target: SyncTarget, explicitRetry = false) {
 }
 
 function writeAttempt(target: SyncTarget, value: Attempt) {
-  const state = readState();
+  const shared = readState();
+  const state = shared ?? memory;
   const updatedAt = Math.max(Date.now(), (state[target]?.updatedAt || 0) + 1);
   memory = { ...state, [target]: { ...value, updatedAt } };
+  if (!shared) {
+    // A failed read cannot tell us what other targets just saved.
+    failedWrites.add(target);
+    return;
+  }
   try {
     localStorage.setItem(SYNC_STATE_KEY, JSON.stringify(memory));
     failedWrites.clear();
@@ -77,6 +82,14 @@ export function finishSyncAttempt(target: SyncTarget, succeeded: boolean) {
   const failures = succeeded ? 0 : readAttempt(target).failures + 1;
   const delay = MANUAL_REFRESH_TTL_MS * 2 ** Math.min(failures, 6);
   writeAttempt(target, { failures, retryAt: Date.now() + delay });
+}
+
+/** Serialize only the read-modify-write of a shared record across targets. */
+export async function withStorageLock<T>(key: string, write: () => T): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request(key, write);
+  }
+  return write();
 }
 
 /** One writer per lock across extension tabs. Never queue stale closures behind a long crawl.

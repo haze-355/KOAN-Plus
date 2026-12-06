@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_CLE_DATA,
-  compactCleCache,
   fetchAllResults,
   fetchCourseMaterials,
   fetchMessages,
@@ -14,7 +13,6 @@ import {
   persistMaterialCache,
   retainMaterialCache,
   refreshCle,
-  restoreCleAnnouncements,
   resolveActiveCleCourses,
   resolveTaskStatus,
   resolveTaskStatusEvidence,
@@ -2450,17 +2448,26 @@ describe("CLE announcement cache representation", () => {
         "course-b": { announcements: [newer], updatedAt: newer.created },
       },
     };
-    expect(saveCleCache(compactCleCache(data)).ok).toBe(true);
+    const result = saveCleCache(data);
     const raw = storage.get(CLE_CACHE_KEY)!;
+    expect(result).toMatchObject({ ok: true, serialized: raw });
+    expect(saveCleCache(data)).toEqual(result);
     expect(JSON.parse(raw).announcements).toBeUndefined();
     expect(raw.split(newer.body)).toHaveLength(2);
-    expect(restoreCleAnnouncements(loadCleCache<CleData>()!).announcements).toEqual([newer, older]);
+    expect(loadCleCache()?.announcements).toEqual([newer, older]);
   });
 
-  it.each([undefined, {}])("preserves legacy flattened lists with course map %j", (announcementCourses) => {
-    stubLocalStorage();
-    const legacy = { ...EMPTY_CLE_DATA, announcements: [older], announcementCourses };
-    expect(saveCleCache(compactCleCache(legacy)).ok).toBe(true);
-    expect(restoreCleAnnouncements(loadCleCache<CleData>()!).announcements).toEqual([older]);
-  });
+  const legacyMaps: CleData["announcementCourses"][] = [
+    undefined, {}, { "course-b": { announcements: [newer], updatedAt: newer.created } },
+  ];
+  it.each(legacyMaps)(
+    "preserves legacy flattened lists with course map %j", (announcementCourses) => {
+      const storage = stubLocalStorage();
+      const legacy = { ...EMPTY_CLE_DATA, announcements: [older], announcementCourses };
+      storage.set(CLE_CACHE_KEY, JSON.stringify(legacy));
+      expect(loadCleCache()?.announcements).toEqual([older]);
+      expect(saveCleCache(legacy).ok).toBe(true);
+      expect(loadCleCache()?.announcements).toEqual([older]);
+    },
+  );
 });

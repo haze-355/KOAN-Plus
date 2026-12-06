@@ -84,7 +84,10 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   };
   restart();
   return {
-    tabs, stored, create, update, remove, fetch, restart, storage,
+    tabs, stored, create, update, remove, fetch, query, restart, storage,
+    checkLogin: (options) => context.authResponse({ type: "auth-check-login", ...options }, {
+      id: "synthetic", url: "chrome-extension://synthetic/index.html",
+    }),
     login: (service, options = {}) => service === "koan"
       ? context.ensureKoanLogin(sender, options.requireTab || false)
       : context.ensureCleLogin(sender, options.force || false),
@@ -99,6 +102,20 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     expire(service) { ready[service] = false; },
   };
 }
+
+it("checks grades in a ready KOAN tab without probing CLE or returning portal HTML", async () => {
+  const h = harness();
+  h.tabs.set(1, { id: 1, url: origins.koan, status: "complete", service: "koan" });
+  h.tabs.set(2, { id: 2, url: origins.cle, status: "complete", service: "cle" });
+  h.finish("koan");
+  h.finish("cle");
+
+  const result = await h.checkLogin({ koan: true, cle: false, includePortalHtml: false, requireKoanTab: true });
+  expect(result).toEqual({ ok: true, koanLoggedIn: true, cleLoggedIn: false, koanTabId: 1 });
+  expect(h.query.mock.calls).toEqual([[{ url: `${origins.koan}/*` }]]);
+  expect(h.fetch).toHaveBeenCalledTimes(1);
+  expect(h.create).not.toHaveBeenCalled();
+});
 
 async function timeOut(h, service) {
   const attempt = h.login(service).catch(error => error);

@@ -182,9 +182,15 @@ type LoginStatus = {
   portalHtml?: string;
   portalUrl?: string;
   cleTabId?: number;
+  koanTabId?: number;
 };
 
-export async function checkLoginStatus(options?: { koan?: boolean; cle?: boolean }): Promise<LoginStatus> {
+export async function checkLoginStatus(options?: {
+  koan?: boolean;
+  cle?: boolean;
+  includePortalHtml?: boolean;
+  requireKoanTab?: boolean;
+}): Promise<LoginStatus> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     return { koanLoggedIn: false, cleLoggedIn: false };
   }
@@ -193,11 +199,12 @@ export async function checkLoginStatus(options?: { koan?: boolean; cle?: boolean
       (LoginStatus & { ok: boolean; error?: string }) | null | undefined,
   );
   if (!response.ok) throw new Error(response.error || "ログイン状態の確認に失敗しました。");
-  const { koanLoggedIn, cleLoggedIn, portalHtml, portalUrl, cleTabId } = response;
+  const { koanLoggedIn, cleLoggedIn, portalHtml, portalUrl, cleTabId, koanTabId } = response;
   return {
     koanLoggedIn,
     cleLoggedIn,
     ...(portalHtml === undefined ? {} : { portalHtml, portalUrl }),
     ...(cleTabId === undefined ? {} : { cleTabId }),
+    ...(koanTabId === undefined ? {} : { koanTabId }),
   };
 }
