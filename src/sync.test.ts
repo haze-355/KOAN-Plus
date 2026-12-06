@@ -35,6 +35,27 @@ describe("sync coordination", () => {
     expect(await coordinateSync(work)).toBe(true);
   });
 
+  it("allows concurrent writers for different targets and keeps the default lock name", async () => {
+    const request = vi.fn(async (name: string, options: unknown, callback: (lock: { name: string }) => Promise<boolean>) =>
+      callback({ name }));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const { coordinateSync } = await import("./sync");
+    let release!: () => void;
+    const reference = coordinateSync(() => new Promise<void>((resolve) => { release = resolve; }), "reference");
+    const work = vi.fn();
+    expect(await coordinateSync(work, "reference")).toBe(false);
+    expect(await coordinateSync(work, "dashboard")).toBe(true);
+    expect(await coordinateSync(work, "grades")).toBe(true);
+    expect(await coordinateSync(work)).toBe(true);
+    expect(request.mock.calls.map(([name]) => name)).toEqual([
+      "koan-plus-sync:reference", "koan-plus-sync:dashboard", "koan-plus-sync:grades", "koan-plus-sync",
+    ]);
+    expect(request.mock.calls.every(([, options]) => (options as { ifAvailable?: boolean }).ifAvailable)).toBe(true);
+    release();
+    expect(await reference).toBe(true);
+    expect(await coordinateSync(work, "reference")).toBe(true);
+  });
+
   it("backs off authentication failures across reloads, and resets after success", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-05T00:00:00Z"));
@@ -58,6 +79,36 @@ describe("sync coordination", () => {
     expect(sync.syncRetryAt("grades")).toBeGreaterThan(Date.now());
     sync.finishSyncAttempt("grades", false);
     expect(sync.syncRetryAt("grades") - Date.now()).toBeGreaterThan(119_000);
+  });
+
+  it("reads newer state from other tabs after a transient write failure", async () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-09-05T00:00:00Z").getTime();
+    vi.setSystemTime(now);
+    let raw: string | null = null;
+    const setItem = vi.fn((_key: string, value: string) => { raw = value; });
+    vi.stubGlobal("localStorage", { getItem: () => raw, setItem });
+    const sync = await import("./sync");
+    sync.startSyncAttempt("grades");
+    setItem.mockImplementationOnce(() => { throw new Error("transient quota"); });
+    sync.finishSyncAttempt("grades", false);
+    expect(sync.syncRetryAt("grades")).toBe(now + 120_000);
+
+    // A newer successful attempt can have a shorter retry window.
+    raw = JSON.stringify({
+      grades: { failures: 0, retryAt: now + 60_005, updatedAt: now + 5 },
+      dashboard: { failures: 0, retryAt: now + 60_010, updatedAt: now + 10 },
+    });
+    expect(sync.syncRetryAt("grades")).toBe(now + 60_005);
+    expect(sync.syncRetryAt("dashboard")).toBe(now + 60_010);
+    sync.startSyncAttempt("reference");
+    expect(JSON.parse(raw)).toMatchObject({
+      grades: { retryAt: now + 60_005 },
+      dashboard: { retryAt: now + 60_010 },
+      reference: { retryAt: now + 60_000 },
+    });
+    raw = null;
+    expect(sync.syncRetryAt("grades")).toBe(0);
   });
 
   it("expires at the boundary and rejects future and invalid timestamps", async () => {
