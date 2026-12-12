@@ -1403,6 +1403,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const detail = selectedCourse && <CourseDetail
     key={selectedCourse.code}
     course={selectedCourse}
+    weekly={view === "courses"}
     snapshotNotices={data.notices}
     tasksState={tasksState}
     communicationStates={communicationStates}
@@ -3450,10 +3451,11 @@ function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, label }
 }
 
 const CourseDetail = memo(function CourseDetail({
-  course, snapshotNotices, tasksState, communicationStates, onRetry, onClose, onOpenNotice, onOpenAnnouncement,
+  course, weekly, snapshotNotices, tasksState, communicationStates, onRetry, onClose, onOpenNotice, onOpenAnnouncement,
   onOpenMaterials, materials, materialsPanel, materialsBusy,
 }: {
   course: CourseSummary;
+  weekly: boolean;
   snapshotNotices: Notice[];
   tasksState: CollectionState;
   communicationStates: CollectionState[];
@@ -3487,12 +3489,27 @@ const CourseDetail = memo(function CourseDetail({
     communications: items.length || (communicationsKnown ? 0 : "—"),
     materials: materials && (materials.complete !== false || materials.materials.length) ? materials.materials.length : "—",
   };
+  const links = (
+    <div className="desktop-course-links">
+      {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE ↗</AuthenticatedLink>}
+      {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>シラバス ↗</AuthenticatedLink>}
+    </div>
+  );
   return (
     <section className="desktop-course-detail" aria-labelledby="selected-course-title">
       <div className="desktop-course-header">
+        {weekly && <div className="course-toolbar">
+          <button type="button" className="course-back" aria-label="授業詳細を閉じる" title="授業詳細を閉じる" onClick={onClose}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M20 12H4m7-7-7 7 7 7" />
+            </svg>
+          </button>
+          {links}
+        </div>}
         <div className="pane-heading">
           <h2 id="selected-course-title" tabIndex={-1} ref={heading}>{courseDisplayName(course.koan.title)}</h2>
-          <button type="button" className="desktop-outline-button" onClick={onClose}>閉じる</button>
+          {!weekly && <button type="button" className="desktop-outline-button" onClick={onClose}>閉じる</button>}
         </div>
         <div className="desktop-course-meta">
           <dl>
@@ -3500,10 +3517,7 @@ const CourseDetail = memo(function CourseDetail({
             <div><dt>曜日・時限</dt><dd>{courseSlotLabel(course.koan) || "未定"}</dd></div>
             <div><dt>教員</dt><dd>{teacherRoom.teacher}</dd></div>
           </dl>
-          <div className="desktop-course-links">
-            {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE ↗</AuthenticatedLink>}
-            {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>シラバス ↗</AuthenticatedLink>}
-          </div>
+          {!weekly && links}
         </div>
         {!!currentChanges.length && <div className="course-current-changes" aria-label="直近の休講・変更">
           {currentChanges.map((change, i) => <p key={i}><strong>{change.type}</strong><span>{changeDescription(change)}</span></p>)}

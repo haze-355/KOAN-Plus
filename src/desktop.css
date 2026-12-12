@@ -280,11 +280,10 @@
 
 .weekly-layout {
   display: grid;
+  transition: none;
   grid-template-columns: minmax(0, 66%) minmax(0, 1fr);
   height: 100%;
-  transition: grid-template-columns var(--motion-enter) var(--motion-ease);
 }
-.weekly-layout.has-course { grid-template-columns: minmax(0, 55%) minmax(0, 1fr); }
 .weekly-grid-pane { border-right: 1px solid var(--border); }
 .weekly-grid {
   display: grid;
@@ -338,6 +337,37 @@
 }
 .weekly-course-button small { color: var(--text-strong); font-size: var(--fs-label); }
 .weekly-side { display: flex; flex-direction: column; }
+.weekly-side .desktop-course-detail { animation: none; }
+.weekly-side .desktop-course-header { padding-block: 8px 16px; }
+.course-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 6px -8px;
+}
+.course-back {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+.course-back:hover { background: var(--bg-brand); }
+.course-toolbar .desktop-course-links a { display: flex; align-items: center; min-height: 36px; }
+.weekly-side .desktop-course-meta { display: block; margin-top: 14px; }
+.weekly-side .desktop-course-meta dl { grid-template-columns: minmax(0, 1fr); max-width: none; }
+.weekly-side .desktop-course-meta dl > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+}
+.weekly-side .desktop-course-meta dd { margin: 0; font-weight: 500; }
 .weekly-layout:not(.has-course) .weekly-side { background: var(--pane-tint); }
 .outside-courses { flex: 0 1 auto; overflow: auto; scrollbar-width: thin; }
 .outside-courses h2 { margin: 0; padding: 15px var(--pane-gutter); color: var(--text-strong); font-size: var(--fs-body); border-bottom: 1px solid var(--border); }
@@ -657,8 +687,7 @@
   .home-schedule { border-right: 0; max-height: 44vh; }
   .home-content { overflow: visible; }
   .daily-row { min-height: 54px; }
-  .weekly-layout,
-  .weekly-layout.has-course { grid-template-columns: minmax(410px, 1fr) minmax(320px, 1fr); min-width: 730px; }
+  .weekly-layout { grid-template-columns: minmax(410px, 1fr) minmax(320px, 1fr); min-width: 730px; }
   .desktop-course-meta { grid-template-columns: minmax(0, 1fr); }
   .desktop-course-header .pane-heading h2,
   .grade-detail-heading h2 { font-size: var(--fs-subheading); }
@@ -686,6 +715,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .weekly-layout { transition: none; }
   .desktop-course-detail, .course-scroll-panel { animation: none; }
 }

@@ -456,7 +456,17 @@ test("course tabs keep timetable and changes visible, merge communications, and 
   await seed(page, courseOverviewFixture());
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
+  const side = page.locator(".weekly-side");
+  const initialBounds = await side.boundingBox();
   await page.getByRole("button", { name: /基礎神経科学/ }).first().click();
+  expect(await side.boundingBox()).toEqual(initialBounds);
+  const rows = await side.locator(".desktop-course-meta dd").evaluateAll(items =>
+    items.map(item => ({ left: item.getBoundingClientRect().left, top: item.getBoundingClientRect().top })));
+  expect(rows).toHaveLength(3);
+  expect(rows[1].left).toBe(rows[0].left);
+  expect(rows[2].left).toBe(rows[0].left);
+  expect(rows[1].top).toBeGreaterThan(rows[0].top);
+  expect(rows[2].top).toBeGreaterThan(rows[1].top);
   const detail = page.locator(".desktop-course-detail");
   await expect(detail.getByRole("tab", { name: "課題 2" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByRole("link", { name: /取り組むレポート/ })).toBeVisible();
@@ -474,7 +484,8 @@ test("course tabs keep timetable and changes visible, merge communications, and 
   await expect(detail.getByRole("heading", { name: "統計学", exact: true })).toBeFocused();
   await expect(detail.getByRole("tab", { name: "課題 0" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByText("取り組むレポート", { exact: true })).toHaveCount(0);
-  await detail.getByRole("button", { name: "閉じる", exact: true }).click();
+  expect(await side.boundingBox()).toEqual(initialBounds);
+  await detail.getByRole("button", { name: "授業詳細を閉じる" }).click();
   await expect(secondCourse).toBeFocused();
 });
 
