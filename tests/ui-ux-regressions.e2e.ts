@@ -191,7 +191,7 @@ test("cache deletion requires confirmation and preserves onboarding", async ({ p
 
   await page.getByRole("button", { name: "キャッシュを削除", exact: true }).click();
   await page.getByRole("button", { name: "選択したデータを削除", exact: true }).click();
-  await expect(page.getByText("選択したデータを削除しました。")).toBeVisible();
+  await expect(page.getByText("キャッシュを削除しました。")).toBeVisible();
   await expect(page.getByRole("button", { name: "キャッシュを削除", exact: true })).toBeVisible();
   expect(await page.evaluate((key) => localStorage.getItem(key), KOAN_CACHE_KEY)).toBeNull();
   expect(await page.evaluate((key) => localStorage.getItem(key), CLE_CACHE_KEY)).toBeNull();
@@ -693,7 +693,7 @@ test("personal notices are independent of enrollment and separate from universit
   await expect(list.locator(".communication-item").filter({ hasText: "履修済み科目の補講" })).toContainText("その他の授業連絡");
   await list.getByRole("button", { name: /^すべて/ }).click();
   await expect(list.locator(".communication-item")).toHaveCount(5);
-  await list.getByRole("button", { name: /掲示タブ/ }).click();
+  await list.getByRole("button", { name: "掲示 ›", exact: true }).click();
   await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
   await expect(page.locator(".desktop-notice-row")).toContainText("統計学の公開講座");
 });
@@ -900,7 +900,7 @@ test("unconfirmed course empty states retain their recovery guidance in both the
   expect(picture.width).toBeGreaterThan(180);
   expect(picture.x + picture.width / 2).toBeCloseTo(pane.x + pane.width / 2, 0);
   expect((picture.y + copy.y + copy.height) / 2).toBeCloseTo((heading.y + heading.height + pane.y + pane.height) / 2, 0);
-  await expect(outside.getByText("集中講義や曜日未定の科目があると、ここに表示されます。")).toBeVisible();
+  await expect(outside.locator(".empty-state-desc")).toHaveCount(0);
   await expect(outside.getByRole("button")).toHaveCount(0);
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("outside-empty.png") });
   await page.getByRole("button", { name: /^確認用の授業、/ }).click();

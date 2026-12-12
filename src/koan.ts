@@ -1438,8 +1438,14 @@ function stripNoticeSession(url: URL) {
   url.pathname = url.pathname.replace(/;jsessionid=[^/;]*/gi, "");
 }
 
+const noticeKeys = new WeakMap<Notice, { href: string; key: string }>();
+
 export function noticeKey(notice: Notice) {
-  return noticeIdentity(notice, false);
+  const previous = noticeKeys.get(notice);
+  if (previous && previous.href === notice.href) return previous.key;
+  const key = noticeIdentity(notice, false);
+  noticeKeys.set(notice, { href: notice.href, key });
+  return key;
 }
 
 export function snapshotNoticeKey(notice: Notice) {
@@ -2653,27 +2659,32 @@ export function getKnownNoticeUrl(notice: Notice, snapshotNotices: Notice[] = []
   return getLiveNoticeUrl(notice, snapshotNotices, key) ?? getCachedNoticeUrl(key) ?? null;
 }
 
-/** Build the visible destinations with a single read of the local URL cache. */
-export function getKnownNoticeUrls(notices: Notice[], snapshotNotices = notices) {
-  const urls = new Map<string, string>();
-  if (!notices.length) return urls;
-  const live = new Map<string, string>();
-  for (const notice of snapshotNotices) {
-    if (!notice.live || !notice.href) continue;
-    const key = noticeKey(notice);
-    if (!live.has(key)) live.set(key, notice.href);
+export function createNoticeUrlLookup(snapshot: Notice[]) {
+  let live: Map<string, string> | undefined;
+  let cache: Record<string, NoticeUrlCacheEntry> | undefined;
+
+  function liveUrl(key: string) {
+    if (!live) {
+      live = new Map();
+      for (const item of snapshot) {
+        if (!item.live || !item.href) continue;
+        const id = noticeKey(item);
+        if (!live.has(id)) live.set(id, item.href);
+      }
+    }
+    return live.get(key);
   }
-  const cache = readNoticeUrlCache();
-  const now = Date.now();
-  for (const notice of notices) {
-    const key = noticeKey(notice);
-    const cached = cache[key];
-    const url = reusableNoticeUrl((notice.live && notice.href) || live.get(key))
-      ?? (cached && Number.isFinite(Number(cached.expiresAt)) && cached.expiresAt > now
-        ? reusableNoticeUrl(cached.url) : null);
-    if (url && url !== BOARD_URL) urls.set(key, url);
-  }
-  return urls;
+
+  return (notice: Notice) => {
+    const direct = notice.live && notice.href ? notice.href : liveUrl(noticeKey(notice));
+    const url = reusableNoticeUrl(direct);
+    if (url) return url === BOARD_URL ? undefined : url;
+    cache ??= readNoticeUrlCache();
+    const entry = cache[noticeKey(notice)];
+    if (!entry || !Number.isFinite(Number(entry.expiresAt)) || entry.expiresAt <= Date.now()) return;
+    const cached = reusableNoticeUrl(entry.url);
+    return cached && cached !== BOARD_URL ? cached : undefined;
+  };
 }
 
 export async function resolveNoticeUrl(

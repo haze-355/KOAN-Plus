@@ -1,6 +1,12 @@
 import { expect, it, vi } from "vitest";
 import type { CleTask } from "./cle";
-import { taskList, updateFirstSeen, isNewUndated, selectTasks, taskStatus } from "./task-list";
+import { prepareTaskList, filterTaskList, homeTasks, type TaskStatusFilter, updateFirstSeen, isNewUndated, selectTasks, taskStatus } from "./task-list";
+
+function taskList(tasks: CleTask[], options: Parameters<typeof prepareTaskList>[1] & {
+  status: TaskStatusFilter; courseId: string | null;
+}, displayName: (name: string) => string) {
+  return filterTaskList(prepareTaskList(tasks, options, displayName), options.status, options.courseId);
+}
 
 const now = Date.parse("2026-10-19T10:00:00+09:00");
 const entry = (title: string, status: CleTask["status"], dueAt: string | null, statusUpdatedAt?: string): CleTask => ({
@@ -140,4 +146,17 @@ it("distinguishes unchecked future tasks and preserves verified submission evide
   expect(taskStatus({ ...task, statusFailureCount: 1 }, now)).toBe("状態不明");
   expect(taskStatus({ ...task, statusSource: "unknown" }, now)).toBe("状態不明");
   expect(taskStatus({ ...task, status: "提出済み", statusReadIssue: "permission" }, now)).toBe("提出済み");
+});
+
+it("keeps the home preview stable across ties, closed tasks and unseen rows beyond the limit", () => {
+  const closed = { ...tasks[5], release: { checkedAt: dated(17), end: now } };
+  const rows = [closed, ...Array.from({ length: 50 }, (_, i) => entry(String(i), "未着手", null)), ...tasks.slice(0, 5)];
+  const seen = { "course:49": now };
+  const sorted = selectTasks(rows.filter(task => task !== tasks[2] && task !== closed), { now, seen });
+  for (const limit of [0, 1, 3, 6, 100]) {
+    expect(homeTasks(rows, now, seen, limit)).toEqual({
+      pendingTasks: [...sorted, closed].slice(0, limit), undated: 52, fresh: 1,
+    });
+  }
+  expect(homeTasks(rows, now - 1, seen, 1).pendingTasks).toEqual([closed]);
 });

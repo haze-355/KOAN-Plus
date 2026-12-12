@@ -86,7 +86,7 @@ npm run build
 [GitHub Issues](https://github.com/haze-355/KOAN-Plus/issues) またはPull Requestを利用してください。
 学内ID、認証情報、個人の成績やメッセージ本文を添付しないでください。脆弱性は公開Issueへ書かず [SECURITY.md](./SECURITY.md) に従って報告してください。
 
-検証コマンドは [CI](./.github/workflows/ci.yml) を参照してください。
+[貢献手順](./CONTRIBUTING.md)と[行動規範](./CODE_OF_CONDUCT.md)をご確認ください。検証コマンドは [CI](./.github/workflows/ci.yml) を参照してください。
 
 ```sh
 npm run dev                 # UIの開発サーバー

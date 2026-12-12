@@ -96,6 +96,98 @@ test("5000 notices keep native focus, scroll extent and history with bounded DOM
   await expect(rows).toHaveCount(1);
 });
 
+test("switching between home and the board only parses links for visible rows", async ({ page }) => {
+  await page.addInitScript(() => {
+    const metrics = { parsed: 0 };
+    Object.assign(window, { noticeMetrics: metrics });
+    window.URL = class extends URL {
+      constructor(input: string | URL, base?: string | URL) {
+        super(input, base);
+        if (this.pathname.includes("/__demo__/notice-")) metrics.parsed++;
+      }
+    };
+  });
+  await seed(page, 5000);
+  await expect(nav(page, "掲示")).toBeVisible();
+  await page.evaluate(() => { (window as any).noticeMetrics.parsed = 0; });
+  await nav(page, "掲示").click();
+  await expect(page.locator(".desktop-notice-row").first()).toBeVisible();
+  await nav(page, "ホーム").click();
+  await expect(page.locator(".home-week")).toBeVisible();
+  const parsed = await page.evaluate(() => (window as any).noticeMetrics.parsed);
+  expect(parsed).toBeGreaterThan(0);
+  expect(parsed).toBeLessThan(500);
+});
+
+test("board reuses ranking across visits and refreshes search after a cache change", async ({ page }) => {
+  await page.addInitScript(() => {
+    const normalize = String.prototype.normalize;
+    const metrics = { normalized: 0 };
+    Object.assign(window, { boardMetrics: metrics });
+    String.prototype.normalize = function(form) {
+      if (this.startsWith("合成掲示 ")) metrics.normalized++;
+      return normalize.call(this, form);
+    };
+  });
+  await seed(page, 5000);
+  const normalized = () => page.evaluate(() => (window as any).boardMetrics.normalized);
+  const rows = page.locator(".desktop-notice-row");
+  await nav(page, "掲示").click();
+  await expect(rows.first()).toContainText("0000");
+  const initial = await normalized();
+  expect(initial).toBeLessThan(10000);
+  await nav(page, "ホーム").click();
+  await nav(page, "掲示").click();
+  await expect(rows.first()).toContainText("0000");
+  await expect(page.locator("h1").first()).toBeFocused();
+  expect(await normalized()).toBe(initial);
+  await page.getByLabel("掲示を検索").fill("４９９９");
+  await expect(rows).toHaveCount(1);
+  await page.evaluate(key => {
+    const data = JSON.parse(localStorage.getItem(key)!);
+    data.notices[4999].title = "更新後";
+    data.notices[0].title = "新しい合成掲示 4999";
+    localStorage.setItem(key, JSON.stringify(data));
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  }, KOAN_CACHE_KEY);
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("新しい合成掲示 4999");
+});
+
+test("home reuses sorted contacts until a different tab updates them", async ({ page }) => {
+  await page.addInitScript(() => {
+    const metrics = { sorts: 0 };
+    Object.assign(window, { homeMetrics: metrics });
+    const sort = Array.prototype.sort;
+    Array.prototype.sort = function(compare) {
+      if (this.length >= 500 && this[0]?.kind === "notice") metrics.sorts++;
+      return sort.call(this, compare);
+    };
+  });
+  await seed(page, 500);
+  const sorts = () => page.evaluate(() => (window as any).homeMetrics.sorts);
+  const publish = (title: string) => page.evaluate(({ key, title }) => {
+    const data = JSON.parse(localStorage.getItem(key)!);
+    for (const notice of data.notices) notice.genre = "個別連絡";
+    data.notices[0].title = title;
+    localStorage.setItem(key, JSON.stringify(data));
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  }, { key: KOAN_CACHE_KEY, title });
+  await expect(page.locator(".home-week")).toBeVisible();
+  await publish("合成連絡 初回");
+  const first = page.locator(".communication-item").first();
+  await expect(first).toContainText("合成連絡 初回");
+  const initial = await sorts();
+  expect(initial).toBeGreaterThan(0);
+  await nav(page, "掲示").click();
+  await nav(page, "ホーム").click();
+  await expect(first).toContainText("合成連絡 初回");
+  expect(await sorts()).toBe(initial);
+  await publish("合成連絡 更新後");
+  await expect(first).toContainText("合成連絡 更新後");
+  expect(await sorts()).toBeGreaterThan(initial);
+});
+
 test("80 notices remain fully mounted", async ({ page }) => {
   await seed(page, 80);
   await nav(page, "掲示").click();

@@ -14,14 +14,15 @@ export function periodTimes(period: string, date: string) {
   return slot ? timetable[Number(slot[1]) - 1] : undefined;
 }
 
-// Keep the first three of each feed, then share spare rows, up to six per feed.
+export const maxPreviewRows = 6;
+
 export function previewCounts(height: number, tasks: number, contacts: number) {
   const capacity = Math.max(6, Math.min(9, Math.floor((height - 160) / 63)));
   let taskCount = Math.min(3, tasks);
   let contactCount = Math.min(3, contacts);
   while (taskCount + contactCount < capacity) {
-    const moreTasks = taskCount < Math.min(tasks, 6);
-    const moreContacts = contactCount < Math.min(contacts, 6);
+    const moreTasks = taskCount < Math.min(tasks, maxPreviewRows);
+    const moreContacts = contactCount < Math.min(contacts, maxPreviewRows);
     if (moreTasks && (!moreContacts || taskCount <= contactCount)) taskCount++;
     else if (moreContacts) contactCount++;
     else break;

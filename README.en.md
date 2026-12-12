@@ -81,7 +81,7 @@ Do not select the project root. Its manifest only shows a development guide when
 
 Bug reports, feature suggestions, translations, and improvements to code or documentation are welcome. Use [GitHub Issues](https://github.com/haze-355/KOAN-Plus/issues) or Pull Requests. Do not attach university IDs, credentials, personal grades, or message bodies. Report vulnerabilities according to [SECURITY.md](./SECURITY.md), not in public issues.
 
-See [CI](./.github/workflows/ci.yml) for verification commands.
+Read the [contribution guide](./CONTRIBUTING.md) and [code of conduct](./CODE_OF_CONDUCT.md) (Japanese). See [CI](./.github/workflows/ci.yml) for verification commands.
 
 ```sh
 npm run dev                      # UI development server

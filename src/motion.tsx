@@ -35,8 +35,13 @@ export function useSelectionIndicator<T extends HTMLElement>(selection: string |
         delete group.dataset.indicatorInstant;
       }
     };
-    measure(animateSelection);
-    const observer = new ResizeObserver(() => measure(false));
+    // ResizeObserver also reports the initial size before paint. Reading the
+    // offsets there avoids forcing layout during React's commit.
+    let first = true;
+    const observer = new ResizeObserver(() => {
+      measure(first && animateSelection);
+      first = false;
+    });
     observer.observe(group);
     for (const child of group.children) observer.observe(child);
     return () => observer.disconnect();

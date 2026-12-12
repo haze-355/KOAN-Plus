@@ -48,7 +48,10 @@ export function taskDeadline(task: CleTask) {
 }
 
 export function taskGroup(task: CleTask, now: number): TaskGroup {
-  const status = taskStatus(task, now);
+  return groupForStatus(task, taskStatus(task, now), now);
+}
+
+function groupForStatus(task: CleTask, status: ReturnType<typeof taskStatus>, now: number): TaskGroup {
   if (status === "採点済み" || status === "提出済み") return "done";
   const deadline = taskDeadline(task);
   if (deadline === null) return "undated";
@@ -66,9 +69,13 @@ export function updateFirstSeen(tasks: CleTask[], previous: FirstSeen | null, no
   }));
 }
 
-export function isNewUndated(task: CleTask, seen: FirstSeen, now: number) {
+function firstSeenRecently(task: CleTask, seen: FirstSeen, now: number) {
   const first = seen[taskKey(task)];
-  return first != null && first <= now && now - first <= 7 * 86400000 && taskGroup(task, now) === "undated";
+  return first != null && first <= now && now - first <= 7 * 86400000;
+}
+
+export function isNewUndated(task: CleTask, seen: FirstSeen, now: number) {
+  return firstSeenRecently(task, seen, now) && taskGroup(task, now) === "undated";
 }
 
 export function selectTasks(
@@ -82,31 +89,50 @@ export function selectTasks(
   const terms = searchTerms(query);
   return tasks
     .filter(task => matchesSearch(terms, task, task.title, task.courseName))
-    .map((task) => {
-      const group = taskGroup(task, now);
-      const deadline = taskDeadline(task);
-      let sortKey = Infinity;
-      if (group === "undated") {
-        sortKey = seen && isNewUndated(task, seen, now) ? 0 : 1;
-      } else if (deadline !== null) {
-        sortKey = group === "upcoming" ? deadline : -deadline;
-      }
-      return { task, rank: taskGroups.indexOf(group), sortKey };
-    })
-    .sort((a, b) => a.rank - b.rank || a.sortKey - b.sortKey)
+    .map(task => rankTask(task, taskGroup(task, now), now, seen))
+    .sort(compareTasks)
     .map(({ task }) => task);
 }
 
-// Keep closed items available without displacing work in the limited home preview.
-export function homeTasks(tasks: CleTask[], now: number, seen: FirstSeen) {
-  const pending: CleTask[] = [];
-  const closed: CleTask[] = [];
-  for (const task of selectTasks(tasks, { now, seen })) {
-    if (taskGroup(task, now) === "done") continue;
-    if (taskStatus(task, now) === "受付終了") closed.push(task);
-    else pending.push(task);
+function rankTask(task: CleTask, group: TaskGroup, now: number, seen?: FirstSeen) {
+  const deadline = taskDeadline(task);
+  const fresh = group === "undated" && !!seen && firstSeenRecently(task, seen, now);
+  let sortKey = Infinity;
+  if (group === "undated") {
+    sortKey = fresh ? 0 : 1;
+  } else if (deadline !== null) {
+    sortKey = group === "upcoming" ? deadline : -deadline;
   }
-  return pending.concat(closed);
+  return { task, rank: taskGroups.indexOf(group), fresh, sortKey };
+}
+
+type RankedTask = ReturnType<typeof rankTask>;
+
+function compareTasks(a: RankedTask, b: RankedTask) {
+  return a.rank - b.rank || a.sortKey - b.sortKey;
+}
+
+export function homeTasks(tasks: CleTask[], now: number, seen: FirstSeen, limit: number) {
+  const preview: RankedTask[] = [];
+  let undated = 0;
+  let fresh = 0;
+  for (const task of tasks) {
+    const status = taskStatus(task, now);
+    const group = groupForStatus(task, status, now);
+    if (group === "done") continue;
+    const row = rankTask(task, group, now, seen);
+    if (group === "undated") {
+      undated++;
+      if (row.fresh) fresh++;
+    }
+    if (status === "受付終了") row.rank += taskGroups.length;
+    let index = preview.length;
+    while (index && compareTasks(row, preview[index - 1]) < 0) index--;
+    if (index >= limit) continue;
+    preview.splice(index, 0, row);
+    if (preview.length > limit) preview.pop();
+  }
+  return { pendingTasks: preview.map(row => row.task), undated, fresh };
 }
 
 function summarize(tasks: CleTask[], seen: FirstSeen, now: number) {
@@ -120,15 +146,15 @@ function summarize(tasks: CleTask[], seen: FirstSeen, now: number) {
     if (group === "overdue") recent = Math.max(recent, taskDeadline(task)!);
   }
   const count = tasks.length - groups.done.length;
-  const fresh = groups.undated.filter(task => isNewUndated(task, seen, now)).length;
+  const fresh = groups.undated.filter(task => firstSeenRecently(task, seen, now)).length;
   const rank = groups.upcoming.length ? 0 : groups.overdue.length ? 1 : count ? 2 : 3;
   return { groups, next, recent, count, fresh, rank };
 }
 
-export function taskList(tasks: CleTask[], options: {
-  query: string; status: TaskStatusFilter; courseId: string | null; now: number; seen: FirstSeen;
+export function prepareTaskList(tasks: CleTask[], options: {
+  query: string; now: number; seen: FirstSeen;
 }, displayName: (name: string) => string) {
-  const { status, courseId, now, seen } = options;
+  const { now, seen } = options;
   const matches = selectTasks(tasks, options);
   const byCourse = new Map<string, { name: string; tasks: CleTask[] }>();
   for (const { courseId, courseName } of tasks) {
@@ -139,10 +165,18 @@ export function taskList(tasks: CleTask[], options: {
     ...course, courseId, ...summarize(course.tasks, seen, now),
   })).sort((a, b) => a.rank - b.rank || a.next - b.next || jaCollator.compare(a.name, b.name));
   const allSummary = summarize(matches, seen, now);
+  return { allSummary, courses };
+}
+
+export function filterTaskList(
+  { allSummary, courses }: ReturnType<typeof prepareTaskList>,
+  status: TaskStatusFilter,
+  courseId: string | null,
+) {
   const course = courses.find(item => item.courseId === courseId);
   const summary = course ?? allSummary;
   const results = status === "all"
-    ? (course?.tasks ?? matches).filter(task => taskGroup(task, now) !== "done")
+    ? summary.groups.upcoming.concat(summary.groups.overdue, summary.groups.undated)
     : summary.groups[status];
   const sections = status === "all"
     ? taskGroups.filter(group => group !== "done")

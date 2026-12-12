@@ -82,14 +82,14 @@ export function sortTermGpaRows(termGpas: TermGpa[]) {
     return position ? position.half * 3 + position.priority : 7;
   };
   return termGpas.map((item, index) => ({
-    ...item,
-    gpa: typeof item.gpa === "string" ? item.gpa : "",
-    key: `${item.year}-${item.term}-${index}`,
-  })).sort((left, right) => {
-    const a = yearNumber(left.year) ?? Number.MAX_SAFE_INTEGER;
-    const b = yearNumber(right.year) ?? Number.MAX_SAFE_INTEGER;
-    return a - b || order(left.term) - order(right.term);
-  });
+    year: yearNumber(item.year) ?? Number.MAX_SAFE_INTEGER,
+    term: order(item.term),
+    row: {
+      ...item,
+      gpa: typeof item.gpa === "string" ? item.gpa : "",
+      key: `${item.year}-${item.term}-${index}`,
+    },
+  })).sort((a, b) => a.year - b.year || a.term - b.term).map(({ row }) => row);
 }
 
 export function buildGpaTrendPoints(termGpas: TermGpa[]): GpaTrendPoint[] {

@@ -20,7 +20,15 @@ function formats(locale: string) {
   };
 }
 
-export const dates = { ja: formats("ja-JP"), en: formats("en-US"), "zh-Hans": formats("zh-CN"), "zh-Hant": formats("zh-TW"), ko: formats("ko-KR") } satisfies Record<Language, ReturnType<typeof formats>>;
+const dateFormats: Partial<Record<Language, ReturnType<typeof formats>>> = {};
+
+export const dates = {
+  get ja() { return dateFormats.ja ??= formats("ja-JP"); },
+  get en() { return dateFormats.en ??= formats("en-US"); },
+  get "zh-Hans"() { return dateFormats["zh-Hans"] ??= formats("zh-CN"); },
+  get "zh-Hant"() { return dateFormats["zh-Hant"] ??= formats("zh-TW"); },
+  get ko() { return dateFormats.ko ??= formats("ko-KR"); },
+} satisfies Record<Language, ReturnType<typeof formats>>;
 
 // Translate only recognized academic terms. KOAN's original labels stay in storage.
 function termLabels(spring: string, summer: string, fall: string, winter: string, first: string, second: string) {

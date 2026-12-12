@@ -71,11 +71,33 @@ export function weekdayForChange(date: string) {
   return "日月火水木金土"[new Date(date).getUTCDay()];
 }
 
+function changeDate(date: string) {
+  const match = date.normalize("NFKC").trim().match(/^(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})日?(?:\s*\([日月火水木金土]\))?$/);
+  if (!match) return;
+  return { year: match[1], day: match[2].padStart(2, "0") + "-" + match[3].padStart(2, "0") };
+}
+
 export function changeMatchesDate(change: ChangeItem, date: string) {
-  const match = change.date.normalize("NFKC").trim().match(/^(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})日?(?:\s*\([日月火水木金土]\))?$/);
-  if (!match || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
-  const [year, month, day] = date.split("-");
-  return (!match[1] || year === match[1]) && Number(month) === Number(match[2]) && Number(day) === Number(match[3]);
+  const parsed = changeDate(change.date);
+  return !!parsed && /^\d{4}-\d{2}-\d{2}$/.test(date) && parsed.day === date.slice(5) &&
+    (!parsed.year || parsed.year === date.slice(0, 4));
+}
+
+export function indexChanges(changes: ChangeItem[]) {
+  const days = new Map<string, { year: string | undefined; change: ChangeItem }[]>();
+  for (const change of changes) {
+    const parsed = changeDate(change.date);
+    if (!parsed) continue;
+    const entries = days.get(parsed.day) ?? [];
+    entries.push({ year: parsed.year, change });
+    days.set(parsed.day, entries);
+  }
+  return (date: string) => {
+    const entries = days.get(date.slice(5));
+    if (!entries) return [];
+    const year = date.slice(0, 4);
+    return entries.filter(entry => !entry.year || entry.year === year).map(entry => entry.change);
+  };
 }
 
 export function matchesScheduleChange(schedule: ScheduleItem, change: ChangeItem) {

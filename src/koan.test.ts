@@ -8,7 +8,7 @@ import {
   GENRES,
   GRADE_HISTORY_URL,
   getKnownNoticeUrl,
-  getKnownNoticeUrls,
+  createNoticeUrlLookup,
   cleanupNoticeResolveAttempts,
   mergeCourses,
   mergeNotices,
@@ -1063,7 +1063,7 @@ describe("notice URL cache", () => {
     const { requests } = stubKoanPages({ [BOARD_URL]: root.doc });
     expect(getKnownNoticeUrl(target)).toBeNull();
     expect(getKnownNoticeUrl(saved, [target])).toBeNull();
-    expect(getKnownNoticeUrls([saved], [target]).size).toBe(0);
+    expect(createNoticeUrlLookup([target])(saved)).toBeUndefined();
     await expect(resolveNoticeUrl(target)).resolves.toBe(href("new"));
     expect(requests.map(({ url }) => url)).toEqual([BOARD_URL]);
     expect(values.get(cacheKey)).not.toContain("_flowExecutionKey");
@@ -1399,6 +1399,23 @@ describe("notice cache retention", () => {
 
 
 describe("immediate notice links", () => {
+  it("does not scan offscreen notices when the visible row has its own live URL", () => {
+    const read = vi.fn(() => notice("offscreen").href);
+    const hidden = { ...notice("offscreen", { live: true }), get href() { return read(); } };
+    const visible = notice("visible", { live: true });
+    const lookup = createNoticeUrlLookup([hidden, visible]);
+    expect(lookup(visible)).toBe(visible.href);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the notice key if the same object receives a different address", () => {
+    const item = notice("old");
+    const previous = noticeKey(item);
+    item.href = notice("new").href;
+    expect(noticeKey(item)).not.toBe(previous);
+    expect(noticeKey(item)).toBe(noticeKey(notice("new")));
+  });
+
   it("prefers live individual links and uses only valid, unexpired local resolutions", () => {
     const values = stubLocalStorage();
     const cached = notice("cached", { href: "https://koan.osaka-u.ac.jp/campusweb/fixture?keijitype=1&genrecd=2&seqNo=3" });
@@ -1410,8 +1427,10 @@ describe("immediate notice links", () => {
       [noticeKey(cached)]: { url: cached.href, expiresAt: Date.now() + 60_000 },
       [noticeKey(expired)]: { url: expired.href, expiresAt: Date.now() - 1 },
     }));
-    expect(getKnownNoticeUrls([cached, expired, foreign, board])).toEqual(new Map([[noticeKey(cached), cached.href]]));
-    expect(getKnownNoticeUrls([cached], [live])).toEqual(new Map([[noticeKey(cached), live.href]]));
+    const lookup = createNoticeUrlLookup([cached, expired, foreign, board]);
+    expect(lookup(cached)).toBe(cached.href);
+    for (const item of [expired, foreign, board]) expect(lookup(item)).toBeUndefined();
+    expect(createNoticeUrlLookup([live])(cached)).toBe(live.href);
   });
   it("opens a known live URL even while the bulletin crawler owns its lease", async () => {
     const values = stubLocalStorage();

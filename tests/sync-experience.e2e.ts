@@ -251,10 +251,10 @@ test("fresh reloads and repeated clicks use cache without authentication or upst
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
   for (let i = 0; i < 3; i++) await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText(/直近の確認結果/)).toBeVisible();
+  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
   await page.getByRole("button", { name: "成績", exact: true }).click();
   await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText(/直近の確認結果/)).toBeVisible();
+  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
   expect(await calls(page, "auth-ensure-koan")).toBe(0);
@@ -273,7 +273,7 @@ test("manual refresh only fetches expired recent categories, then reuses its res
   expect(requests.some((url) => url.includes("KHW0001100"))).toBe(true);
   expect(await calls(page, "auth-ensure-cle")).toBe(0);
   await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText(/通信せずに表示/)).toBeVisible();
+  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
   expect(requests.length).toBe(2);
 });
 
@@ -390,12 +390,12 @@ test("simultaneous tabs share the grade result instead of fetching it twice", as
   await second.goto("/");
   await second.getByRole("button", { name: "成績", exact: true }).click();
   await second.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(second.getByText(/別の更新が進行中/)).toBeVisible();
+  await expect(second.getByText("別の更新中 · 完了後に自動確認")).toBeVisible();
   expect(await calls(second, "koan-fetch")).toBe(0);
   await page.evaluate(() => { (window as any).holdGrades = false; (window as any).releaseGrades(); });
   await expect(second.getByText("48", { exact: true })).toBeVisible();
   await second.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(second.getByText(/通信せずに表示/)).toBeVisible();
+  await expect(second.getByText("前回の確認結果を表示中")).toBeVisible();
   expect(await calls(page, "koan-fetch")).toBe(4);
   expect(await calls(second, "koan-fetch")).toBe(0);
 });
@@ -407,7 +407,7 @@ test("queued manual refresh resumes automatically after the retry guard", async 
   await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ grades: { retryAt: Date.now() + 30_000, failures: 0 } })), SYNC_STATE_KEY);
   await page.getByRole("button", { name: "成績", exact: true }).click();
   await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText(/更新は自動で再試行します/)).toBeVisible();
+  await expect(page.getByText("保存済みを表示中 · 自動で再試行")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(await calls(page, "auth-ensure-koan")).toBe(0);
   await page.clock.fastForward(60_000);
@@ -422,7 +422,7 @@ test("first-load placeholders allow navigation and preserve background progress"
   await page.getByRole("button", { name: "成績", exact: true }).click();
   await page.getByRole("button", { name: "更新", exact: true }).click();
   await expect(page.locator(".loading-placeholder")).toBeVisible();
-  await expect(page.getByText("画面を切り替えても取得は続きます。", { exact: true })).toBeVisible();
+  await expect(page.locator(".loading-placeholder .empty-state-desc")).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: "test-results/sync-loading-desktop.png", fullPage: true });
   await page.getByRole("button", { name: "ホーム", exact: true }).click();

@@ -1,9 +1,9 @@
 import { fingerprint } from "./cle-crawl";
-import { courseSlots, courseTeacherRoom, changeMatchesDate, matchesScheduleChange, normalizeCourseTitle, periodNumber, sameSubject, weekdayForChange } from "./course-display";
+import { courseSlots, courseTeacherRoom, indexChanges, matchesScheduleChange, normalizeCourseTitle, periodNumber, sameSubject, weekdayForChange } from "./course-display";
 import { withoutInlineHandlers } from "./parser-html";
 import { Collapsible, DialogClosing, DialogPresence, loadingRef, useResultReveal, useSelectionIndicator } from "./motion";
 import { noticeRowMinHeight, useNoticeWindow } from "./useNoticeWindow";
-import { periodTimes, previewCounts } from "./home-layout";
+import { maxPreviewRows, periodTimes, previewCounts } from "./home-layout";
 import { useNavigation } from "./useNavigation";
 import { isBoardGenre, isOpenSurvey } from "./koan-labels";
 import { useLocale, type Message } from "./i18n";
@@ -51,7 +51,7 @@ import {
   type ScheduleItem,
   attentionScore,
   getSnapshotAvailability,
-  getKnownNoticeUrls,
+  createNoticeUrlLookup,
   getKnownNoticeUrl,
   getLightRetryAt, FUTURE_CHANGES_REFRESH_TTL_MS, FUTURE_SCHEDULE_REFRESH_TTL_MS, LIGHT_REFRESH_TTL_MS, SCHEDULE_REFRESH_TTL_MS, SURVEYS_REFRESH_TTL_MS,
   getGradesRetryAt,
@@ -139,7 +139,7 @@ import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, courseNoticeTargets, homeCommunicationFeed, isPersonalContact, noticeCategory, type CommunicationItem } from "./communications";
 import {
-  taskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, selectTasks, taskDeadline, taskStatus,
+  prepareTaskList, filterTaskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, selectTasks, taskDeadline, taskStatus,
   type FirstSeen, type TaskStatusFilter,
 } from "./task-list";
 import { matchesSearch, searchTerms } from "./search";
@@ -496,6 +496,7 @@ type DashboardSource = keyof DashboardSources;
 type DashboardFailure = { count: number; failedAt: number };
 type DashboardFailures = Partial<Record<DashboardSource, DashboardFailure>>;
 type DashboardResult = Partial<Record<DashboardSource, boolean>>;
+const RECENT_SYNC_RESULT = "前回の確認結果を表示中";
 const DASHBOARD_SOURCES = ["koan", "cle"] as const;
 const ONBOARDING_LOGIN_FAILED = "自動ログインできませんでした。設定でログイン情報を確認してください。";
 const CLE_WAITING_FOR_KOAN = "KOANログイン完了後に更新します";
@@ -743,7 +744,17 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   }, []);
 
   useLayoutEffect(() => {
-    pageTitleRef.current?.focus();
+    const title = pageTitleRef.current;
+    if (!title) return;
+    // Focus after layout but before paint. Don't steal focus from a control
+    // that the user or a dialog has already focused in the meantime.
+    const previous = document.activeElement;
+    const observer = new ResizeObserver(() => {
+      observer.disconnect();
+      if (document.activeElement === previous) title.focus();
+    });
+    observer.observe(title);
+    return () => observer.disconnect();
   }, [view]);
 
   useEffect(() => {
@@ -1043,7 +1054,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       const claim = await claimDashboardRefresh();
       if (!claim.allowed) {
         requestedSyncs.current.add("dashboard");
-        setSyncFeedback((previous) => ({ ...previous, dashboard: "保存済みデータを表示中 · 更新は自動で再試行します" }));
+        setSyncFeedback((previous) => ({ ...previous, dashboard: "保存済みを表示中 · 自動で再試行" }));
         return;
       }
 
@@ -1327,7 +1338,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     if (manual) requestedSyncs.current.add(target);
     const feedback = (message: Message | "") => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
     if (navigator.onLine === false) {
-      if (manual) feedback("保存済みデータを表示中 · 接続後に自動で確認します");
+      if (manual) feedback("保存済みを表示中 · 接続後に自動更新");
       return;
     }
     let attemptStarted = false;
@@ -1335,7 +1346,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       adoptSharedCache(undefined, target === "grades");
       if (!syncIsDue(target, manual)) {
         requestedSyncs.current.delete(target);
-        if (manual) feedback("直近の確認結果を、通信せずに表示しています");
+        if (manual) feedback(RECENT_SYNC_RESULT);
         return;
       }
       const now = Date.now();
@@ -1355,7 +1366,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         blocked = Math.max(resourceRetryAt, retryAt) > now && !loginApproved;
       }
       if (blocked) {
-        if (manual) feedback("保存済みデータを表示中 · 更新は自動で再試行します");
+        if (manual) feedback("保存済みを表示中 · 自動で再試行");
         return;
       }
       requestedSyncs.current.delete(target);
@@ -1397,7 +1408,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       if (!attemptStarted) await withStorageLock(SYNC_STATE_KEY, () => finishSyncAttempt(target, false));
       return true;
     });
-    if (!acquired && manual) feedback("別の更新が進行中です · 完了後に自動で確認します");
+    if (!acquired && manual) feedback("別の更新中 · 完了後に自動確認");
   }, [finishInitialCheck, dashboardRetryTimes, adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
 
   const update = useCallback(() => void requestSync("dashboard", true), [requestSync]);
@@ -1575,7 +1586,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const cached = refreshAt === Infinity;
   const waiting = Number.isFinite(refreshAt) && refreshAt > snapshotNow && refreshAt < 8.64e15;
   const currentFeedback = !topbarState.busy && feedback &&
-    (cached || waiting || feedback !== "直近の確認結果を、通信せずに表示しています") ? t(feedback) : "";
+    (cached || waiting || feedback !== RECENT_SYNC_RESULT) ? t(feedback) : "";
   const currentIssue = currentSyncTarget === "dashboard" ? showUpdateError || showUpdatePartial
     : currentSyncTarget === "reference" ? snapshotPartial || snapshotError : showGradesError;
   const time = waiting ? Math.ceil(refreshAt / 60_000) * 60_000 : 0;
@@ -1612,8 +1623,21 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     ...(cleData.announcements ?? []).map(item => item.courseName),
   ]), [data.courses, data.schedule, data.changes, data.surveys, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements]);
   const showCourseContext = view === "dashboard" || view === "courses" || view === "tasks";
-  const courses = useMemo(() => showCourseContext ? buildCourseSummaries(data, cleData) : [],
-    [data.courses, data.changes, data.notices, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements, showCourseContext]);
+  const getCourses = useMemo(() => lazyValue(() => buildCourseSummaries(data, cleData)),
+    [data.courses, data.changes, data.notices, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements]);
+  const courses = showCourseContext ? getCourses() : [];
+  const getHomeFeed = useMemo(() => lazyValue(() => {
+    const courses = getCourses();
+    const ids = registeredCleIds(cleData.courses, courses.map(course => course.koan));
+    const related = new Set(courses.flatMap(course => course.notices));
+    const feed = homeCommunicationFeed(
+      data.notices,
+      (cleData.announcements ?? []).filter(item => ids.has(item.courseId)),
+      cleData.messages.filter(item => ids.has(item.courseId)),
+      related,
+    );
+    return { ...feed, personalCount: feed.items.filter(isPersonalContact).length };
+  }), [getCourses, data.notices, cleData.courses, cleData.announcements, cleData.messages]);
   const selectedCourse = courses.find((course) => course.code === selectedCourseCode);
   const selectedCleId = selectedCourse?.cleCourse?.courseId;
   const activeMaterials = Boolean(selectedCleId && materialCourse?.cleCourse?.courseId === selectedCleId);
@@ -1838,6 +1862,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       >
         {view === "dashboard" ? (
           <Dashboard
+            feed={getHomeFeed()}
             cleData={cleData}
             tasksState={tasksState}
             surveyState={surveyState}
@@ -2958,22 +2983,13 @@ const Settings = memo(function Settings({
             </>
           )}
           <section className="privacy-hint">
-            <strong>{t("認証情報はこのPCにのみ保存されます")}</strong>
-            <p>{t("共用PCでは登録せず、PCを手放す前に登録情報を削除してください。")}</p>
+            <p>{t("認証情報はこのPCにのみ保存されます。共用PCでは登録しないでください。")}</p>
             <Disclosure className="credential-details" title={t("保存と利用について")}>
               <div className="credential-safety-body">
               <dl className="credential-safety-list">
                 <div>
-                  <dt>{t("保存場所")}</dt>
-                  <dd>{t("個人ID・パスワード・二段階認証情報は、このPC内のみに保存します。")}</dd>
-                </div>
-                <div>
                   <dt>{t("使用範囲")}</dt>
-                  <dd>{t("阪大のログイン入力と6桁コード生成のみに使用します。")}</dd>
-                </div>
-                <div>
-                  <dt>{t("利用する端末")}</dt>
-                  <dd>{t("個人のPCのみで利用し、共用PCでは登録しないでください。")}</dd>
+                  <dd>{t("個人ID・パスワード・二段階認証情報は、阪大のログイン入力と6桁コード生成のみに使用します。")}</dd>
                 </div>
               </dl>
               <p className="credential-safety-note">
@@ -3010,7 +3026,6 @@ const Settings = memo(function Settings({
               <button className="secondary-action" aria-label={t("キャッシュを削除")} onClick={() => { refreshStorageUsage(); setGroups([...cacheGroups]); setShowCacheDeleteModal(true); }}>{t("削除…")}</button>
             </div>
           </section>
-          <p>{t("認証情報・テーマ・利用規約への同意は、書き出しと削除の対象外です。")}</p>
         </div>
           {(status || initialSettingsError) && (
             <p className="settings-status" aria-live="polite" role="status">
@@ -3061,7 +3076,7 @@ const Settings = memo(function Settings({
         </Modal>
       )}</DialogPresence>
 
-      {toast && <div className="cache-toast" role="status">{t("選択したデータを削除しました。")}</div>}
+      {toast && <div className="cache-toast" role="status">{t("キャッシュを削除しました。")}</div>}
       <DialogPresence>{showCacheDeleteModal && (
         <Modal labelledBy="delete-cache-title" onDismiss={() => setShowCacheDeleteModal(false)}>
           <h3 className="modal-title" id="delete-cache-title">{t("削除するデータを選択")}</h3>
@@ -3378,6 +3393,11 @@ function createCourseTitleMatcher<T>(items: T[], titleOf: (item: T) => string) {
   };
 }
 
+function lazyValue<T>(compute: () => T) {
+  let value: T | undefined;
+  return () => value ??= compute();
+}
+
 function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[] {
   const resolveCourse = createCleCourseResolver(cleData.courses);
   const knownCleIds = new Set(cleData.courses.map(course => course.courseId));
@@ -3479,12 +3499,11 @@ function EmptyState({
   action?: ReactNode;
   headingLevel?: 2 | 3 | 4;
 }) {
-  const { t } = useLocale();
   const TitleTag = headingLevel === 2 ? "h2" : headingLevel === 4 ? "h4" : "h3";
   if (icon === "spinner") return (
     <div ref={loadingRef} className={`loading-placeholder ${variant} ${className}`} role="status" aria-live="polite">
       <TitleTag className="empty-state-title">{title}</TitleTag>
-      <p className="empty-state-desc">{description || t("画面を切り替えても取得は続きます。")}</p>
+      {description && <p className="empty-state-desc">{description}</p>}
       <div className="skeleton-list" aria-hidden="true">
         {[0, 1, 2].map((row) => <div className="skeleton-row" key={row}><i /><div><i /><i /></div></div>)}
       </div>
@@ -3539,7 +3558,7 @@ function SourceStatus({
             : "fresh";
   const message = loading
     ? status === CLE_WAITING_FOR_KOAN ? t(CLE_WAITING_FOR_KOAN)
-      : loaded ? t("保存済みを表示中 · 最新情報を確認しています") : t("初回のデータを取得しています")
+      : loaded ? t("保存済みを表示中 · 更新中") : t("初回のデータを取得しています")
     : error
       ? diagnostic(status, "取得に失敗しました") || t("取得に失敗しました")
       : partial
@@ -3605,7 +3624,6 @@ const CoursesPage = memo(function CoursesPage({
             <h2>{t("時間割外の科目")}</h2>
             {!irregular.length && <EmptyState icon="book-open" variant="rail"
               title={t("時間割外の科目はありません")}
-              description={t("集中講義や曜日未定の科目があると、ここに表示されます。")}
             />}
             {irregular.map((course) => (
               <button key={course.code} type="button" className="outside-course row-action"
@@ -3878,18 +3896,20 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
   const [unstarted, setUnstarted] = useState(false);
   const [selection, setSelection] = useState(new Set<string>());
   const starts = useMemo(() => list?.ownerHash ? materialStarts() : new Set<string>(), [list, feedback]);
-  const hasStarted = (item: CleMaterial) => {
-    const key = materialVersion(list!, item);
-    return starts.has(key) || feedback?.startedKeys?.has(key);
-  };
-  const terms = searchTerms(query);
-  const visible = list?.materials.filter(item => matchesSearch(terms, item, item.title, item.fileName, ...item.folderPath)
-    && (!unstarted || !hasStarted(item))) ?? [];
-  const selected = visible.filter(item => selection.has(materialVersion(list!, item)));
+  const rows = useMemo(() => list?.materials.map(material => ({
+    material, version: materialVersion(list, material), addedAt: Date.parse(material.addedAt),
+  })) ?? [], [list]);
+  const terms = useMemo(() => searchTerms(query), [query]);
+  const startedKeys = feedback?.startedKeys;
+  const visible = useMemo(() => rows.filter(({ material, version }) =>
+    (!unstarted || !(starts.has(version) || startedKeys?.has(version))) &&
+    matchesSearch(terms, material, material.title, material.fileName, ...material.folderPath)),
+    [rows, terms, unstarted, starts, startedKeys]);
+  const selected = selection.size ? visible.filter(row => selection.has(row.version)) : [];
   const targets = selected.length ? selected : visible;
   const filtered = !!(terms.length || unstarted || selected.length);
-  const bytes = targets.reduce((sum, item) => sum + item.size, 0);
-  const size = targets.some(item => !item.size) ? t("容量不明") : formatFileSize(bytes);
+  const bytes = targets.reduce((sum, row) => sum + row.material.size, 0);
+  const size = targets.some(row => !row.material.size) ? t("容量不明") : formatFileSize(bytes);
   const now = Date.now();
   return <div className="course-materials">
     <div className="materials-toolbar" ref={toolbar}>
@@ -3912,7 +3932,7 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
             <button type="button" className="materials-download-all" aria-busy={!!active?.count}
               aria-label={filtered ? t("対象をダウンロード") + " " + msg.count(targets.length) : msg.download(list.materials.length)}
               disabled={loading || busy || !targets.length}
-              onClick={() => onDownloadAll(false, new Set(targets.map(item => item.id)))}>
+              onClick={() => onDownloadAll(false, new Set(targets.map(row => row.material.id)))}>
               {active?.count ? msg.downloading(String(active.count)) : filtered ? t("対象をダウンロード") : t("すべてダウンロード")}
             </button>
           </>
@@ -3932,9 +3952,8 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
       : <EmptyState icon="spinner" title={t("CLEから資料を読み込んでいます…")} variant="subtle" />)}
     {error && <p className="materials-error" role="alert">{diagnostic(error, "操作を完了できませんでした。もう一度お試しください。")}</p>}
     {!!list?.materials.length && !visible.length && <p role="status">{t("該当する資料はありません")}</p>}
-    {visible.map((material) => {
-      const version = materialVersion(list!, material);
-      const age = now - Date.parse(material.addedAt);
+    {visible.map(({ material, version, addedAt }) => {
+      const age = now - addedAt;
       const failureMessage = feedback?.errors.get(material.id);
       const failed = typeof failureMessage === "string";
       const pending = active?.id === material.id;
@@ -3947,7 +3966,7 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
             else next.delete(version);
             setSelection(next);
           }} />
-        <div className="material-info"><strong>{hasStarted(material) ? <em>{t("開始済み")}</em>
+        <div className="material-info"><strong>{starts.has(version) || startedKeys?.has(version) ? <em>{t("開始済み")}</em>
           : age >= 0 && age < 7 * 86400000 ? <em>NEW</em> : null}{material.title}</strong><span>{material.fileName}</span><small>{[material.folderPath.join(" / "), Number.isFinite(age) ? msg.added(dates.time.format(new Date(material.addedAt))) : "", formatFileSize(material.size)].filter(Boolean).join(" / ")}</small></div>
         <button type="button" aria-busy={pending} data-started={started === material.id || undefined}
           data-busy-label={t("取得中…")} aria-label={failed ? `${t("再試行")} · ${name}` : name}
@@ -3982,13 +4001,12 @@ function CollectionFeedback({ states, onRetry, hasContent = false }: { states: C
   const failed = pending.some((state) => state.issue && !state.loading);
   const names = pending.map(state => state.name);
   const title = msg.collection(names, busy, failed);
-  if (busy && !hasContent) return <EmptyState icon="spinner" variant="subtle" title={title}
-    description={t("完了すると、この場所に表示します。")} />;
+  if (busy && !hasContent) return <EmptyState icon="spinner" variant="subtle" title={title} />;
   return (
     <div className="collection-feedback" role="status">
       <EmptyState icon="info" variant="subtle" title={title}
         description={hasContent
-          ? busy ? t("取得済みの情報を表示しながら更新しています。") : t("取得済みの情報を表示しています。最新の状態は確認できていません。")
+          ? busy ? t("保存済みを表示中 · 更新中") : t("保存済みを表示中 · 最新情報は未確認")
           : t("情報を取得して、最新の状態を確認してください。")}
         action={!busy && <button className="desktop-outline-button" type="button" onClick={onRetry} aria-label={msg.load(names, failed)}>
           {failed ? t("再試行") : t("取得する")}
@@ -3998,34 +4016,33 @@ function CollectionFeedback({ states, onRetry, hasContent = false }: { states: C
 }
 
 function useVisibleClock(tasks: CleTask[], seen: FirstSeen) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    let timer: number | undefined;
-    const tick = () => {
-      const time = Date.now();
-      setNow(time);
-      // Wake at the next minute or an earlier task boundary, even for second-level deadlines.
-      let next = time + 60_000 - time % 60_000;
-      for (const task of tasks) {
-        for (const boundary of [taskDeadline(task), task.release?.start, task.release?.end]) {
-          if (boundary != null && boundary > time && boundary < next) next = boundary;
-        }
+  const [revision, refresh] = useState(0);
+  const clock = useMemo(() => {
+    const now = Date.now();
+    let next = now + 60_000 - now % 60_000;
+    for (const task of tasks) {
+      for (const boundary of [taskDeadline(task), task.release?.start, task.release?.end]) {
+        if (boundary != null && boundary > now && boundary < next) next = boundary;
       }
-      timer = window.setTimeout(tick, next - time);
-    };
-    const update = () => {
+    }
+    return { now, next };
+  }, [tasks, seen, revision]);
+
+  useEffect(() => {
+    const tick = () => refresh(value => value + 1);
+    const timer = document.visibilityState === "hidden" ? undefined
+      : window.setTimeout(tick, Math.max(0, clock.next - Date.now()));
+    const onVisibility = () => {
       window.clearTimeout(timer);
-      if (document.visibilityState === "hidden") return;
-      tick();
+      if (document.visibilityState !== "hidden") tick();
     };
-    update();
-    document.addEventListener("visibilitychange", update);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", update);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [tasks, seen]);
-  return now;
+  }, [clock]);
+  return clock.now;
 }
 
 function japanTime(timestamp: number) {
@@ -4040,10 +4057,12 @@ function periodFinished(period: string, today: string, time: string) {
 const contactScopes = { all: "すべて", course: "授業連絡", personal: "個別連絡" } as const;
 
 const Dashboard = memo(function Dashboard({
+  feed,
   cleData, data, tasksState, surveyState, scheduleState, futureScheduleState, communicationStates, noticeState, courses,
   onRetry, onShowNotices, onShowTasks, onShowUndated, seen, onOpenNotice, onOpenAnnouncement, onSelectCourse,
   selectedCode, detail,
 }: {
+  feed: ReturnType<typeof homeCommunicationFeed> & { personalCount: number };
   cleData: CleData;
   data: KoanData;
   tasksState: CollectionState;
@@ -4075,6 +4094,12 @@ const Dashboard = memo(function Dashboard({
   const portalDate = Number.isFinite(scheduleTimestamp) ? japanTime(scheduleTimestamp).slice(0, 10) : "";
   const selectedByUser = choice?.today === today;
   const manualDate = selectedByUser ? choice.date : "";
+  const changesOn = useMemo(() => indexChanges(data.changes), [data.changes]);
+  const scheduleByDate = useMemo(() => {
+    const dates = new Map<string, ScheduleItem[]>();
+    for (const item of data.schedule) addToBucket(dates, item.date || portalDate, item);
+    return dates;
+  }, [data.schedule, portalDate]);
   const nextClass = useMemo(() => {
     const dated = /^\d{4}-\d{2}-\d{2}$/;
     let next = "";
@@ -4084,7 +4109,7 @@ const Dashboard = memo(function Dashboard({
     for (const item of data.schedule) {
       const date = item.date || portalDate;
       if ((item.kind && item.kind !== "course") || !candidate(date, item.period)) continue;
-      if (data.changes.some(change => change.type === "休講" && changeMatchesDate(change, date)
+      if (changesOn(date).some(change => change.type === "休講"
         && matchesScheduleChange(item, change))) continue;
       next = date;
     }
@@ -4092,7 +4117,7 @@ const Dashboard = memo(function Dashboard({
       if (type === "補講" && candidate(date, period)) next = date;
     }
     return next;
-  }, [today, time, manualDate, portalDate, data.schedule, data.changes]);
+  }, [today, time, manualDate, portalDate, data.schedule, data.changes, changesOn]);
   const selectedDate = manualDate || nextClass || today;
   const weekRef = useSelectionIndicator<HTMLDivElement>(selectedDate, selectedByUser);
   const selected = dateFromKey(selectedDate);
@@ -4105,22 +4130,21 @@ const Dashboard = memo(function Dashboard({
     navigate({ choice: { today, date } });
   };
   const jumpDate = outsideWeek(today) ? today : nextClass && outsideWeek(nextClass) ? nextClass : "";
+  const weekKey = dateKey(weekStart);
   const days = useMemo(() => {
-    const start = dateFromKey(selectedDate);
-    const monday = addDays(start, -((start.getDay() + 6) % 7));
-    // Cover the week picker and seven days beyond the selected date.
+    const monday = dateFromKey(weekKey);
     const result = new Map<string, { schedule: ScheduleItem[]; changes: ChangeItem[]; hasClass: boolean }>();
     for (let i = 0; i < 14; i++) {
       const key = dateKey(addDays(monday, i));
-      const schedule = data.schedule.filter(item => (item.date || portalDate) === key);
-      const changes = data.changes.filter(item => changeMatchesDate(item, key));
+      const schedule = scheduleByDate.get(key) ?? [];
+      const changes = changesOn(key);
       const hasClass = schedule.some(item => (!item.kind || item.kind === "course") &&
         !changes.some(change => change.type === "休講" && matchesScheduleChange(item, change))) ||
         changes.some(change => change.type === "補講");
       result.set(key, { schedule, changes, hasClass });
     }
     return result;
-  }, [selectedDate, portalDate, data.schedule, data.changes]);
+  }, [weekKey, scheduleByDate, changesOn]);
   const { schedule, changes } = days.get(selectedDate)!;
   const through = dateKey(addDays(selected, 7));
   const following = [...days].filter(([key, day]) => key > selectedDate && key <= through &&
@@ -4144,29 +4168,19 @@ const Dashboard = memo(function Dashboard({
   const closeCommunications = () => {
     close(state => state.showCommunications);
   };
-  const { items, preview } = useMemo(() => {
-    const ids = registeredCleIds(cleData.courses, courses.map(course => course.koan));
-    const related = new Set(courses.flatMap(course => course.notices));
-    return homeCommunicationFeed(
-      data.notices,
-      (cleData.announcements ?? []).filter(item => ids.has(item.courseId)),
-      cleData.messages.filter(item => ids.has(item.courseId)),
-      related,
-    );
-  }, [courses, data.notices, cleData.courses, cleData.announcements, cleData.messages]);
-  const personalCount = items.filter(isPersonalContact).length;
+  const { items, preview, personalCount } = feed;
   const ready = communicationStates.every(collectionReady);
   const counts = {
     all: items.length || (ready ? 0 : "—"),
     course: items.length - personalCount || (ready ? 0 : "—"),
     personal: personalCount || (collectionReady(noticeState) ? 0 : "—"),
   };
-  const filteredItems = contactScope === "all" ? items
-    : items.filter(item => isPersonalContact(item) === (contactScope === "personal"));
+  const filteredItems = useMemo(() => !showCommunications || contactScope === "all" ? items
+    : items.filter(item => isPersonalContact(item) === (contactScope === "personal")),
+    [items, contactScope, showCommunications]);
   const filteredStates = contactScope === "personal" ? [noticeState] : communicationStates;
-  const undated = useMemo(() => cleData.tasks.filter(task => taskGroup(task, now) === "undated"), [cleData.tasks, now]);
-  const fresh = undated.filter(task => isNewUndated(task, seen, now)).length;
-  const pendingTasks = useMemo(() => homeTasks(cleData.tasks, now, seen), [cleData.tasks, now, seen]);
+  const { pendingTasks, undated, fresh } = useMemo(() =>
+    homeTasks(cleData.tasks, now, seen, maxPreviewRows), [cleData.tasks, now, seen]);
   const surveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
   const content = useRef<HTMLDivElement>(null);
   const contactResults = useRef<HTMLDivElement>(null);
@@ -4175,7 +4189,6 @@ const Dashboard = memo(function Dashboard({
   useLayoutEffect(() => {
     const pane = content.current!;
     const measure = () => setHeight(pane.clientHeight);
-    measure();
     const observer = new ResizeObserver(measure);
     observer.observe(pane);
     return () => observer.disconnect();
@@ -4184,7 +4197,7 @@ const Dashboard = memo(function Dashboard({
   const previewTasks = pendingTasks.slice(0, taskCount);
   // The reserved KOAN or CLE item may come from outside the first three.
   const communicationPreview = useMemo(() => [
-    ...preview, ...items.filter(item => !preview.includes(item)),
+    ...preview, ...items.slice(0, contactCount).filter(item => !preview.includes(item)),
   ].slice(0, contactCount), [preview, items, contactCount]);
   const dayHeading = (key: string) => <h2 className="daily-heading">
     <time dateTime={key}>{dates.scheduleHeading(dateFromKey(key))}</time>
@@ -4217,7 +4230,6 @@ const Dashboard = memo(function Dashboard({
             selectedCode={selectedCode} onSelectCourse={onSelectCourse} />
           {!schedule.length && !changes.length && collectionReady({ ...dayState, loaded: dayKnown }) &&
             <EmptyState icon="calendar" title={t("選択した日の授業はありません")} variant="rail"
-              description={nextClass ? undefined : t("日付を選ぶと、その日の時間割を確認できます。")}
               action={nextClass && !outsideWeek(nextClass) && <button className="text-action" type="button"
                 onClick={() => chooseDate(nextClass)}>{msg.nextClass(dates.full.format(dateFromKey(nextClass)))}</button>} />}
           {!!tentativeChanges.length && <div className="daily-tentative">
@@ -4234,9 +4246,9 @@ const Dashboard = memo(function Dashboard({
       <div className="home-content" ref={content}>
         {detail || (showCommunications ? <section className="home-communications-all" aria-labelledby="all-communications-title">
           <div className="pane-heading home-pane-heading">
-            <div><h2 tabIndex={-1} id="all-communications-title" ref={communicationsHeading}>{t("連絡一覧")}</h2><span>{t("今期の授業・個別連絡")}</span></div>
+            <div><h2 tabIndex={-1} id="all-communications-title" ref={communicationsHeading}>{t("連絡一覧")}</h2></div>
             <div className="pane-actions">
-              <button className="text-action" type="button" onClick={onShowNotices}>{t("掲示タブ ›")}</button>
+              <button className="text-action" type="button" onClick={onShowNotices}>{t("掲示 ›")}</button>
               <button className="desktop-outline-button" type="button" onClick={closeCommunications}>{t("閉じる")}</button>
             </div>
           </div>
@@ -4260,21 +4272,21 @@ const Dashboard = memo(function Dashboard({
         </section> : <>
           <section className="next-actions" aria-labelledby="home-tasks-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-tasks-title">{t("課題")}</h2><span>{t("全科目")}</span></div>
+              <div><h2 id="home-tasks-title">{t("課題")}</h2></div>
               <button className="text-action" type="button" onClick={onShowTasks}>{t("課題一覧 ›")}</button>
             </div>
             <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!previewTasks.length} />
             {previewTasks.map((task) => <CleTaskRow task={task} now={now} showCourse key={`${task.courseId}:${task.id}`} />)}
-            {undated.length > 0 && <button className="row-action undated-link" type="button" onClick={onShowUndated}>
-              {msg.undated(undated.length, fresh)} ›
+            {undated > 0 && <button className="row-action undated-link" type="button" onClick={onShowUndated}>
+              {msg.undated(undated, fresh)} ›
             </button>}
             {!previewTasks.length && collectionReady(tasksState) && <EmptyState icon="check-circle" variant="dashboard"
               title={cleData.tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
-              description={cleData.tasks.length ? t("提出済み・採点済みの課題は課題一覧で確認できます") : undefined} />}
+            />}
           </section>
           <section aria-labelledby="home-communications-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-communications-title">{t("連絡")}</h2><span>{t("今期の授業・個別連絡")}</span></div>
+              <div><h2 id="home-communications-title">{t("連絡")}</h2></div>
               <button className="text-action" type="button" ref={communicationsTrigger}
                 onClick={() => navigate({ showCommunications: true })}>{t("連絡一覧 ›")}</button>
             </div>
@@ -4402,7 +4414,7 @@ function SearchField({ label, query, onChange }: {
 }
 
 const taskLabels = {
-  all: "すべて（未提出）", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", done: "提出済み・採点済み",
+  all: "未提出", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", done: "提出済み・採点済み",
 } as const;
 const defaultTaskOptions = { query: "", status: "all" as TaskStatusFilter, courseId: null as string | null };
 
@@ -4425,9 +4437,11 @@ const TasksPage = memo(function TasksPage({ tasks, state, onRetry, seen, courses
   useLayoutEffect(() => setQuery(options.query), [options]);
   const deferredQuery = useDeferredValue(query);
   const filtered = searchTerms(deferredQuery).length > 0 || status !== "all" || courseId !== null;
+  const taskList = useMemo(() =>
+    prepareTaskList(tasks, { query: deferredQuery, now, seen }, courseDisplayName),
+    [tasks, deferredQuery, now, seen, courseDisplayName]);
   const { allSummary, summary, courses: items, course, results, sections } = useMemo(() =>
-    taskList(tasks, { query: deferredQuery, status, courseId, now, seen }, courseDisplayName),
-    [tasks, deferredQuery, status, courseId, now, seen, courseDisplayName]);
+    filterTaskList(taskList, status, courseId), [taskList, status, courseId]);
   const taskSections = useMemo(() => sections.map(({ group, rows }) => <section className="task-section" key={group ?? "flat"}>
     {group && <h3>{t(taskLabels[group])} {rows.length}</h3>}
     {rows.map(task => <AuthenticatedLink key={taskKey(task)} className="task-row"
@@ -4522,7 +4536,6 @@ const TasksPage = memo(function TasksPage({ tasks, state, onRetry, seen, courses
             {!results.length && (noMatches || collectionReady(state)) && <EmptyState
               icon={noMatches ? "search" : "check-circle"} headingLevel={2}
               title={noMatches ? t("条件に一致する課題はありません") : tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
-              description={noMatches && !collectionReady(state) ? t("取得済みの課題を検索しました。") : undefined}
               action={noMatches ? resetCount > 0 && (
                 <button className="desktop-outline-button" type="button" onClick={() => {
                   onOptionsChange({ query, courseId: null, status: resetStatus });
@@ -4765,10 +4778,7 @@ const CommunicationList = memo(function CommunicationList({ items, snapshotNotic
 }) {
   const { t, msg, dates } = useLocale();
   const courseDisplayName = useContext(CourseNames);
-  const noticeUrls = useMemo(() => getKnownNoticeUrls(
-    items.flatMap((item) => item.kind === "notice" ? [item.notice] : []),
-    snapshotNotices,
-  ), [items, snapshotNotices]);
+  const noticeUrl = useMemo(() => createNoticeUrlLookup(snapshotNotices), [snapshotNotices, items]);
   if (!items.length) return null;
   return <div className="desktop-communications">{items.map((item) => {
     if (item.kind === "notice") {
@@ -4777,7 +4787,7 @@ const CommunicationList = memo(function CommunicationList({ items, snapshotNotic
       const personal = isPersonalContact(item);
       const source = notice.department || notice.author;
       const label = item.unmatchedCourse ? t("その他の授業連絡") : personal ? t("個別連絡") : source || t("授業連絡");
-      const url = noticeUrls.get(noticeKey(notice));
+      const url = noticeUrl(notice);
       return <NoticeButton key={item.key} notice={notice} snapshotNotices={snapshotNotices} onOpen={onOpenNotice}
         className="desktop-list-row communication-item row-action">
         <span className="row-subject"><strong>{notice.title}</strong>
@@ -4894,11 +4904,33 @@ type ReferenceFilters = { query: string; genre: string; scope: NoticeScope };
 
 type ReferenceNotice = {
   notice: Notice;
-  key: string;
   score: number;
   important: boolean;
   benefit: ReturnType<typeof noticeBenefit>;
+  search?: string;
 };
+
+// Navigating away unmounts the board. Reuse its ranking until a sync or
+// read-state update replaces the notice array.
+const boardRankings = new WeakMap<Notice[], ReferenceNotice[]>();
+
+function rankedBoardNotices(snapshot: Notice[]) {
+  const cached = boardRankings.get(snapshot);
+  if (cached) return cached;
+  const ranked: ReferenceNotice[] = [];
+  for (const notice of snapshot) {
+    if (noticeCategory(notice.genre) !== "board") continue;
+    ranked.push({
+      notice,
+      score: attentionScore(notice),
+      important: isImportantNotice(notice),
+      benefit: noticeBenefit(notice),
+    });
+  }
+  ranked.sort((a, b) => Number(b.important) - Number(a.important) || b.score - a.score);
+  boardRankings.set(snapshot, ranked);
+  return ranked;
+}
 
 const ReferenceDesk = memo(function ReferenceDesk({
   allNotices,
@@ -4935,14 +4967,7 @@ const ReferenceDesk = memo(function ReferenceDesk({
     navigate({ reference: next }, changed ? "push" : "replace", changed ? 0 : 180);
     if (scrollPane.current) scrollPane.current.scrollTop = 0;
   };
-  const rankedNotices = useMemo(() => allNotices.filter(notice => noticeCategory(notice.genre) === "board").map((notice) => ({
-    notice,
-    key: noticeKey(notice),
-    score: attentionScore(notice),
-    important: isImportantNotice(notice),
-    benefit: noticeBenefit(notice),
-    search: searchTerms([notice.title, notice.department, notice.author].join(" ")).join(" "),
-  })).sort((a, b) => Number(b.important) - Number(a.important) || b.score - a.score), [allNotices]);
+  const rankedNotices = rankedBoardNotices(allNotices);
   const { notices, total, genreCounts, scopeCounts, matchesQuery } = useMemo(() => {
     const terms = searchTerms(deferredQuery);
     const genreCounts = new Map(GENRES.filter(name => noticeCategory(name) === "board").map(name => [name, 0]));
@@ -4953,7 +4978,11 @@ const ReferenceDesk = memo(function ReferenceDesk({
     for (const item of rankedNotices) {
       const category = item.notice.genre;
       if (category && !genreCounts.has(category)) genreCounts.set(category, 0);
-      if (!terms.every(term => item.search.includes(term))) continue;
+      if (terms.length) {
+        const { title, department, author } = item.notice;
+        const text = item.search ??= searchTerms([title, department, author].join(" ")).join(" ");
+        if (!terms.every(term => text.includes(term))) continue;
+      }
       matchesQuery++;
       const matches = {
         all: true,
@@ -4968,7 +4997,11 @@ const ReferenceDesk = memo(function ReferenceDesk({
         if (category) genreCounts.set(category, genreCounts.get(category)! + 1);
       }
       if (genre && genre !== category) continue;
-      for (const key of scopeKeys) if (matches[key]) scopeCounts[key]++;
+      scopeCounts.all++;
+      if (matches.important) scopeCounts.important++;
+      if (matches.attention) scopeCounts.attention++;
+      if (matches.unread) scopeCounts.unread++;
+      if (matches.benefits) scopeCounts.benefits++;
       if (matches[scope]) notices.push(item);
     }
     return { notices, total, genreCounts, scopeCounts, matchesQuery };
@@ -5072,15 +5105,16 @@ const NoticeList = memo(function NoticeList({
   const { t, msg } = useLocale();
   const { list, indices, offsets, bottom, enabled } = useNoticeWindow(notices);
   const [urlVersion, setUrlVersion] = useState(0);
-  const urls = useMemo(() => getKnownNoticeUrls(allNotices), [allNotices, urlVersion]);
+  const noticeUrl = useMemo(() => createNoticeUrlLookup(allNotices), [allNotices, urlVersion]);
   const refreshUrls = useCallback((finished: boolean) => {
     if (finished) setUrlVersion(version => version + 1);
     onAvailabilityChange();
   }, [onAvailabilityChange]);
 
   const rows = useMemo(() => indices.flatMap((index, position) => {
-    const { notice, key, score, important, benefit } = notices[index];
-    const url = urls.get(key);
+    const { notice, score, important, benefit } = notices[index];
+    const key = noticeKey(notice);
+    const url = noticeUrl(notice);
     const previousEnd = position ? indices[position - 1] + 1 : 0;
     const gap = offsets[index] - offsets[previousEnd];
     return [
@@ -5100,7 +5134,7 @@ const NoticeList = memo(function NoticeList({
         <span className="notice-period">{notice.period || t("期間未取得")} <NoticeDestination url={url} /></span>
       </NoticeButton>,
     ];
-  }), [indices, notices, urls, offsets, allNotices, onOpen, refreshUrls, t, msg, showReasons, showBenefits, showGenre]);
+  }), [indices, notices, noticeUrl, offsets, allNotices, onOpen, refreshUrls, t, msg, showReasons, showBenefits, showGenre]);
 
   const noMatches = !notices.length && filtered && (loaded || allNotices.length > 0);
   const state = loading && !notices.length
@@ -5161,7 +5195,7 @@ const NoticeList = memo(function NoticeList({
     </p>}
     <EmptyState icon="search" title={t("条件に一致する掲示はありません")} action={resetFilters}
       description={loading || error || partial
-        ? t("取得済みの掲示を検索しました。")
+        ? undefined
         : t("検索キーワードや絞り込み条件を変更してください。")}
       headingLevel={2} />
   </>;

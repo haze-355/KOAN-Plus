@@ -206,7 +206,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await expect(unknown).toContainText("状態不明");
     await expect(page.getByRole("link", { name: /可視化の演習ノート/ })).toHaveCount(1);
     await shot("04-tasks-filtered");
-    await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
+    await page.getByRole("button", { name: /^未提出/ }).click();
     const titleRows = page.locator(".task-row .row-subject strong");
     await expect(titleRows.first()).toContainText("第2回レポート");
     await expect(page.locator('.task-row[data-group="overdue"] strong')).toHaveText([
@@ -214,7 +214,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     ]);
     await page.getByRole("button", { name: "検索語を消去" }).click();
     await expect(taskSearch).toBeFocused();
-    await expect(page.getByRole("button", { name: /^すべて（未提出）/ })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("button", { name: /^未提出/ })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("button", { name: "条件をリセット" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /締切を確認できない課題/ })).toContainText("期限不明");
 
@@ -945,7 +945,7 @@ test("task panes combine course and status, follow search and open the matching 
   await tabs.getByRole("button", { name: /^期限切れ/ }).click();
   await expect(list.getByRole("link")).toContainText("可視化の演習ノート");
   await all.click();
-  await tabs.getByRole("button", { name: /^すべて/ }).click();
+  await tabs.getByRole("button", { name: /^未提出/ }).click();
   await page.getByRole("button", { name: "検索語を消去" }).click();
   await expect(reset).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: /課題名・科目名/ })).toBeFocused();
@@ -977,7 +977,7 @@ test("home opens new undated tasks and narrow panes retain their own scroll", as
   await expect(page.locator(".task-row").first()).toContainText("新規の演習");
   await expect(page.locator(".task-section h3")).toHaveCount(0);
   await page.setViewportSize({ width: 520, height: 480 });
-  await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
+  await page.getByRole("button", { name: /^未提出/ }).click();
   const status = page.locator(".task-status-tabs");
   const all = page.getByRole("button", { name: /^すべての授業/ });
   const top = (await status.boundingBox())!.y;
@@ -1065,7 +1065,7 @@ test("browser history restores home, undated tasks, filters, search and independ
   await expect(undated).toBeVisible();
   await page.goForward();
   await expect(active).toBeVisible();
-  await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
+  await page.getByRole("button", { name: /^未提出/ }).click();
   const list = page.locator(".task-list-scroll");
   await expect(list).toHaveCSS("overscroll-behavior-x", "auto");
   await list.evaluate(el => el.scrollTop = 100);
