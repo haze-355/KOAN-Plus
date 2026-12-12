@@ -3609,21 +3609,39 @@ function useVisibleClock() {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     let timer: number | undefined;
-    const tick = () => setNow(Date.now());
+    const tick = () => {
+      const time = Date.now();
+      setNow(time);
+      timer = window.setTimeout(tick, 60_000 - time % 60_000);
+    };
     const update = () => {
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
       if (document.visibilityState === "hidden") return;
       tick();
-      timer = window.setInterval(tick, 60_000);
     };
     update();
     document.addEventListener("visibilitychange", update);
     return () => {
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
   return now;
+}
+
+function japanTime(timestamp: number) {
+  return new Date(timestamp + 9 * 60 * 60_000).toISOString();
+}
+
+// 大阪大学 2026年度学生便覧「授業時間帯」では3〜6限が通常より30分遅い。
+const regularEnds = ["10:20", "12:00", "14:30", "16:10", "17:50", "19:30"];
+const ends2026 = ["10:20", "12:00", "15:00", "16:40", "18:20", "20:00"];
+
+function periodFinished(period: string, today: string, time: string) {
+  const slot = period.normalize("NFKC").trim().match(/^(?:第)?([1-6])(?:時限|限)?$/);
+  if (!slot) return false;
+  const ends = today >= "2026-04-01" && today < "2027-04-01" ? ends2026 : regularEnds;
+  return time >= ends[Number(slot[1]) - 1];
 }
 
 const Dashboard = memo(function Dashboard({
@@ -3649,25 +3667,30 @@ const Dashboard = memo(function Dashboard({
   detail: ReactNode;
 }) {
   const now = useVisibleClock();
-  const today = dateKey(new Date(now));
+  const localTime = japanTime(now);
+  const today = localTime.slice(0, 10);
+  const time = localTime.slice(11, 16);
   const [choice, setChoice] = useState<{ today: string; date: string }>();
   const scheduleTimestamp = Date.parse(data.scheduleUpdatedAt || data.lightUpdatedAt || "");
-  const portalDate = Number.isFinite(scheduleTimestamp) ? dateKey(new Date(scheduleTimestamp)) : "";
+  const portalDate = Number.isFinite(scheduleTimestamp) ? japanTime(scheduleTimestamp).slice(0, 10) : "";
   const nextClass = useMemo(() => {
     const dated = /^\d{4}-\d{2}-\d{2}$/;
     let next = "";
+    const candidate = (date: string, period: string) =>
+      dated.test(date) && date >= today && (!next || date < next) &&
+      (date !== today || !periodFinished(period, today, time));
     for (const item of data.schedule) {
       const date = item.date || portalDate;
-      if (!dated.test(date) || date < today || (next && date >= next) || (item.kind && item.kind !== "course")) continue;
+      if ((item.kind && item.kind !== "course") || !candidate(date, item.period)) continue;
       if (data.changes.some(change => change.type === "休講" && changeMatchesDate(change, date)
         && matchesScheduleChange(item, change))) continue;
       next = date;
     }
-    for (const { type, date } of data.changes) {
-      if (type === "補講" && dated.test(date) && date >= today && (!next || date < next)) next = date;
+    for (const { type, date, period } of data.changes) {
+      if (type === "補講" && candidate(date, period)) next = date;
     }
     return next;
-  }, [today, portalDate, data.schedule, data.changes]);
+  }, [today, time, portalDate, data.schedule, data.changes]);
   const selectedDate = choice?.today === today ? choice.date : nextClass || today;
   const selected = dateFromKey(selectedDate);
   const weekStart = addDays(selected, -((selected.getDay() + 6) % 7));

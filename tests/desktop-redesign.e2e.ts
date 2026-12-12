@@ -78,7 +78,7 @@ function fixture() {
 }
 
 async function seed(page: Page, value = fixture(), now = demoNow) {
-  await page.clock.setFixedTime(new Date(now));
+  if (now) await page.clock.setFixedTime(new Date(now));
   await page.addInitScript((caches) => {
     for (const [key, object] of Object.entries(caches)) localStorage.setItem(key, JSON.stringify(object));
     (window as any).fixtureMessages = [];
@@ -568,3 +568,39 @@ test("home selects the earliest available class in the next month", async ({ pag
   await expect(page.getByRole("button", { name: /11月2日/ })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByLabel("日別時間割")).toContainText("合成授業");
 });
+
+test("home advances at the last class end across a weekend and respects manual selection", async ({ page }) => {
+  const value = fixture();
+  const lesson = { date: "2026-10-09", title: "合成演習", period: "3限", room: "" };
+  value.data.koan.schedule = [
+    { ...lesson, period: "1限" }, lesson, { ...lesson, period: "5限" },
+    { ...lesson, date: "2026-10-12" },
+  ];
+  value.data.koan.changes = [{ date: lesson.date, period: "5限", course: lesson.title, type: "休講" }];
+  await page.clock.install({ time: new Date("2026-10-09T14:59:00+09:00") });
+  await page.clock.pauseAt(new Date("2026-10-09T14:59:50+09:00"));
+  await seed(page, value, "");
+  const panel = page.getByLabel("日別時間割");
+  const selected = panel.getByRole("button", { pressed: true }).and(panel.locator(".home-week button"));
+  await expect(selected).toHaveAccessibleName(/10月9日/);
+  await page.clock.fastForward(10_000);
+  await expect(selected).toHaveAccessibleName(/10月12日/);
+  await panel.getByText("今日に戻る").click();
+  await page.clock.fastForward(60_000);
+  await expect(selected).toHaveAccessibleName(/10月9日/);
+});
+
+for (const [time, period, expected] of [
+  ["18:19", "5限", "10月5日"],
+  ["18:20", "5限", "10月6日"],
+  ["20:30", "未定", "10月5日"],
+]) {
+  test("home accounts for remaining makeup classes " + time, async ({ page }) => {
+    const value = fixture();
+    const lesson = { title: "合成授業", period: "2限", room: "" };
+    value.data.koan.schedule = ["2026-10-05", "2026-10-06"].map(date => ({ ...lesson, date }));
+    value.data.koan.changes = [{ date: "2026-10-05", period, course: "合成補講", type: "補講" }];
+    await seed(page, value, "2026-10-05T" + time + ":00+09:00");
+    await expect(page.locator(".home-week [aria-pressed=true]")).toHaveAccessibleName(new RegExp(expected));
+  });
+}
