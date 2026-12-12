@@ -396,7 +396,7 @@ test("partial cache notices and assignments show no-match results and reset toge
   const tasks = page.getByRole("region", { name: "全科目の課題" });
   await expect(tasks.getByText("課題を確認できていません")).toBeVisible();
   await expect(tasks.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
-  await tasks.locator(".table-empty").getByRole("button", { name: "条件をリセット" }).click();
+  await tasks.locator(".empty-state").getByRole("button", { name: "条件をリセット" }).click();
   await expect(tasks.getByRole("link", { name: /第2回レポート/ })).toBeVisible();
   await nav(page, "掲示").click();
   await page.getByRole("textbox", { name: "掲示を検索" }).fill("該当しない掲示");
@@ -410,6 +410,7 @@ test("partial cache notices and assignments show no-match results and reset toge
 test("a week crossing the previous month offers no retry for days missing from that cache", async ({ page }) => {
   await seed(page, fixture(), "2026-10-01T10:00:00+09:00");
   const schedule = page.getByLabel("日別時間割");
+  await schedule.getByRole("button", { name: "今日に戻る" }).click();
   await schedule.getByRole("button", { name: /9月30日/ }).click();
   await expect(schedule.getByRole("status")).toHaveText("この日の時間割は保存されていません");
   await expect(schedule.getByRole("button", { name: /取得|再試行/ })).toHaveCount(0);
@@ -528,4 +529,42 @@ test("a narrow desktop keeps search, notice filters and GPA empty state reachabl
   await expect(page.locator(".weekly-layout")).toHaveCSS("transition-property", "none");
   await expect(page.locator(".desktop-course-detail")).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(720);
+});
+
+test("home skips holidays and cancelled classes and keeps manual dates across weeks", async ({ page }) => {
+  const { data, caches } = fixture();
+  const lesson = { title: "合成演習", period: "2", room: "講義室" };
+  data.koan.schedule = [
+    { ...lesson, date: "2026-10-14" },
+    { ...lesson, date: "2026-10-04" },
+    { ...lesson, date: "2026-10-05" },
+    { ...lesson, date: "2026-10-06", kind: "holiday", title: "休日" },
+    { ...lesson, date: "2026-10-07", kind: "other", title: "学内行事" },
+  ];
+  data.koan.changes = [
+    { date: "2026-10-05", type: "休講", course: lesson.title, period: "2" },
+    { date: "2026-10-12", type: "補講", course: lesson.title, period: "3" },
+  ];
+  await seed(page, { data, caches });
+  const panel = page.getByLabel("日別時間割");
+  await expect(panel.getByRole("button", { name: /10月12日/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(panel).toContainText("補講");
+  await panel.getByText("今日に戻る").click();
+  await expect(panel).toContainText("休講");
+  await panel.getByRole("button", { name: /10月8日/ }).click();
+  await expect(panel.locator(".empty-state")).toContainText("選択した日の授業はありません");
+  await panel.getByText("次の授業日へ").click();
+  await expect(panel).toContainText("補講");
+  await expect(page.locator(".app-brand img")).toHaveCount(0);
+  await expect(page.locator(".app-brand b")).toHaveCSS("font-style", "italic");
+});
+
+test("home selects the earliest available class in the next month", async ({ page }) => {
+  const value = fixture();
+  const lesson = { title: "合成授業", period: "1", room: "" };
+  value.data.koan.schedule = ["2026-11-04", "2026-10-30", "2026-11-02"].map(date => ({ ...lesson, date }));
+  value.data.koan.changes = [];
+  await seed(page, value, "2026-10-31T09:00:00+09:00");
+  await expect(page.getByRole("button", { name: /11月2日/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("日別時間割")).toContainText("合成授業");
 });

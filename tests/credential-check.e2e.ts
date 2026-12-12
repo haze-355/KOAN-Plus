@@ -269,3 +269,22 @@ for (const outcome of ["stopped", "disconnected", "conflict", "withdraw"]) {
     await expect(page.locator("[autocomplete=username]")).toBeEditable();
   });
 }
+
+test("onboarding keeps a loading status visible while settings are pending", async ({ page }) => {
+  await page.addInitScript(() => {
+    const state = window as any;
+    Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: {
+      sendMessage: () => new Promise(resolve => {
+        (state.settingsRequests ??= []).push(resolve);
+      }),
+    } } });
+  });
+  await page.goto("/");
+  await page.waitForFunction(() => (window as any).settingsRequests?.length);
+  await expect(page.getByRole("status")).toContainText("読み込んでいます");
+  await page.evaluate(() => {
+    for (const resolve of (window as any).settingsRequests) resolve({ ok: true, configured: false, enabled: false });
+  });
+  await expect(page.locator(".onboarding-header .app-brand")).toHaveText("KOAN Plus");
+  await expect(page.locator(".app-brand img")).toHaveCount(0);
+});

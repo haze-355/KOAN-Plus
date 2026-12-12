@@ -1,3 +1,4 @@
+import { AppBrand, Startup } from "./AppBrand";
 import { useCredentialCheck } from "./useCredentialCheck";
 import { type MouseEvent, memo, useCallback, useEffect, useRef, useState } from "react";
 import privacyDocument from "../PRIVACY.md?raw";
@@ -146,7 +147,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
     setLegalDocument(value);
   };
 
-  if (existingCredentials === null) return <main className="page-layout onboarding-shell" aria-busy="true" />;
+  if (existingCredentials === null) return <Startup />;
 
   const blocked = !accepted || saving || check.active || Boolean(legalDocument);
   const hasCredentials = existingCredentials === true;
@@ -154,10 +155,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   return (
     <main className="onboarding-shell">
       <header className="onboarding-header">
-        <div className="app-brand">
-          <img src="./icon-32.png" width="32" height="32" alt="" />
-          <strong>KOAN <b>Plus</b></strong>
-        </div>
+        <AppBrand />
         <MemoThemeToggle onToggle={toggleTheme} theme={theme} />
       </header>
       <form

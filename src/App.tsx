@@ -1,3 +1,4 @@
+import { AppBrand } from "./AppBrand";
 import { useCredentialCheck } from "./useCredentialCheck";
 import {
   memo,
@@ -1672,10 +1673,7 @@ const Navigation = memo(function Navigation({
 }) {
   return (
     <div className="app-navigation">
-      <div className="app-brand">
-        <img src="./icon-32.png" width="28" height="28" alt="" />
-        <strong>KOAN <b>Plus</b></strong>
-      </div>
+      <AppBrand />
       <nav className="app-nav" aria-label="画面切替">
         {(Object.keys(appViews) as AppView[]).map((key) => (
           <button aria-current={view === key ? "page" : undefined}
@@ -3357,7 +3355,7 @@ const CoursesPage = memo(function CoursesPage({
         {(!detail || irregular.length > 0) && (
           <section className="outside-courses" aria-label="時間割外の科目">
             <h2>{detail ? "時間割外" : "集中講義・曜日未定"}</h2>
-            {!irregular.length && <p className="pane-message">時間割外の科目はありません</p>}
+            {!irregular.length && <EmptyState icon="book-open" title="時間割外の科目はありません" variant="subtle" />}
             {irregular.map((course) => (
               <button key={course.code} type="button" className="outside-course row-action"
                 aria-pressed={selectedCode === course.code}
@@ -3528,17 +3526,17 @@ const CourseDetail = memo(function CourseDetail({
           <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!orderedTasks.length} />
           {orderedTasks.map((task) => <CleTaskRow task={task} now={now} key={`${task.courseId}:${task.id}`} />)}
           {!orderedTasks.length && (tasksKnown || collectionReady(tasksState)) &&
-            <p className="pane-message">{tasksKnown ? "課題はありません" : "CLEの対応する授業が未確認です"}</p>}
+            <EmptyState icon={tasksKnown ? "check-circle" : "info"} variant="subtle" title={tasksKnown ? "課題はありません" : "CLEの対応する授業が未確認です"} />}
         </> : item.id === "communications" ? <>
           <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
           <CommunicationList items={items} snapshotNotices={snapshotNotices}
             onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
           {!items.length && communicationStates.every(collectionReady) &&
-            <p className="pane-message">{communicationsKnown ? "連絡はありません" : "CLEの対応する授業が未確認です"}</p>}
-        </> : course.cleCourse ? materialsPanel || <div className="materials-idle">
-          <p>{materialsBusy ? "別の授業の資料を保存中です。" : "資料はまだ取得していません。"}</p>
-          <button type="button" disabled={materialsBusy} onClick={onOpenMaterials}>資料を取得</button>
-        </div> : <p className="pane-message">CLEの対応する授業が未確認です</p>)}
+            <EmptyState icon={communicationsKnown ? "mail-open" : "info"} variant="subtle" title={communicationsKnown ? "連絡はありません" : "CLEの対応する授業が未確認です"} />}
+        </> : course.cleCourse ? materialsPanel || <EmptyState icon="book-open" variant="subtle" className="materials-idle"
+          title={materialsBusy ? "別の授業の資料を保存中です。" : "資料はまだ取得していません。"}
+          action={<button type="button" disabled={materialsBusy} onClick={onOpenMaterials}>資料を取得</button>}
+        /> : <EmptyState icon="info" title="CLEの対応する授業が未確認です" variant="subtle" />)}
       </div>)}
     </section>
   );
@@ -3565,7 +3563,8 @@ function CourseMaterialsContent({ list, loading, error, downloadingId, batchProg
       <small>{list ? `${list.materials.length}件 / 取得 ${fmtTime(list.updatedAt)}` : "この授業の資料だけを取得します"}</small>
       <button type="button" disabled={loading || busy} onClick={onRefresh}>再取得</button>
     </div>
-    {loading && <p className="materials-refresh-status" role="status">{list ? "保存済みの一覧を表示しながら更新しています…" : "CLEから資料を読み込んでいます…"}</p>}
+    {loading && (list ? <p className="materials-refresh-status" role="status">保存済みの一覧を表示しながら更新しています…</p>
+      : <EmptyState icon="spinner" title="CLEから資料を読み込んでいます…" variant="subtle" />)}
     {error && <p className="materials-error" role="alert">{error}</p>}
     {list?.materials.map((material) => <div className="material-row" key={material.id}>
       <div className="material-info"><strong>{material.title}</strong><span>{material.fileName}</span><small>{[material.folderPath.join(" / "), material.addedAt ? `追加 ${fmtTime(material.addedAt)}` : "", formatFileSize(material.size)].filter(Boolean).join(" / ")}</small></div>
@@ -3589,17 +3588,19 @@ function CollectionFeedback({ states, onRetry, hasContent = false }: { states: C
   if (!pending.length) return null;
   const busy = pending.some((state) => state.loading);
   const failed = pending.some((state) => state.issue && !state.loading);
+  const names = pending.map(state => state.name).join("・");
+  const title = names + (busy ? "を確認しています" : failed ? "を確認できていません" : "はまだ取得していません");
+  if (busy && !hasContent) return <EmptyState icon="spinner" variant="subtle" title={title}
+    description="完了すると、この場所に表示します。" />;
   return (
     <div className="collection-feedback" role="status">
-      <div>
-        <strong>{pending.map((state) => state.name).join("・")}{busy ? "を確認しています" : failed ? "を確認できていません" : "はまだ取得していません"}</strong>
-        <p>{states.some((state) => state.loaded)
+      <EmptyState icon="info" variant="subtle" title={title}
+        description={hasContent
           ? busy ? "取得済みの情報を表示しながら更新しています。" : "取得済みの情報を表示しています。最新の状態は確認できていません。"
-          : busy ? "完了すると、この場所に表示します。" : "情報を取得して、最新の状態を確認してください。"}</p>
-      </div>
-      {!busy && <button type="button" onClick={onRetry} aria-label={`${pending.map((state) => state.name).join("・")}${failed ? "を再取得" : "を取得"}`}>
-        {failed ? "再試行" : "取得する"}
-      </button>}
+          : "情報を取得して、最新の状態を確認してください。"}
+        action={!busy && <button type="button" onClick={onRetry} aria-label={names + (failed ? "を再取得" : "を取得")}>
+          {failed ? "再試行" : "取得する"}
+        </button>} />
     </div>
   );
 }
@@ -3649,13 +3650,31 @@ const Dashboard = memo(function Dashboard({
 }) {
   const now = useVisibleClock();
   const today = dateKey(new Date(now));
-  const current = dateFromKey(today);
-  const weekStart = addDays(current, -((current.getDay() + 6) % 7));
-  const week = Array.from({ length: 7 }, (_, index) => addDays(weekStart, index));
-  const [chosenDate, setChosenDate] = useState("");
-  const selectedDate = week.some((date) => dateKey(date) === chosenDate) ? chosenDate : today;
+  const [choice, setChoice] = useState<{ today: string; date: string }>();
   const scheduleTimestamp = Date.parse(data.scheduleUpdatedAt || data.lightUpdatedAt || "");
   const portalDate = Number.isFinite(scheduleTimestamp) ? dateKey(new Date(scheduleTimestamp)) : "";
+  const nextClass = useMemo(() => {
+    const dated = /^\d{4}-\d{2}-\d{2}$/;
+    let next = "";
+    for (const item of data.schedule) {
+      const date = item.date || portalDate;
+      if (!dated.test(date) || date < today || (next && date >= next) || (item.kind && item.kind !== "course")) continue;
+      if (data.changes.some(change => change.type === "休講" && changeMatchesDate(change, date)
+        && matchesScheduleChange(item, change))) continue;
+      next = date;
+    }
+    for (const { type, date } of data.changes) {
+      if (type === "補講" && dated.test(date) && date >= today && (!next || date < next)) next = date;
+    }
+    return next;
+  }, [today, portalDate, data.schedule, data.changes]);
+  const selectedDate = choice?.today === today ? choice.date : nextClass || today;
+  const selected = dateFromKey(selectedDate);
+  const weekStart = addDays(selected, -((selected.getDay() + 6) % 7));
+  const week = Array.from({ length: 7 }, (_, index) => addDays(weekStart, index));
+  const outsideWeek = (key: string) => key < dateKey(weekStart) || key > dateKey(week[6]);
+  const chooseToday = () => setChoice({ today, date: today });
+  const jumpDate = outsideWeek(today) ? today : nextClass && outsideWeek(nextClass) ? nextClass : "";
   const schedule = data.schedule.filter((item) => (item.date || portalDate) === selectedDate);
   const onlyPortalSchedule = data.schedule.length > 0 && data.schedule.every((item) => !item.date);
   const month = selectedDate.slice(0, 7);
@@ -3686,23 +3705,32 @@ const Dashboard = memo(function Dashboard({
   return (
     <>
       <aside className="home-schedule" aria-label="日別時間割">
+        {jumpDate && <div className="schedule-week-label">
+          <strong>{selected.getFullYear()}年{selected.getMonth() + 1}月</strong>
+          <button className="text-action" type="button" onClick={jumpDate === today ? chooseToday : () => setChoice(undefined)}>
+            {jumpDate === today ? "今日に戻る" : "次の授業日へ"}
+          </button>
+        </div>}
         <div className="home-week" role="group" aria-label="表示する日">
           {week.map((day) => {
             const key = dateKey(day);
             return <button key={key} type="button" aria-pressed={key === selectedDate}
-              aria-label={fullDateFormat.format(day)} onClick={() => setChosenDate(key)}>
+              aria-label={fullDateFormat.format(day)} onClick={() => setChoice({ today, date: key })}>
               <span>{weekdays[day.getDay()]}</span><strong>{day.getDate()}</strong>
             </button>;
           })}
         </div>
         <div className="daily-schedule">
           {beforeCurrentMonth
-            ? !schedule.length && <p className="pane-message" role="status">この日の時間割は保存されていません</p>
+            ? !schedule.length && <div role="status"><EmptyState icon="calendar" title="この日の時間割は保存されていません" variant="rail" /></div>
             : <CollectionFeedback states={[{ ...dayState, loaded: dayKnown }]} onRetry={onRetry} hasContent={!!schedule.length} />}
           <DailyClasses schedule={schedule} changes={changes} courses={courses}
             selectedCode={selectedCode} onSelectCourse={onSelectCourse} />
           {!schedule.length && !changes.length && collectionReady({ ...dayState, loaded: dayKnown }) &&
-            <p className="pane-message">選択した日の授業はありません</p>}
+            <EmptyState icon="calendar" title="選択した日の授業はありません" variant="rail"
+              description={nextClass ? undefined : "日付を選ぶと、その日の時間割を確認できます。"}
+              action={nextClass && !outsideWeek(nextClass) && <button className="text-action" type="button"
+                onClick={() => setChoice(undefined)}>次の授業日へ（{fullDateFormat.format(dateFromKey(nextClass))}）</button>} />}
           {!!tentativeChanges.length && <div className="daily-tentative">
             <h2>今週（日付未確定）</h2>
             {tentativeChanges.map((item, index) => <p key={index}><strong>{item.type}</strong> {item.course}</p>)}
@@ -3721,7 +3749,7 @@ const Dashboard = memo(function Dashboard({
           <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
           <CommunicationList items={items} snapshotNotices={data.notices}
             onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
-          {!items.length && communicationStates.every(collectionReady) && <p className="pane-message">連絡はありません</p>}
+          {!items.length && communicationStates.every(collectionReady) && <EmptyState icon="mail-open" title="連絡はありません" variant="dashboard" />}
         </section> : <>
           <section className="next-actions" aria-labelledby="home-tasks-title">
             <div className="pane-heading home-pane-heading">
@@ -3730,9 +3758,9 @@ const Dashboard = memo(function Dashboard({
             </div>
             <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!previewTasks.length} />
             {previewTasks.map((task) => <CleTaskRow task={task} now={now} showCourse key={`${task.courseId}:${task.id}`} />)}
-            {!previewTasks.length && collectionReady(tasksState) && <p className="pane-message">
-              {cleData.tasks.length ? "提出済み・採点済みの課題は課題一覧で確認できます" : "課題はありません"}
-            </p>}
+            {!previewTasks.length && collectionReady(tasksState) && <EmptyState icon="check-circle" variant="dashboard"
+              title={cleData.tasks.length ? "提出が必要な課題はありません" : "課題はありません"}
+              description={cleData.tasks.length ? "提出済み・採点済みの課題は課題一覧で確認できます" : undefined} />}
           </section>
           <section aria-labelledby="home-communications-title">
             <div className="pane-heading home-pane-heading">
@@ -3743,7 +3771,7 @@ const Dashboard = memo(function Dashboard({
             <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
             <CommunicationList items={communicationPreview} snapshotNotices={data.notices}
               onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
-            {!items.length && communicationStates.every(collectionReady) && <p className="pane-message">連絡はありません</p>}
+            {!items.length && communicationStates.every(collectionReady) && <EmptyState icon="mail-open" title="連絡はありません" variant="dashboard" />}
           </section>
           {(surveys.length > 0 || !collectionReady(surveyState)) && <section aria-labelledby="home-surveys-title">
             <div className="pane-heading home-pane-heading"><h2 id="home-surveys-title">アンケート</h2></div>
@@ -3936,12 +3964,12 @@ function TasksPage({ tasks, state, onRetry, filters }: {
             })}
           </tbody>
         </table>
-        {!results.length && (noMatches || collectionReady(state)) && <div className="table-empty">
-          <h2>{noMatches ? "条件に一致する課題はありません" : "課題はありません"}</h2>
-          {noMatches && !collectionReady(state) && <p>取得済みの課題を検索しました。</p>}
-          {noMatches && <button className="desktop-outline-button" type="button"
-            onClick={reset}>条件をリセット</button>}
-        </div>}
+        {!results.length && (noMatches || collectionReady(state)) && <EmptyState
+          icon={noMatches ? "search" : "check-circle"} headingLevel={2}
+          title={noMatches ? "条件に一致する課題はありません" : "課題はありません"}
+          description={noMatches && !collectionReady(state) ? "取得済みの課題を検索しました。" : undefined}
+          action={noMatches && <button className="desktop-outline-button" type="button" onClick={reset}>条件をリセット</button>}
+        />}
       </div>
     </section>
   );
@@ -3995,7 +4023,7 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
         tabIndex={0} hidden={tab !== "categories"} className="grade-categories">
         <section className="grade-group-list" aria-labelledby="grade-group-title">
           <h2 id="grade-group-title">科目小区分</h2>
-          {!data.groups.length && <p className="pane-message">表示できる科目区分はありません</p>}
+          {!data.groups.length && <EmptyState icon="graduation-cap" title="表示できる科目区分はありません" variant="subtle" />}
           {data.groups.map((item) => (
             <button className="row-action grade-group-button" key={item.name}
               aria-pressed={item === group} aria-controls="grade-group-detail" type="button"
@@ -4014,7 +4042,7 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
             <div className="pane-heading grade-detail-heading">
               <h2>{group.name}</h2><span>修得 {group.courses.length}科目</span>
             </div>
-            {group.courses.length ? <GradeTable courses={group.courses} /> : <p className="pane-message">所属科目はありません</p>}
+            {group.courses.length ? <GradeTable courses={group.courses} /> : <EmptyState icon="graduation-cap" title="所属科目はありません" variant="subtle" />}
           </>}
         </div>
       </div>
@@ -4036,7 +4064,7 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
                 </table>
               </div>
               <GpaTrend points={gpaPoints} hasAmbiguousZero={hasAmbiguousZero} />
-        </div> : <p className="pane-message">学期 GPA はありません</p>}
+        </div> : <EmptyState icon="graduation-cap" title="学期 GPA はありません" variant="subtle" />}
       </div>
       <div role="tabpanel" id="grades-panel-history" aria-labelledby="grades-tab-history" tabIndex={0}
         hidden={tab !== "history"} className="grades-secondary-panel">
@@ -4098,7 +4126,7 @@ const GpaTrend = memo(function GpaTrend({ points, hasAmbiguousZero }: { points: 
           </g>;
         })}
       </svg>
-    </div> : <p className="gpa-trend-note">推移を表示できる値はありません。</p>}
+    </div> : <EmptyState icon="graduation-cap" title="推移を表示できる値はありません。" variant="subtle" />}
   </section>;
 });
 

@@ -60,7 +60,9 @@
   font-size: var(--fs-heading);
   white-space: nowrap;
 }
-.app-brand b { color: var(--accent-strong); }
+.app-brand strong { font-family: Georgia, "Yu Mincho", serif; font-weight: 700; }
+.app-brand b { color: var(--accent-strong); font-style: italic; font-weight: 700; }
+.schedule-week-label { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 0; font-size: var(--fs-label); }
 .app-nav { gap: 18px; }
 
 .app-nav button,
@@ -235,7 +237,11 @@
 }
 .text-action:hover { background: var(--bg-brand); }
 .pane-message { padding: 16px var(--pane-gutter); margin: 0; color: var(--text-muted); font-size: var(--fs-body); }
-.app-shell .collection-feedback { margin: 8px var(--pane-gutter); }
+.app-shell .collection-feedback { margin: 8px var(--pane-gutter); padding: 0; }
+.course-scroll-panel > .empty-state.subtle { padding-inline: var(--pane-gutter); }
+.startup { display: grid; place-content: center; min-height: 100vh; color: var(--text-muted); }
+.loading-placeholder.subtle .skeleton-list { gap: 12px; margin-top: 16px; }
+.loading-placeholder.subtle .skeleton-row:last-child { display: none; }
 
 .desktop-list-row,
 .desktop-notice-row {
@@ -530,8 +536,6 @@
 .task-title-link:is(a)::after { position: absolute; inset: 0; content: ""; }
 .task-title-link:is(a):focus-visible { outline: none; }
 .task-title-link:is(a):focus-visible::after { outline: 2px solid var(--accent); outline-offset: -3px; }
-.table-empty { padding: 48px var(--page-gutter); text-align: center; }
-.table-empty h2 { font-size: var(--fs-body); margin: 0 0 12px; }
 
 .app-shell .reference-page { max-width: none; gap: 0; }
 .app-shell .notice-list-section { padding: 0; }

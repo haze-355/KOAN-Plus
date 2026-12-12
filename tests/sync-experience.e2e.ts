@@ -9,7 +9,7 @@ async function setup(page: Page, options: {
   failGrades?: boolean; emptyGrades?: boolean; holdGrades?: boolean; mfaEnabled?: boolean;
   holdKoanAuth?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
   cleMessageWarning?: boolean; cleMessageRecovery?: boolean; cleTerminalLoop?: boolean;
-  sampleGradeCourse?: boolean;
+  sampleGradeCourse?: boolean; coldDashboard?: boolean;
 } = {}) {
   await page.addInitScript(({ keys, options, versions }) => {
     const now = new Date().toISOString();
@@ -30,6 +30,10 @@ async function setup(page: Page, options: {
         taskScopeVersion: 3, announcements: [], announcementsPendingCount: 0, warnings: [],
         messagesComplete: !options.cleMessageRecovery,
       }));
+      if (options.coldDashboard) {
+        localStorage.removeItem(keys.koan);
+        localStorage.removeItem(keys.cle);
+      }
       if (!options.emptyGrades) localStorage.setItem(keys.grades, JSON.stringify({
         creditsTotal: 42, cumulativeGpa: "3.25", termGpas: [], groups: [], courses: [], history: [], updatedAt: before(options.gradesAge),
       }));
@@ -682,4 +686,16 @@ test("explicit grade retry escapes an old failure backoff while automatic retrie
   await page.getByRole("button", { name: "更新", exact: true }).click();
   await expect.poll(() => gradesCredits(page)).toBe(48);
   expect(await calls(page, "koan-fetch")).toBe(4);
+});
+
+test("a cold dashboard shows loading feedback until the first sync completes", async ({ page }) => {
+  await setup(page, { coldDashboard: true, holdKoanAuth: true, mfaEnabled: false });
+  await page.goto("/");
+  await expect.poll(() => calls(page, "auth-ensure-koan")).toBe(1);
+  const panel = page.getByLabel("日別時間割");
+  await expect(panel.getByRole("status")).toContainText("時間割を確認しています");
+  await expect(panel.locator(".skeleton-list")).toBeVisible();
+  await expect(panel.getByText("選択した日の授業はありません")).toHaveCount(0);
+  await page.evaluate(() => (window as any).releaseKoanAuth());
+  await expect(panel.locator(".skeleton-list")).toHaveCount(0);
 });

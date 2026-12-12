@@ -1,3 +1,4 @@
+import { Startup } from "./AppBrand";
 import { Component, lazy, StrictMode, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
@@ -19,7 +20,7 @@ function Root() {
 
   if (!onboardingComplete) {
     return (
-      <Suspense>
+      <Suspense fallback={<Startup />}>
         <Onboarding onComplete={(shouldOpenSettings, unverified) => {
           const saved = saveOnboardingRecordResult();
           if (!saved.ok) return false;
