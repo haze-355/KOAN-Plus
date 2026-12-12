@@ -58,6 +58,7 @@ async function crawl(page: Page, scenario: Scenario) {
     const result = await koan.refreshSnapshot(previous);
     return {
       requestCount: requests.length,
+      requestedNoticeBody: requests.some(url => new URL(url).pathname.endsWith("/load-notice")),
       lastPage: new URL(requests[requests.length - 1]).searchParams.get("page"),
       count: result.notices.length,
       complete: result.snapshotComplete,
@@ -79,9 +80,15 @@ test("a terminal page at the traversal cap still completes the snapshot", async 
   expect(await crawl(page, "terminal")).toMatchObject({ requestCount: 101, count: 100, complete: true, failed: false, warnings: [] });
 });
 
+test("snapshot sync does not open notice bodies that would mark notices as read", async ({ page }) => {
+  const result = await crawl(page, "genre-error");
+  expect(result.count).toBeGreaterThan(0);
+  expect(result.requestedNoticeBody).toBe(false);
+});
+
 test("cyclic pagination remains bounded and keeps the fetched notice", async ({ page }) => {
   const result = await crawl(page, "cycle");
-  expect(result).toMatchObject({ requestCount: 3, count: 1, complete: false, failed: true });
+  expect(result).toMatchObject({ requestCount: 2, count: 1, complete: false, failed: true });
   expect(result.warnings.join()).toContain("循環");
 });
 
@@ -128,4 +135,52 @@ test("an incomplete four-month schedule does not submit an unused fifth page", a
   expect(result.methods).toEqual(["GET", "POST", "POST", "POST"]);
   expect(result.schedule[0].title).toBe("保存済み合成科目");
   expect(result.warnings.join()).toContain("8週間先まで取得できませんでした");
+});
+
+test("bulletin checkpoints survive a reload and resume with fewer requests than replaying the prefix", async ({ page }) => {
+  await fixturePage(page);
+  const read = () => page.evaluate(async () => {
+    const modulePath = "/src/koan.ts";
+    const koan = await import(modulePath);
+    const key = "koan-plus-cache-v3";
+    const stamp = new Date().toISOString();
+    const previous = JSON.parse(localStorage.getItem(key) || "null") || {
+      schedule: [], courses: [], changes: [], surveys: [], notices: [],
+      lightUpdatedAt: null, snapshotUpdatedAt: null, snapshotComplete: false,
+      snapshotGenreSyncAt: Object.fromEntries(koan.GENRES.slice(1).map((name: string) => [name, stamp])),
+      snapshotGenreVersions: Object.fromEntries(koan.GENRES.slice(1).map((name: string) => [name, 2])),
+    };
+    let now = Math.max(Date.now(), Number(localStorage.getItem("koan-plus-snapshot-attempt-v1") || 0) + 600_001);
+    Date.now = () => now;
+    const realTimeout = window.setTimeout.bind(window);
+    window.setTimeout = ((callback: TimerHandler, milliseconds?: number, ...args: unknown[]) => {
+      if (milliseconds === 750) now += 750;
+      return realTimeout(callback, milliseconds === 750 ? 0 : milliseconds, ...args);
+    }) as typeof window.setTimeout;
+    const origin = "https://koan.osaka-u.ac.jp/campusweb/";
+    const requests: number[] = [];
+    window.fetch = (async raw => {
+      const url = new URL(String(raw));
+      if (url.origin !== "https://koan.osaka-u.ac.jp") throw new Error("unexpected synthetic origin");
+      const index = Number(url.searchParams.get("page") || 0);
+      requests.push(index);
+      const root = koan.GENRES.map((name: string, genre: number) => '<a href="' + origin + 'synthetic-crawl?genre=' + genre + '&page=1">' + name + '</a>').join("");
+      const text = !index ? root : '<table><tr><th>ジャンル</th><th>表題</th><th>重要度</th><th>掲示期間</th></tr><tr><td>授業</td><td><a href="' + origin + 'synthetic-notice?keijitype=fixture&genrecd=synthetic&seqNo=' + index + '">合成掲示</a></td><td></td><td>合成期間</td></tr></table>' +
+        (index < 14 ? '<a href="' + origin + 'synthetic-crawl?genre=0&page=' + (index + 1) + '">次へ &gt;&gt;</a>' : "");
+      return { ok: true, status: 200, url: url.href, text: async () => text } as Response;
+    }) as typeof window.fetch;
+    const checkpoints: number[] = [];
+    const result = await koan.refreshSnapshot(previous, undefined, (value: { notices: unknown[] }) => checkpoints.push(value.notices.length));
+    const saved = JSON.parse(localStorage.getItem(key)!);
+    return { requests, checkpoints, count: saved.notices.length, complete: result.snapshotComplete,
+      nextPage: saved.snapshotGenres[koan.GENRES[0]].cursor?.nextPage };
+  });
+  const first = await read();
+  expect(first).toMatchObject({ count: 12, complete: false, nextPage: 13 });
+  expect(first.requests).toHaveLength(13);
+  expect(first.checkpoints).toContain(1);
+  await page.reload();
+  const second = await read();
+  expect(second).toMatchObject({ count: 14, complete: true });
+  expect(second.requests).toEqual([0, 1, 12, 13, 14]);
 });

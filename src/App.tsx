@@ -1,3 +1,4 @@
+import { isAuthenticationError } from "./request-error";
 import {
   useEffect,
   useMemo,
@@ -29,16 +30,18 @@ import {
   getLightRetryAt,
   getGradesRetryAt,
   isKoanCacheFresh,
-  mergeNotices,
   noticeKey,
   refreshGrades,
   refreshLight,
   refreshSnapshot,
   resolveNoticeUrl,
+  visibleKoanData,
+  mergeKoanLightUpdate,
 } from "./koan";
 import {
   CLE_MESSAGES_URL,
   EMPTY_CLE_DATA,
+  visibleCleData,
   type CleData,
   type CleCourse,
   type CleTask,
@@ -76,6 +79,7 @@ import {
   deleteMfaSettings,
   ensureCleLogin,
   ensureKoanLogin,
+  reconnectAfterMfa,
   academicLinkUrl,
   isFirefoxDataConsentEnv,
   loadAuthSettings,
@@ -93,7 +97,7 @@ import { useEscapeKey } from "./useEscapeKey";
 import { activityDateLabel, isRecentActivity } from "./activity";
 import { groupDeadlineActions, isUniversityImportant, noticeAttentionReason, upcomingChanges } from "./dashboard";
 import { needsMessageRecoveryUpgrade } from "./cle";
-import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
+import { cleCacheIssue, cleCollectionIssue, cleTaskDisplayStatus as taskDisplayStatus } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, homeCommunicationGroups, type CommunicationItem } from "./communications";
 import {
@@ -406,13 +410,15 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     saveTheme(theme);
   }, [theme]);
 
-  const [data, setData] = useState<KoanData>(loadInitialKoanData);
-  const dataRef = useRef(data);
-  dataRef.current = data;
+  const [storedData, setData] = useState<KoanData>(loadInitialKoanData);
+  const data = useMemo(() => visibleKoanData(storedData), [storedData]);
+  const dataRef = useRef(storedData);
+  dataRef.current = storedData;
   const [loading, setLoading] = useState(false);
-  const [cleData, setCleData] = useState<CleData>(loadInitialCleData);
-  const cleDataRef = useRef(cleData);
-  cleDataRef.current = cleData;
+  const [storedCleData, setCleData] = useState<CleData>(loadInitialCleData);
+  const cleData = useMemo(() => visibleCleData(storedCleData), [storedCleData]);
+  const cleDataRef = useRef(storedCleData);
+  cleDataRef.current = storedCleData;
   const [cleLoading, setCleLoading] = useState(false);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [snapshotStatus, setSnapshotStatus] = useState("");
@@ -438,9 +444,10 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     return () => document.removeEventListener("pointerdown", closeOutside);
   }, []);
   const [selectedCourseCode, setSelectedCourseCode] = useState("");
-  const [gradesData, setGradesData] = useState<GradeData | null>(loadInitialGradesData);
-  const gradesDataRef = useRef(gradesData);
-  gradesDataRef.current = gradesData;
+  const [storedGradesData, setGradesData] = useState<GradeData | null>(loadInitialGradesData);
+  const gradesData = storedGradesData?.ownerHash && data.ownerHash && storedGradesData.ownerHash !== data.ownerHash ? null : storedGradesData;
+  const gradesDataRef = useRef(storedGradesData);
+  gradesDataRef.current = storedGradesData;
   const requestedSyncs = useRef(new Set<SyncTarget>());
   const [syncFeedback, setSyncFeedback] = useState<Partial<Record<SyncTarget, string>>>({});
   const [activeSync, setActiveSync] = useState<SyncTarget | null>(null);
@@ -511,7 +518,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       const data = dataRef.current;
       if (isKoanCacheFresh(data, refreshRecent)) {
         setStatus(`キャッシュ表示中 / 更新 ${fmtTime(data.lightUpdatedAt)}`);
-        return data;
+        return visibleKoanData(data);
       }
       const auth = await ensureKoanLogin();
       if (auth.loginStarted) setStatus("自動ログイン完了 / データを取得しています");
@@ -524,11 +531,11 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
           if (value) setStatus(value);
         },
       });
-      const next = { ...dataRef.current, ...result };
+      const next = mergeKoanLightUpdate(dataRef.current, result, data);
       const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
       dataRef.current = next;
       setData(next);
-      const refreshedData = next;
+      const refreshedData = visibleKoanData(next);
       setStatus(
         [
           result.warnings?.length
@@ -580,7 +587,7 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/別の画面|1分後|待機中|再試行できます/.test(message)) throw error;
-        if (!/\((?:401|403)\)|ログイン|認証|セッション/i.test(message)) throw error;
+        if (!isAuthenticationError(error)) throw error;
         setCleStatus("セッションを再認証しています");
         const refreshedAuth = await refreshCleLogin();
         next = await refreshCle(cleData, refreshedAuth.tabId, (value) => {
@@ -818,25 +825,28 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
     try {
       setProgress("KOANログイン状態を確認中");
       await ensureKoanLogin();
-      const snapshot = await refreshSnapshot(dataRef.current, setProgress);
+      const snapshot = await refreshSnapshot(dataRef.current, setProgress, (checkpoint) => {
+        const next = { ...dataRef.current, ...checkpoint };
+        dataRef.current = next;
+        setData(next);
+      });
       const current = dataRef.current;
       const next = {
         ...current,
         ...snapshot,
-        notices: mergeNotices([...snapshot.notices, ...current.notices]),
       };
       const writeFailure = recordCacheWrite(KOAN_CACHE_KEY, saveCache(next));
       dataRef.current = next;
       setData(next);
       setSnapshotStatus(
         [
-          snapshot.snapshotComplete === false
+          visibleKoanData(next).snapshotComplete === false
             ? `一部未取得です: ${snapshot.warnings?.join(" / ") || "次回の同期で続きを取得します"}`
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
       );
-      return snapshot.snapshotComplete !== false;
+      return visibleKoanData(next).snapshotComplete !== false;
     } catch (error) {
       setSnapshotStatus(error instanceof Error ? error.message : String(error));
       return false;
@@ -931,9 +941,11 @@ function App({ initialView = "dashboard" }: { initialView?: AppView }) {
 
   const syncIsDue = (target: SyncTarget, manual: boolean) => {
     if (target === "dashboard") return !isKoanCacheFresh(dataRef.current, manual) || !isCleCacheFresh(cleDataRef.current, manual);
-    if (target === "grades") return !isSyncFresh(gradesDataRef.current?.updatedAt, manual ? MANUAL_REFRESH_TTL_MS : GRADES_REFRESH_TTL_MS);
-    return dataRef.current.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
-      dataRef.current.snapshotComplete === false || !isSyncFresh(dataRef.current.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
+    const current = visibleKoanData(dataRef.current);
+    if (target === "grades") return Boolean(current.ownerHash && gradesDataRef.current?.ownerHash && current.ownerHash !== gradesDataRef.current.ownerHash) ||
+      !isSyncFresh(gradesDataRef.current?.updatedAt, manual ? MANUAL_REFRESH_TTL_MS : GRADES_REFRESH_TTL_MS);
+    return current.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
+      current.snapshotComplete === false || !isSyncFresh(current.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
   };
 
   const requestSync = async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
@@ -1720,6 +1732,9 @@ function Settings({
               if (result?.status === "saved" && secrets?.totpSecret) {
                 setStatus("二段階認証の登録を保存しました。今後はこの端末で6桁コードを生成できます。");
                 setMfaWizardStep("qr");
+                void reconnectAfterMfa().catch((e: Error) => {
+                  setStatus(`二段階認証の登録は保存しました。ログイン状態の確認を完了できませんでした: ${e.message}`);
+                });
                 return;
               }
               setMfaWizardStep("consent");
@@ -2648,18 +2663,10 @@ function taskLabel(task: CleTask) {
       ? `${task.score}/${task.possibleScore}`
       : `${task.score}点`;
   }
-  if (["提出済み", "採点済み", "期限切れ"].includes(status)) {
+  if (["提出済み", "採点済み", "期限切れ", "状態不明"].includes(status)) {
     return status;
   }
   return dueLabel(task.dueAt);
-}
-
-function taskDisplayStatus(task: CleTask): CleTask["status"] {
-  if (["提出済み", "採点済み"].includes(task.status)) return task.status;
-  if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() < Date.now())) {
-    return "期限切れ";
-  }
-  return task.status;
 }
 
 function taskDueDescription(task: CleTask) {
@@ -2676,7 +2683,7 @@ function compareTaskDueAt(left: CleTask, right: CleTask) {
 function taskTone(task: CleTask) {
   const status = taskDisplayStatus(task);
   if (["提出済み", "採点済み"].includes(status)) return "done";
-  if (status === "期限切れ") return "attention";
+  if (status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() < Date.now())) return "attention";
   return "neutral";
 }
 

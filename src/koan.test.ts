@@ -313,7 +313,7 @@ describe("best-effort coordination storage", () => {
       },
     });
 
-    await expect(refreshGrades(undefined, 1)).rejects.toThrow("grades fixture network");
+    await expect(refreshGrades(undefined, 1)).rejects.toMatchObject({ kind: "network" });
   });
 
   it("does not turn notice URL lookup network failure into a storage failure", async () => {

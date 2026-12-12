@@ -21,37 +21,13 @@
     }
   };
 
-  const proceedMfaRegistration = (proceedBtn) => {
-    let transitionObserved = false;
-    const firefoxDataConsent = isFirefoxDataConsentEnv();
-    const markTransition = () => {
-      transitionObserved = true;
-    };
-    const form = proceedBtn.form || proceedBtn.closest("form");
-    form?.addEventListener("submit", markTransition, { once: true });
-    window.addEventListener("pagehide", markTransition, { once: true });
-
-    chrome.runtime.sendMessage({ type: "auth-mfa-click-proceed" }).then((response) => {
-      if (firefoxDataConsent) return; // All Firefox submissions go through the permission-checked background.
-      if ((!response?.ok || !response.started) && !transitionObserved) {
-        proceedBtn.click();
+  const proceedMfaRegistration = () => {
+    // A missing acknowledgement does not prove that navigation was not sent.
+    chrome.runtime.sendMessage({ type: "auth-mfa-click-proceed" }).then(response => {
+      if (response?.ok && response.started === false) {
+        return chrome.runtime.sendMessage({ type: "auth-mfa-click-proceed", forceFallback: true });
       }
-    }).catch(() => {
-      if (!firefoxDataConsent && !transitionObserved) proceedBtn.click();
-    });
-
-    window.setTimeout(() => {
-      if (transitionObserved || !document.contains(proceedBtn)) return;
-      if (!firefoxDataConsent) proceedBtn.click();
-    }, 500);
-
-    window.setTimeout(() => {
-      if (transitionObserved || !document.contains(proceedBtn)) return;
-      chrome.runtime.sendMessage({
-        type: "auth-mfa-click-proceed",
-        forceFallback: true,
-      }).catch(() => {});
-    }, 1200);
+    }).catch(() => {});
   };
 
   const credentialsMatch = (idInput, passwordInput, credentials) => {
@@ -62,81 +38,60 @@
     return idMatches && passwordMatches;
   };
 
-  const submitIdpLogin = (loginSubmit) => {
-    const form = loginSubmit.form || loginSubmit.closest("form");
-    let submissionObserved = false;
-    let permissionBlocked = false;
-    // Chromeの既存fallbackは維持する一方、Firefoxではbackgroundの同意確認を迂回する直接送信を許可しない。
-    const firefoxDataConsent = isFirefoxDataConsentEnv();
-    const markSubmitted = () => {
-      submissionObserved = true;
+  const submitIdpLogin = () => {
+    chrome.runtime.sendMessage({ type: "auth-submit-idp" }).catch(() => {});
+  };
+
+  let totpOperation = 0;
+  window.addEventListener("pagehide", () => { totpOperation++; });
+  const waitUntil = (until) => new Promise(resolve => {
+    // Long server waits may exceed the browser timer's signed 32-bit range.
+    window.setTimeout(resolve, Math.min(60_000, Math.max(0, until - Date.now())));
+  });
+
+  const useTotp = async (request, input, fill, submit) => {
+    const operation = ++totpOperation, documentToken = crypto.randomUUID();
+    const current = () => operation === totpOperation && document.contains(input);
+    let response, retryOf, refreshes = 0;
+    const fresh = () => response && Date.now() >= response.validFrom && Date.now() < response.validUntil;
+    const notify = type => chrome.runtime.sendMessage({ type, documentToken,
+      attemptId: response.attemptId, transactionId: response.transactionId });
+    const permitted = async () => {
+      if (!current() || !fresh()) return false;
+      const result = await notify("auth-totp-check");
+      return current() && fresh() && result?.ok && result.attemptId === response.attemptId && result.allowed;
     };
-    form?.addEventListener("submit", markSubmitted, { once: true });
-    window.addEventListener("pagehide", markSubmitted, { once: true });
-
-    chrome.runtime.sendMessage({ type: "auth-submit-idp" }).then((submitResponse) => {
-      if (submitResponse?.permissionRequired) {
-        permissionBlocked = true;
+    const click = button => {
+      if (!current() || !fresh() || input.value !== response.code || !(button instanceof HTMLElement) || !document.contains(button)) return false;
+      button.click();
+      return true;
+    };
+    try {
+      while (current() && !input.value) {
+        response ??= await request({ documentToken, retryOf });
+        if (!current() || input.value || !response?.ok) return;
+        if (!response.code) {
+          if (!Number.isFinite(response.retryAt) || response.retryAt <= 0) return;
+          await waitUntil(response.retryAt); response = undefined; continue;
+        }
+        if (!response.attemptId || !Number.isFinite(response.validFrom) || !Number.isFinite(response.validUntil)) return;
+        if (!fresh()) {
+          if (refreshes === 1) return;
+          const result = await notify("auth-totp-unused");
+          if (!current() || !result?.ok || !result.released || result.attemptId !== response.attemptId) return;
+          refreshes++; retryOf = response.attemptId; response = undefined; continue;
+        }
+        const check = await notify("auth-totp-check");
+        if (!current() || input.value || !check?.ok || check.attemptId !== response.attemptId) return;
+        if (check.retryAt > Date.now()) { await waitUntil(check.retryAt); continue; }
+        if (!fresh()) continue;
+        if (!check.allowed) return;
+        // From this point even a thrown input event or a lost reply is not a safe retry.
+        fill(response);
+        if (response.autoSubmit && await permitted() && fresh() && input.value === response.code) await submit(response, permitted, click);
         return;
       }
-      if (!submitResponse?.ok) {
-        if (firefoxDataConsent) {
-          permissionBlocked = true;
-          return;
-        }
-        if (!submissionObserved) loginSubmit.click();
-        return;
-      }
-      if (!submitResponse.started && !submissionObserved) {
-        loginSubmit.click();
-      }
-    }).catch(() => {
-      if (firefoxDataConsent) {
-        permissionBlocked = true;
-        return;
-      }
-      if (!submissionObserved) loginSubmit.click();
-    });
-
-    window.setTimeout(() => {
-      if (permissionBlocked || submissionObserved || !document.contains(loginSubmit)) return;
-      if (!firefoxDataConsent) {
-        loginSubmit.click();
-      }
-    }, 500);
-
-    window.setTimeout(() => {
-      if (permissionBlocked || submissionObserved ||
-          !document.contains(loginSubmit) ||
-          !(form instanceof HTMLFormElement)) return;
-      if (!firefoxDataConsent) {
-        if (typeof form.requestSubmit === "function") {
-          form.requestSubmit(loginSubmit);
-        } else {
-          loginSubmit.click();
-        }
-        return;
-      }
-      chrome.runtime.sendMessage({ type: "auth-submit-idp" }).then((response) => {
-        if (response?.permissionRequired) {
-          permissionBlocked = true;
-          return;
-        }
-        if (!response?.ok) {
-          permissionBlocked = true;
-          return;
-        }
-        if (!response.started && !submissionObserved) {
-          if (typeof form.requestSubmit === "function") {
-            form.requestSubmit(loginSubmit);
-          } else {
-            loginSubmit.click();
-          }
-        }
-      }).catch(() => {
-        permissionBlocked = true;
-      });
-    }, 1200);
+    } catch { /* An unknown result never authorizes another automatic send. */ }
   };
 
   const findOtpInput = () => {
@@ -180,6 +135,12 @@
     });
   };
 
+  const pageFailure = globalThis.KoanPlusResponsePolicy?.pageFailure(document.documentElement?.outerHTML || "", location.href);
+  if (pageFailure && pageFailure.kind !== "authentication") {
+    chrome.runtime.sendMessage({ type: "auth-report-failure", kind: pageFailure.kind }).catch(() => {});
+    return;
+  }
+
   if (location.origin === CLE_ORIGIN) {
     const samlButton = document.getElementById("loginsaml");
     if (samlButton instanceof HTMLElement &&
@@ -202,7 +163,7 @@
         if (!credentialsMatch(cleIdInput, clePasswordInput, response.credentials)) return;
         if (!cleIdInput.value) setValue(cleIdInput, response.credentials.id);
         if (!clePasswordInput.value) setValue(clePasswordInput, response.credentials.password);
-        if (response.autoSubmit) cleLoginSubmit.click();
+        if (response.autoSubmit) chrome.runtime.sendMessage({ type: "auth-submit-cle" }).catch(() => {});
       });
       return;
     }
@@ -225,17 +186,18 @@
   }
 
   const pageText = `${document.title} ${document.body.textContent || ""}`;
-  if (/認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) {
+  const registrationPage = location.origin === "https://auth-mfa.auth.osaka-u.ac.jp"
+    && new URL(location.href).pathname === "/AttributeRegistSite/MfaInfoServlet";
+  if (!registrationPage && /認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) {
     const otpInput = findOtpInput();
     if (otpInput instanceof HTMLInputElement && !otpInput.value) {
-      chrome.runtime.sendMessage({ type: "auth-totp" }).then((response) => {
-        if (!response?.ok || !response.code || otpInput.value) return;
+      void useTotp(values => chrome.runtime.sendMessage({ type: "auth-totp", ...values }), otpInput, response => {
         setValue(otpInput, response.code);
         const remember = findRememberOtpCheckbox();
         if (remember instanceof HTMLInputElement && !remember.checked) remember.click();
 
-        const submit = findOtpSubmitButton();
-        if (response.autoSubmit && submit instanceof HTMLElement) submit.click();
+      }, (_response, _permitted, click) => {
+        click(findOtpSubmitButton());
       });
     }
   }
@@ -327,14 +289,17 @@
         };
         const cancelCode = generateRandomCode();
 
-        chrome.runtime.sendMessage({
-          type: "auth-mfa-pending-save",
-          secret,
-          temporaryCancelCode: cancelCode,
-        }).then((saveRes) => {
-          if (!saveRes?.ok || !saveRes.code || !saveRes.transactionId) return;
-
-          const totpInput = document.querySelector('input[name="totpCode"]');
+        const totpInput = document.querySelector('input[name="totpCode"]');
+        if (!(totpInput instanceof HTMLInputElement) || totpInput.value) return;
+        let transactionId;
+        const request = async values => {
+          const result = await chrome.runtime.sendMessage(transactionId
+            ? { type: "auth-mfa-totp", transactionId, ...values }
+            : { type: "auth-mfa-pending-save", secret, temporaryCancelCode: cancelCode, ...values });
+          transactionId ||= result?.transactionId;
+          return { ...result, transactionId };
+        };
+        void useTotp(request, totpInput, saveRes => {
           const cancelInput = document.querySelector('input[name="temporaryCancelCode"]');
           const cancelConfirmInput = document.querySelector('input[name="temporaryCancelCodeConfirm"]');
 
@@ -343,7 +308,7 @@
           if (cancelConfirmInput) setValue(cancelConfirmInput, cancelCode);
 
           showMfaNotification(cancelCode);
-
+        }, async (saveRes, permitted, click) => {
           const confirmBtn = [...document.querySelectorAll('input[type="button"], button')].find((btn) =>
             btn.value?.includes("確認") || btn.textContent?.includes("確認")
           );
@@ -351,18 +316,14 @@
             document.querySelector('input[type="button"][value*="登録"]');
 
           if (isAutoCollect) {
-            if (confirmBtn instanceof HTMLElement) confirmBtn.click();
+            if (!click(confirmBtn)) return;
             if (registerBtn instanceof HTMLElement) {
               sessionStorage.setItem(MFA_PENDING_TRANSACTION_KEY, saveRes.transactionId);
-              setTimeout(() => {
-                if (!isFirefoxDataConsentEnv()) {
-                  registerBtn.click();
-                  return;
-                }
-                // Consent or the registration flow may have been cancelled during the delay.
-                chrome.runtime.sendMessage({ type: "auth-mfa-check-auto-tab" }).then((state) => {
-                  if (state?.ok && state.isAutoCollect) registerBtn.click();
-                }).catch(() => {});
+              window.setTimeout(() => {
+                void (async () => {
+                  const state = await chrome.runtime.sendMessage({ type: "auth-mfa-check-auto-tab" });
+                  if (state?.ok && state.isAutoCollect && await permitted()) click(registerBtn);
+                })().catch(() => {});
               }, 1200);
             }
           } else if (registerBtn) {

@@ -422,6 +422,32 @@ test("notice filters prioritize importance and keep search controls concise", as
   await expect(page.locator(".notice-row")).toHaveCount(2);
 });
 
+test("unknown assignment evidence stays unfinished and legacy grades remain visible", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.route("**/*", (route) => new URL(route.request().url()).hostname === "127.0.0.1"
+    ? route.continue() : route.abort());
+  const value = courseOverviewFixture();
+  const dueAt = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  Object.assign(value.cle, { tasks: [
+    { id: "unknown", courseId: "cle-0", courseName: "基礎神経科学", title: "確認が必要な合成課題", dueAt, status: "状態不明", statusSource: "unknown" },
+    { id: "legacy", courseId: "cle-0", courseName: "基礎神経科学", title: "保存済みの合成成績", dueAt, status: "採点済み", score: 18, possibleScore: 20 },
+  ] });
+  await seed(page, value);
+  await page.goto("/");
+  await page.getByRole("button", { name: "授業", exact: true }).click();
+  await page.getByRole("button", { name: /基礎神経科学/ }).first().click();
+  const detail = page.locator(".course-detail");
+  await detail.getByText("期限切れ 1件", { exact: true }).click();
+  const unknown = detail.getByRole("link", { name: /確認が必要な合成課題/ });
+  await expect(unknown).toBeVisible();
+  await expect(unknown.locator(".course-status-label")).toHaveText("状態不明");
+  await expect(unknown.locator(".course-status-label")).toHaveClass(/attention/);
+  await expect(unknown.locator("small")).toContainText("状態不明");
+  await expect(detail.getByRole("link", { name: /保存済みの合成成績/ })).not.toBeVisible();
+  await detail.getByText("提出済み・採点済み 1件", { exact: true }).click();
+  await expect(detail.getByRole("link", { name: /保存済みの合成成績/ })).toContainText("18/20");
+});
+
 function courseOverviewFixture() {
   const value = fixture();
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo" }).format(new Date());

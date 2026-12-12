@@ -1,3 +1,7 @@
+if (typeof importScripts === "function") importScripts("response-policy.js");
+const responsePolicy = globalThis.KoanPlusResponsePolicy;
+const requestState = responsePolicy.createRequestState(chrome.storage?.local);
+
 chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({ url: chrome.runtime.getURL("index.html") });
 });
@@ -23,6 +27,7 @@ const EXTENSION_ONLY_AUTH_TYPES = new Set([
   "auth-get-secrets",
   "auth-focus-pending-mfa",
   "auth-mfa-registration-result",
+  "auth-mfa-reconnect",
   "auth-mfa-cancel-auto-tab",
   "auth-delete",
   "auth-delete-mfa",
@@ -50,6 +55,7 @@ const DASHBOARD_REFRESH_ATTEMPT_KEY = "dashboardRefreshAttempt";
 const autoCollectTabIds = new Set();
 let startupRefreshClaimTask = Promise.resolve();
 let dashboardRefreshClaimTask = Promise.resolve();
+let authUpdateTask = Promise.resolve();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   // Reload the session-backed set first. The worker may have restarted since
@@ -308,6 +314,85 @@ async function readAuthSettings(record) {
 
 let koanProbeTask;
 
+async function authGeneration(record) {
+  const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(record?.payload || null)));
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function totpDocument(message, sender) {
+  if (!Number.isInteger(sender.tab?.id) || typeof message.documentToken !== "string" || !message.documentToken || message.documentToken.length > 100) {
+    throw responsePolicy.failure("submission");
+  }
+  return sender.documentId || message.documentToken;
+}
+
+async function totpScope(message, sender, record) {
+  if (message.transactionId) {
+    if (!isMfaRegistrationSender(sender)) throw responsePolicy.failure("permission", 403);
+    const pending = await readPendingMfa();
+    if (!pending || pending.transactionId !== message.transactionId || pending.tabId !== sender.tab?.id) throw responsePolicy.failure("submission");
+    return { secret: pending.secret, generation: `registration:${pending.transactionId}`, registration: true, sourceGeneration: await authGeneration(record) };
+  }
+  if (!isMfaSender(sender) && !isIdpSender(sender)) throw responsePolicy.failure("permission", 403);
+  if (!record?.enabled || !record.mfaEnabled) throw responsePolicy.failure("submission");
+  const credentials = await decryptCredentials(record);
+  if (!credentials.mfaConsent || !credentials.totpSecret) throw responsePolicy.failure("submission");
+  return { secret: credentials.totpSecret, generation: await authGeneration(record), registration: false };
+}
+
+async function issueTotp(scope, message, sender) {
+  const reservation = await requestState.reserveTotp(scope.generation, sender.tab?.id, totpDocument(message, sender),
+    crypto.randomUUID(), scope.registration, message.retryOf, scope.sourceGeneration);
+  if (!reservation.attemptId) return { ok: true, ...reservation };
+  const { issuedAt, ...validity } = reservation;
+  return { ok: true, ...validity, code: await generateTotp(scope.secret, issuedAt), autoSubmit: true };
+}
+
+async function reconnectAfterMfa(record, sender) {
+  if (!record?.enabled || !record.mfaEnabled) return { ok: true };
+  await requireAuthenticationInfoPermission();
+  const credentials = await decryptCredentials(record);
+  if (!credentials.id || !credentials.password) return { ok: true };
+  const generation = await authGeneration(record);
+  // Inspect both existing sessions before starting either missing login.
+  const [koan, cle] = await Promise.all([probeKoanLogin(), findReadyCleTab()]);
+  for (const [ready, login] of [[Boolean(cle?.id), ensureCleLogin], [koan.ok, ensureKoanLogin]]) {
+    if (ready) continue;
+    if (await authGeneration(await readAuthRecord()) !== generation) return { ok: true };
+    await login(record, sender);
+  }
+  return { ok: true };
+}
+
+async function reserveAuthentication(record, sender, field) {
+  if (!Number.isInteger(sender.tab?.id)) throw responsePolicy.failure("submission");
+  await requestState.check("koan");
+  await requestState.check("cle");
+  const token = crypto.randomUUID();
+  await requestState.reserve(await authGeneration(record), sender.tab.id, field, token);
+  return token;
+}
+
+async function confirmAuthentication(record, tabId, service, token) {
+  if (!Number.isInteger(tabId)) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  try {
+    const origin = new URL(tab?.url).origin;
+    if (origin === (service === "koan" ? new URL(KOAN_PORTAL_URL).origin : CLE_ORIGIN)) {
+      await requestState.confirm(await authGeneration(record), tabId, token);
+    }
+  } catch (error) {
+    if (error?.kind) throw error;
+  }
+}
+
+async function checkAuthenticationOutcome(record, rejectionOnly = false) {
+  const pending = await requestState.pending();
+  if (!pending || pending.generation !== await authGeneration(record)) return;
+  if (pending.field === "rejected") throw responsePolicy.failure("credentials");
+  if (!rejectionOnly) throw responsePolicy.failure("submission");
+}
+
 // Share only an active request. A later check must still observe session expiry
 // immediately instead of reusing a cached authentication decision.
 function probeKoanLogin() {
@@ -320,6 +405,8 @@ function probeKoanLogin() {
 }
 
 async function probeKoanLoginOnce() {
+  await requestState.check("koan");
+  const submission = await requestState.pending();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
@@ -328,13 +415,23 @@ async function probeKoanLoginOnce() {
       redirect: "follow",
       signal: controller.signal,
     });
+    const until = responsePolicy.retryAt(response.headers?.get("retry-after"));
+    await requestState.observe("koan", until);
+    const httpError = responsePolicy.httpFailure(response.status, until);
+    if (httpError?.kind === "authentication") return { ok: false, text: "", url: KOAN_PORTAL_URL };
+    if (httpError) throw httpError;
     const text = await response.text();
+    const pageError = responsePolicy.pageFailure(text, response.url);
+    if (pageError?.kind === "authentication") return { ok: false, text: "", url: KOAN_PORTAL_URL };
+    if (pageError) throw pageError;
     const ok = response.ok &&
       new URL(response.url).origin === "https://koan.osaka-u.ac.jp" &&
       /id=["']portal-body["']/.test(text);
-    return { ok, text: ok ? text : "", url: response.url };
-  } catch {
-    return { ok: false, text: "", url: KOAN_PORTAL_URL };
+    if (!ok) throw responsePolicy.failure("structure");
+    if (submission) await confirmAuthentication(await readAuthRecord(), submission.tabId, "koan", submission.token);
+    return { ok: true, text, url: response.url };
+  } catch (error) {
+    throw error?.kind ? error : responsePolicy.failure("network");
   } finally {
     clearTimeout(timeout);
   }
@@ -667,6 +764,7 @@ function sanitizeDownloadPath(value) {
 }
 
 async function startCleDownload(rawUrl, rawFileName) {
+  await requestState.check("cle");
   const url = new URL(rawUrl);
   if (url.origin !== CLE_ORIGIN) {
     throw new Error("CLE以外からのダウンロードは許可されていません。");
@@ -878,16 +976,17 @@ async function ensureKoanLogin(record, sender, requireTab = false) {
     };
   }
   if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
+  await requestState.check("koan");
   if (koanLoginTask) {
     const result = await koanLoginTask;
     if (!requireTab || result.tabId) return result;
     const tab = await ensureKoanTab(false);
     return { ...result, tabId: tab.id };
   }
-
   koanLoginTask = (async () => {
     let tab;
     try {
+      await checkAuthenticationOutcome(record);
       const opened = await openLoginTab(KOAN_PORTAL_URL, record, sender);
       const manual = opened.manual;
       tab = opened.tab;
@@ -928,7 +1027,9 @@ async function ensureKoanLogin(record, sender, requireTab = false) {
             tabId: requireTab ? tab.id : undefined,
           };
         }
+        await checkAuthenticationOutcome(record, true);
       }
+      await checkAuthenticationOutcome(record);
       throw new Error(manual
         ? "認証が完了していません。開いた認証画面でログインしてください。"
         : "KOANの自動ログインが完了しませんでした。開いた認証画面を確認してから、もう一度更新してください。");
@@ -953,6 +1054,8 @@ function cleApiReady(tabId) {
 }
 
 async function cleApiReadyOnce(tabId) {
+  await requestState.check("cle");
+  const submission = await requestState.pending();
   try {
     const [execution] = await withTimeout(chrome.scripting.executeScript({
       target: { tabId },
@@ -966,22 +1069,44 @@ async function cleApiReadyOnce(tabId) {
             redirect: "follow",
             signal: controller.signal,
           });
+          const retryAfter = response.headers.get("retry-after") || "";
+          const waitUntil = /^\d+$/.test(retryAfter.trim()) ? Date.now() + Number(retryAfter) * 1000 : Date.parse(retryAfter);
+          if (!response.ok || waitUntil > Date.now()) {
+            controller.abort();
+            return { ok: response.ok, status: response.status, url: response.url, retryAfter, text: "" };
+          }
           return {
             contentType: response.headers.get("content-type") || "",
             ok: response.ok,
+            status: response.status,
+            url: response.url,
+            retryAfter: response.headers.get("retry-after") || "",
+            text: (await response.text()).slice(0, 100_000),
           };
         } catch {
-          return { contentType: "", ok: false };
+          return { kind: "network" };
         } finally {
           clearTimeout(timeout);
         }
       },
       args: [CLE_PROBE_URL],
     }), 7000);
-    return execution?.result?.ok &&
-      execution.result.contentType.toLowerCase().includes("application/json");
-  } catch {
-    return false;
+    const result = execution?.result;
+    if (!result || result.kind) throw responsePolicy.failure("network");
+    const until = responsePolicy.retryAt(result.retryAfter);
+    await requestState.observe("cle", until);
+    const error = responsePolicy.httpFailure(result.status, until) || responsePolicy.pageFailure(result.text || "", result.url);
+    if (error?.kind === "authentication") return false;
+    if (error) throw error;
+    if (!result.ok || !result.contentType?.toLowerCase().includes("application/json")) throw responsePolicy.failure("structure");
+    if (result.text !== undefined) {
+      try { if (!Array.isArray(JSON.parse(result.text).results)) throw new Error(); }
+      catch { throw responsePolicy.failure("structure"); }
+    }
+    if (submission?.tabId === tabId) await confirmAuthentication(await readAuthRecord(), tabId, "cle", submission.token);
+    return true;
+  } catch (error) {
+    throw error?.kind ? error : responsePolicy.failure("network");
   }
 }
 
@@ -997,10 +1122,14 @@ async function findReadyCleTab() {
   const candidates = tabs
     .filter((candidate) => !candidate.discarded && candidate.id)
     .sort((left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0));
-  const readiness = await Promise.all(
+  const readiness = await Promise.allSettled(
     candidates.map((candidate) => cleApiReady(candidate.id)),
   );
-  return candidates.find((candidate, index) => readiness[index]) || null;
+  const ready = candidates.find((candidate, index) => readiness[index].status === "fulfilled" && readiness[index].value);
+  if (ready) return ready;
+  const failed = readiness.find(result => result.status === "rejected");
+  if (failed) throw failed.reason;
+  return null;
 }
 
 async function focusPendingMfaTab() {
@@ -1040,18 +1169,20 @@ async function focusPendingMfaTab() {
 }
 
 async function ensureCleLogin(record, sender, force = false) {
+  await requestState.check("cle");
   let tab = !force ? await findReadyCleTab() : await findCleTab();
   if (!force && tab?.id) {
     if (!cleLoginTask) await rememberLoginTab("cle", null);
     return { ok: true, loginStarted: false, tabId: tab.id };
   }
   if (!tab?.id) tab = await findCleTab();
+  await requestState.check("cle");
   if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
   if (cleLoginTask) return cleLoginTask;
-
   cleLoginTask = (async () => {
     const manual = !record?.enabled || !record.payload;
     try {
+      await checkAuthenticationOutcome(record);
       ({ tab } = await openLoginTab(CLE_HOME_URL, record, sender, true, tab));
       const deadline = Date.now() + 45 * 1000;
       while (Date.now() < deadline) {
@@ -1068,7 +1199,9 @@ async function ensureCleLogin(record, sender, force = false) {
           }
           return { ok: true, loginStarted: true, tabId: tab.id };
         }
+        await checkAuthenticationOutcome(record, true);
       }
+      await checkAuthenticationOutcome(record);
       throw new Error(manual
         ? "CLEの認証が完了していません。開いた認証画面でログインしてください。"
         : "CLEの自動再認証が完了しませんでした。CLEタブを確認してください。");
@@ -1122,6 +1255,15 @@ async function openAuthenticatedUrl(rawUrl, record, sender) {
 }
 
 async function authResponse(message, sender) {
+  if (!["auth-mfa-pending-save", "auth-mfa-confirm-save", "auth-save", "auth-delete", "auth-delete-mfa"].includes(message.type)) {
+    return handleAuthResponse(message, sender);
+  }
+  const task = authUpdateTask.then(() => handleAuthResponse(message, sender));
+  authUpdateTask = task.catch(() => {});
+  return task;
+}
+
+async function handleAuthResponse(message, sender) {
   if (EXTENSION_ONLY_AUTH_TYPES.has(message.type)) {
     requireExtensionPageSender(sender);
   }
@@ -1161,6 +1303,25 @@ async function authResponse(message, sender) {
   }
 
   const record = await readAuthRecord();
+  if (message.type === "auth-mfa-reconnect") return reconnectAfterMfa(record, sender);
+
+  if (["auth-mfa-totp", "auth-totp-check", "auth-totp-unused"].includes(message.type)) {
+    await requireAuthenticationInfoPermission();
+    if (message.type === "auth-mfa-totp" && !message.transactionId) throw responsePolicy.failure("submission");
+    const scope = await totpScope(message, sender, record);
+    if (message.type === "auth-mfa-totp") return issueTotp(scope, message, sender);
+    const operation = message.type === "auth-totp-check" ? requestState.checkTotp : requestState.unusedTotp;
+    return { ok: true, attemptId: message.attemptId, ...await operation(scope.generation, sender.tab?.id, totpDocument(message, sender),
+      message.attemptId, scope.registration, scope.sourceGeneration) };
+  }
+  if (message.type === "auth-report-failure") {
+    if (!isIdpSender(sender) && !isMfaSender(sender) && !isCleLoginSender(sender)) throw responsePolicy.failure("permission", 403);
+    if (!Number.isInteger(sender.tab?.id)) throw responsePolicy.failure("structure");
+    if (message.kind === "credentials" && record?.enabled) {
+      await requestState.reject(await authGeneration(record), sender.tab.id, crypto.randomUUID());
+    }
+    return { ok: true };
+  }
   if (message.type === "auth-settings") return { ok: true, ...await readAuthSettings(record) };
 
   if (message.type === "auth-mfa-pending-save") {
@@ -1173,7 +1334,10 @@ async function authResponse(message, sender) {
       throw new Error("シークレットまたは一時解除コードが指定されていません。");
     }
     decodeBase32(secret); // Validate base32 secret
+    totpDocument(message, sender);
+    if (await readPendingMfa()) throw responsePolicy.failure("submission");
     const transactionId = crypto.randomUUID();
+    await requestState.prepareTotp(`registration:${transactionId}`, await authGeneration(record));
     await savePendingMfa({
       secret,
       temporaryCancelCode,
@@ -1181,7 +1345,8 @@ async function authResponse(message, sender) {
       transactionId,
       createdAt: Date.now(),
     });
-    return { ok: true, code: await generateTotp(secret), transactionId };
+    return { ...await issueTotp({ secret, generation: `registration:${transactionId}`, registration: true,
+      sourceGeneration: await authGeneration(record) }, message, sender), transactionId };
   }
 
   if (message.type === "auth-mfa-click-proceed") {
@@ -1272,13 +1437,15 @@ async function authResponse(message, sender) {
       mfaConsent: true,
     }, key);
     const hasSavedCredentials = Boolean(previous.id && previous.password);
-    await writeAuthRecord({
+    const updated = {
       enabled: hasSavedCredentials ? Boolean(current?.enabled) : true,
       autoSubmit: true,
       mfaEnabled: true,
       key,
       payload,
-    });
+    };
+    await requestState.inheritTotp(`registration:${savedPendingMfa.transactionId}`, await authGeneration(updated), await authGeneration(current));
+    await writeAuthRecord(updated);
     await clearPendingMfa();
     await writeMfaAutoFlow(sender.tab.id, {
       status: "saved",
@@ -1519,6 +1686,8 @@ async function authResponse(message, sender) {
       throw new Error("認証画面以外には自動ログイン状態を渡しません。");
     }
     await requireAuthenticationInfoPermission();
+    await requestState.check("koan");
+    await requestState.check("cle");
     const settings = await readAuthSettings(record);
     return {
       ok: true,
@@ -1532,6 +1701,8 @@ async function authResponse(message, sender) {
       throw new Error("認証画面以外には認証情報を渡しません。");
     }
     await requireAuthenticationInfoPermission();
+    await requestState.check("koan");
+    await requestState.check("cle");
     if (!record?.enabled) return { ok: true };
     const credentials = await decryptCredentials(record);
     if (!credentials.id || !credentials.password) {
@@ -1540,14 +1711,24 @@ async function authResponse(message, sender) {
     return { ok: true, credentials: { id: credentials.id, password: credentials.password }, autoSubmit: true };
   }
 
-  if (message.type === "auth-submit-idp") {
-    if (!isIdpSender(sender)) throw new Error("認証基盤以外ではログイン送信を実行しません。");
+  if (message.type === "auth-submit-idp" || message.type === "auth-submit-cle") {
+    const cle = message.type === "auth-submit-cle";
+    if (!(cle ? isCleLoginSender(sender) : isIdpSender(sender))) throw responsePolicy.failure("permission", 403);
     await requireAuthenticationInfoPermission();
+    if (!record?.enabled) return { ok: true, started: false };
     if (!sender.tab?.id) throw new Error("認証基盤のタブを特定できませんでした。");
+    const token = await reserveAuthentication(record, sender, "password");
     const [execution] = await chrome.scripting.executeScript({
       target: { tabId: sender.tab.id },
       world: "MAIN",
-      func: () => {
+      func: (cle, origin) => {
+        if (location.origin !== origin) return { started: false, method: "wrong-origin" };
+        if (cle) {
+          const submit = document.getElementById("entry-login") || document.querySelector('button[name="login"], input[name="login"]');
+          if (!(submit instanceof HTMLElement)) return { started: false, method: "no-target" };
+          submit.click();
+          return { started: true, method: "button-click" };
+        }
         if (typeof globalThis.LoginSubmit === "function") {
           globalThis.LoginSubmit("ログイン");
           return { started: true, method: "LoginSubmit" };
@@ -1568,8 +1749,12 @@ async function authResponse(message, sender) {
         }
         return { started: false, method: "no-target" };
       },
+      args: [cle, cle ? CLE_ORIGIN : AUTH_ORIGIN],
     });
-    return { ok: true, ...(execution?.result || { started: false, method: "no-result" }) };
+    // Only an explicit pre-submission result may release the durable reservation.
+    if (execution?.result?.started === false) await requestState.release(token);
+    if (!execution?.result) throw responsePolicy.failure("submission");
+    return { ok: true, ...execution.result };
   }
 
   if (message.type === "auth-totp") {
@@ -1589,11 +1774,21 @@ async function authResponse(message, sender) {
     }
     const credentials = await decryptCredentials(record);
     if (!credentials.mfaConsent || !credentials.totpSecret) return { ok: true };
-    return { ok: true, code: await generateTotp(credentials.totpSecret), autoSubmit: true };
+    return issueTotp({ secret: credentials.totpSecret, generation: await authGeneration(record), registration: false }, message, sender);
   }
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "request-wait") {
+    (async () => {
+      requireExtensionPageSender(sender);
+      if (!["koan", "cle"].includes(message.service)) throw responsePolicy.failure("structure");
+      await requestState.observe(message.service, message.retryAt);
+      if (!(message.retryAt > Date.now())) await requestState.check(message.service);
+      return { ok: true };
+    })().then(sendResponse).catch(error => sendResponse({ ok: false, ...responsePolicy.serialize(error) }));
+    return true;
+  }
   if (String(message?.type || "").startsWith("auth-")) {
     authResponse(message, sender)
       .then(sendResponse)
@@ -1601,6 +1796,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: false,
         permissionRequired: error?.permissionRequired === true,
         error: error instanceof Error ? error.message : String(error),
+        ...(error?.kind ? responsePolicy.serialize(error) : {}),
       }));
     return true;
   }
@@ -1693,6 +1889,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "cle-head-batch") {
     (async () => {
       requireExtensionPageSender(sender);
+      await requestState.check("cle");
       const urls = [...new Set(
         (Array.isArray(message.urls) ? message.urls : [])
           .map((value) => String(value || ""))
@@ -1721,9 +1918,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         world: "MAIN",
         func: async (targetUrls) => {
           const heads = [];
-          let index = 0;
+          let index = 0, halted = false;
           const worker = async () => {
-            while (index < targetUrls.length) {
+            while (index < targetUrls.length && !halted) {
               const url = targetUrls[index++];
               const controller = new AbortController();
               const timeout = setTimeout(() => controller.abort(), 10000);
@@ -1736,11 +1933,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 });
                 const contentDisposition = response.headers.get("content-disposition") || "";
                 const contentType = response.headers.get("content-type") || "";
+                const retryAfter = response.headers.get("retry-after") || "";
+                if ([429, 503].includes(response.status) || retryAfter) halted = true;
                 heads.push({
                   url,
                   ok: response.ok,
                   contentDisposition,
                   contentType,
+                  status: response.status,
+                  retryAfter,
                 });
                 if (response.body) {
                   try {
@@ -1761,7 +1962,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         },
         args: [urls],
       });
-      return { ok: true, heads: Array.isArray(execution?.result) ? execution.result : [] };
+      const heads = Array.isArray(execution?.result) ? execution.result : [];
+      for (const head of heads) await requestState.observe("cle", responsePolicy.retryAt(head.retryAfter));
+      return { ok: true, heads };
     })()
       .then(sendResponse)
       .catch((error) => sendResponse({
@@ -1774,6 +1977,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "cle-document-files") {
     (async () => {
       requireExtensionPageSender(sender);
+      await requestState.check("cle");
       const courseId = String(message.courseId || "");
       const contentIds = [...new Set(
         (Array.isArray(message.contentIds) ? message.contentIds : [])
@@ -1848,6 +2052,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!target.methods.includes(method)) {
       throw new Error("許可されていない通信方式です。");
     }
+    const service = target.label.toLowerCase();
+    await requestState.check(service);
 
     const tabs = await chrome.tabs.query({
       url: `${target.origin}/*`,
@@ -1892,6 +2098,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ...request.options,
             signal: controller.signal,
           });
+
+          const retryAfter = response.headers.get("retry-after") || "";
+          const waitUntil = /^\d+$/.test(retryAfter.trim()) ? Date.now() + Number(retryAfter) * 1000 : Date.parse(retryAfter);
+          if (!response.ok || waitUntil > Date.now()) {
+            controller.abort();
+            return { ok: response.ok, status: response.status, retryAfter, text: "", url: response.url };
+          }
 
           const declaredLength = Number(response.headers.get("content-length"));
           if (Number.isFinite(declaredLength) && declaredLength > maxResponseTextLength) {
@@ -1958,6 +2171,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!execution.result) {
       throw new Error(`${target.label}タブから応答を取得できませんでした。`);
     }
+    const until = responsePolicy.retryAt(execution.result.retryAfter);
+    await requestState.observe(service, until);
+    const failure = responsePolicy.httpFailure(execution.result.status, until)
+      || responsePolicy.pageFailure(execution.result.text || "", execution.result.url);
+    if (failure) throw failure;
     const responseUrl = new URL(execution.result.url || requestUrl.href);
     if (responseUrl.protocol !== "https:" || responseUrl.origin !== target.origin) {
       throw new Error(`${target.label}以外へリダイレクトされたため、取得を中止しました。`);
@@ -1967,7 +2185,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   })().catch((error) => {
     sendResponse({
       ok: false,
-      error: error instanceof Error ? error.message : String(error),
+      ...responsePolicy.serialize(error),
     });
   });
 

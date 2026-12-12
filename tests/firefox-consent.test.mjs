@@ -1,32 +1,35 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { memoryArea } from "./helpers/background.mjs";
 
 const backgroundSource = readFileSync("public/background.js", "utf8");
 const contentSource = readFileSync("public/auth-content.js", "utf8");
 const mfaSender = { id: "@synthetic-extension", url: "https://auth-mfa.auth.osaka-u.ac.jp/AttributeRegistSite/MfaInfoServlet", tab: { id: 7 } };
 const idpSender = { ...mfaSender, url: "https://ou-idp.auth.osaka-u.ac.jp/idp/login" };
+afterEach(() => vi.useRealTimers());
 
 async function backgroundHarness(protocol = "moz-extension:") {
   const session = {};
   const executeScript = vi.fn(async () => [{ result: { started: true } }]);
   const getAll = vi.fn(async () => ({ data_collection: ["authenticationInfo"] }));
   const context = vm.createContext({
-    URL, TextEncoder, TextDecoder, Uint8Array, crypto: webcrypto, btoa, atob, console,
+    URL, TextEncoder, TextDecoder, Uint8Array, crypto: webcrypto, btoa, atob, console, Date,
     chrome: {
       action: { onClicked: { addListener() {} } },
       tabs: { onRemoved: { addListener() {} } },
       runtime: { id: "@synthetic-extension", getURL: () => `${protocol}//synthetic-uuid/`, onMessage: { addListener() {} } },
       permissions: { getAll },
       scripting: { executeScript },
-      storage: { session: {
+      storage: { local: memoryArea({}), session: {
         get: async key => key ? { [key]: session[key] } : { ...session },
         set: async values => Object.assign(session, values),
         remove: async key => { delete session[key]; },
       } },
     },
   });
+  vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
   vm.runInContext(backgroundSource, context);
   // Replace the database boundary only; permission, encryption, dispatch and flow code remain real.
   vm.runInContext("readAuthRecord = async () => fixtureRecord; writeAuthRecord = async value => { fixtureRecord = value; };", context);
@@ -39,9 +42,10 @@ async function backgroundHarness(protocol = "moz-extension:") {
 
 describe("Firefox authentication consent", () => {
   it("blocks credentials, OTPs and registration navigation after revocation, and recovers after regrant", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(40_000);
     const { context, getAll, executeScript } = await backgroundHarness();
     expect((await context.authResponse({ type: "auth-credentials" }, idpSender)).credentials.id).toBe("synthetic-student");
-    expect((await context.authResponse({ type: "auth-totp" }, mfaSender)).code).toMatch(/^\d{6}$/);
+    expect((await context.authResponse({ type: "auth-totp", documentToken: "fixture-document" }, mfaSender)).code).toMatch(/^\d{6}$/);
     const saved = context.fixtureRecord;
     getAll.mockResolvedValue({ data_collection: [] });
     for (const [type, sender] of [["auth-credentials", idpSender], ["auth-totp", mfaSender], ["auth-submit-idp", idpSender], ["auth-mfa-click-proceed", mfaSender], ["auth-mfa-check-auto-tab", mfaSender]]) {
@@ -103,7 +107,7 @@ async function registrationPage({ protocol = "moz-extension:", state = { ok: tru
   const window = { addEventListener() {}, setTimeout: fn => timers.push(fn) }; window.top = window;
   const context = vm.createContext({
     URL, window, HTMLElement: Element, HTMLInputElement: Input,
-    location: { origin: "https://auth-mfa.auth.osaka-u.ac.jp", hash: "" },
+    location: { origin: "https://auth-mfa.auth.osaka-u.ac.jp", href: mfaSender.url, hash: "" },
     sessionStorage: { getItem: key => stored.get(key), removeItem: key => stored.delete(key) },
     document: { title: "fixture", body: { textContent: "MFA情報表示", innerText: "MFA情報表示" }, getElementById: () => null,
       querySelector: selector => selector === 'input[name="viewId"]' ? viewId : null,
@@ -127,8 +131,8 @@ describe("MFA content script recovery", () => {
     const { click } = await registrationPage({ state: { ok: true, isAutoCollect: true }, transportFailure });
     expect(click).not.toHaveBeenCalled();
   });
-  it("retains the Chrome direct fallback for the same transport failure", async () => {
+  it("does not repeat Chrome authentication navigation after a lost acknowledgement", async () => {
     const { click } = await registrationPage({ protocol: "chrome-extension:", state: { ok: true, isAutoCollect: true }, transportFailure: true });
-    expect(click).toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
   });
 });

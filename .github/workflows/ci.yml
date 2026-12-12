@@ -38,11 +38,11 @@ jobs:
       - name: Audit runtime and development dependencies
         run: npm audit --audit-level=moderate
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Check tracked files
+        run: node scripts/check-tracked-files.mjs
 
-      - name: Unit tests
-        run: npm test
+      - name: Typecheck and unit tests
+        run: npm run check
 
       - name: Production build
         run: npm run build

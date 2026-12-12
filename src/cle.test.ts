@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_CLE_DATA,
   fetchAllResults,
@@ -20,6 +20,8 @@ import {
   type CleCourse,
   type CleTask,
 } from "./cle";
+
+beforeEach(() => { stubLocalStorage(); });
 
 afterEach(() => {
   vi.useRealTimers();
@@ -101,6 +103,29 @@ function stubEmptyRefreshChrome(options: {
   vi.stubGlobal("chrome", { runtime: { sendMessage } });
   return sendMessage;
 }
+
+describe("persistent server wait", () => {
+  it("retains a three-hour Retry-After after module restart without advancing the deadline on a skipped read", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const values = stubLocalStorage();
+    vi.stubGlobal("window", globalThis);
+    const sendMessage = vi.fn(async (message: any) => new URL(message.request.url).pathname.includes("/messages/summary")
+      ? { ok: true, response: { ok: false, status: 429, retryAfter: "10800", text: "" } }
+      : emptyRefreshResponse());
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    const result = await refreshCle(undefined, undefined, undefined, true);
+    const key = "koan-plus-cle-messages-failure-v1";
+    const saved = values.get(key)!;
+    expect(JSON.parse(saved).nextRetryAt).toBeGreaterThanOrEqual(Date.now() + 10_800_000);
+    await vi.advanceTimersByTimeAsync(61_000);
+    vi.resetModules();
+    const restored = await import("./cle");
+    await restored.refreshCle(result);
+    expect(values.get(key)).toBe(saved);
+    expect(sendMessage.mock.calls.filter(([message]) => new URL(message.request.url).pathname.includes("/messages/summary"))).toHaveLength(1);
+  });
+});
 
 describe("fetchAllResults", () => {
   it("follows paging.nextPage instead of silently keeping the first page", async () => {
@@ -194,7 +219,7 @@ describe("fetchAllResults", () => {
     vi.useRealTimers();
   });
 
-  it("deduplicates records repeated across adjacent pages", async () => {
+  it("keeps deduplicated partial results when adjacent pages overlap", async () => {
     vi.stubGlobal("window", globalThis);
     let page = 0;
     vi.stubGlobal("chrome", {
@@ -220,7 +245,7 @@ describe("fetchAllResults", () => {
 
     await expect(fetchAllResults(
       "https://www.cle.osaka-u.ac.jp/learn/api/v1/example?offset=0&limit=2",
-    )).resolves.toEqual([{ id: "one" }, { id: "two" }]);
+    )).rejects.toMatchObject({ results: [{ id: "one" }, { id: "two" }] });
   });
 });
 
@@ -228,10 +253,12 @@ describe("fetchMessages", () => {
   it("recovers once from a self-loop using the received page size", async () => {
     vi.stubGlobal("window", globalThis);
     const offsets: number[] = [];
+    const requests: string[] = [];
     vi.stubGlobal("chrome", {
       runtime: {
         sendMessage: vi.fn(async (message: any) => {
           const url = new URL(message.request.url);
+          requests.push(`${message.request.options?.method} ${url.pathname}`);
           const offset = Number(url.searchParams.get("offset"));
           offsets.push(offset);
           return {
@@ -260,6 +287,7 @@ describe("fetchMessages", () => {
     const result = await fetchMessages();
 
     expect(offsets).toEqual([0, 1, 2]);
+    expect(requests).toEqual(Array(3).fill("GET /learn/api/v1/messages/summary"));
     expect(result.complete).toBe(true);
     expect(result.nextPage).toBeNull();
     expect(result.messages.map((message) => message.courseId)).toEqual(["course-0", "course-1"]);
@@ -993,7 +1021,7 @@ describe("fetchMessages", () => {
     expect(result.messagesPendingCount).toBe(1);
     expect(result.messagesUpdatedAt).toBe(now);
     expect(isCleCacheFresh(result)).toBe(false);
-    expect(result.warnings?.some((warning) => warning.includes("CLEの取得に失敗"))).toBe(true);
+    expect(result.warnings?.some((warning) => warning.includes("通信に失敗"))).toBe(true);
   });
 
   it("continues a complete refresh when coordination storage is unavailable", async () => {
@@ -1229,6 +1257,7 @@ describe("fetchMessages", () => {
             payload = {
               results: [{
                 courseId: "course-qualified",
+                userId: "synthetic-owner",
                 course: {
                   id: "course-qualified",
                   courseId: "2026-01-ABC002-科目",
@@ -1270,7 +1299,7 @@ describe("fetchMessages", () => {
       courseId: "old-course",
       courseName: "以前の科目",
       unreadCount: 1,
-    }])).rejects.toThrow("401");
+    }])).rejects.toMatchObject({ kind: "authentication", status: 401 });
   });
 
   it("applies zero unread counts for courses seen before a partial failure", async () => {
@@ -1615,12 +1644,12 @@ describe("resolveTaskStatus", () => {
     )).toBe("採点済み");
   });
 
-  it("recognizes a completed scored attempt when the grade request is unavailable", () => {
+  it("treats a completed scored attempt as submitted without a published grade", () => {
     expect(resolveTaskStatus(
       { results: [{ status: "Completed", score: 0 }] },
       null,
       "2026-06-13T14:59:00.000Z",
-    )).toBe("採点済み");
+    )).toBe("提出済み");
   });
 
   it("keeps an ungraded attempt as submitted", () => {
@@ -1631,7 +1660,7 @@ describe("resolveTaskStatus", () => {
     )).toBe("提出済み");
   });
 
-  it("finds a graded attempt even when it is not the first result", () => {
+  it("keeps an unfinished attempt active alongside an older completed attempt", () => {
     expect(resolveTaskStatus(
       {
         results: [
@@ -1641,7 +1670,7 @@ describe("resolveTaskStatus", () => {
       },
       null,
       "2026-06-13T14:59:00.000Z",
-    )).toBe("採点済み");
+    )).toBe("一時保存");
   });
 });
 
@@ -1666,7 +1695,7 @@ describe("resolveTaskStatusEvidence", () => {
       dueAt: "2026-06-13T14:59:00.000Z",
       gradeResponse: { status: "Graded", score: 20 },
       gradeSucceeded: true,
-    })).toEqual({
+    })).toMatchObject({
       score: 20,
       status: "採点済み",
       verified: true,

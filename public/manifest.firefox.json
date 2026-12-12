@@ -34,6 +34,7 @@
   },
   "background": {
     "scripts": [
+      "response-policy.js",
       "background.js"
     ]
   },
@@ -57,6 +58,7 @@
         "https://auth-mfa.auth.osaka-u.ac.jp/*"
       ],
       "js": [
+        "response-policy.js",
         "auth-content.js"
       ],
       "run_at": "document_idle"

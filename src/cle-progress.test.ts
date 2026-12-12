@@ -1,0 +1,280 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hashCacheOwner } from "./cache-owner";
+import { EMPTY_CLE_DATA, fetchCourseMaterials, getCachedCourseMaterials, refreshCle, visibleCleData, type CleData, type CleMaterial, type CleMaterialList } from "./cle";
+import { CLE_CACHE_KEY, CLE_MATERIALS_CACHE_KEY, loadCleMaterialsCache, saveCleCache, saveCleMaterialsCache } from "./storage";
+
+let values: Map<string, string>;
+beforeEach(() => {
+  values = new Map();
+  vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
+  });
+});
+afterEach(() => { vi.unstubAllGlobals(); });
+
+const envelope = (payload: unknown, status = 200) => ({ ok: true, response: { ok: status === 200, status, text: JSON.stringify(payload) } });
+const material = (id: string): CleMaterial => ({ id, contentId: id, attachmentId: id, title: "合成資料", fileName: `${id}.pdf`,
+  mimeType: "application/pdf", size: 1, addedAt: "2026-11-01T00:00:00Z", folderPath: [], downloadUrl: `https://example.invalid/${id}.pdf` });
+
+async function materialFixture(switchOwner = false) {
+  const oldOwner = (await hashCacheOwner("cle", "synthetic-alpha"))!;
+  const owner = switchOwner ? (await hashCacheOwner("cle", "synthetic-beta"))! : oldOwner;
+  saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: owner });
+  saveCleMaterialsCache({ "course-1": { courseId: "course-1", ownerHash: oldOwner, materials: [material("obsolete")], updatedAt: new Date().toISOString() } });
+  const model = { failFolder: true, empty: false, cycle: false, rootPaged: false, failRootPage: false };
+  const requests: string[] = [];
+  vi.stubGlobal("chrome", { runtime: { sendMessage: vi.fn(async (message: any) => {
+    if (!message.request) return { ok: true, files: [], heads: [] };
+    expect(message.request.options.method).toBe("GET");
+    const url = new URL(message.request.url), path = url.pathname;
+    requests.push(path + url.search);
+    const file = (id: string) => ({ id, title: "合成資料", contentHandler: { id: "resource/x-bb-file" } });
+    if (path.endsWith("/contents")) {
+      const second = url.searchParams.has("offset");
+      if (second && model.failRootPage) return envelope({}, 403);
+      const rows = model.empty ? [] : second ? [file("file-2")] : [file("file-1"),
+        ...(!model.rootPaged ? [{ id: "folder-1", title: "合成フォルダ", hasChildren: true }] : [])];
+      return envelope({ results: rows, paging: { nextPage: model.rootPaged && !second
+        ? "/learn/api/public/v1/courses/course-1/contents?limit=100&offset=100" : "" } });
+    }
+    if (path.endsWith("/children")) {
+      if (model.failFolder) return envelope({}, 403);
+      return envelope({ results: model.cycle ? [{ id: "folder-1", hasChildren: true }] : [file("file-2")], paging: { nextPage: "" } });
+    }
+    if (path.endsWith("/attachments")) {
+      const id = path.includes("file-1") ? "attachment-1" : "attachment-2";
+      return envelope({ results: [{ id, fileName: `${id}.pdf`, mimeType: "application/pdf" }], paging: { nextPage: "" } });
+    }
+    throw new Error("unexpected synthetic request");
+  }) } });
+  return { model, requests, owner, oldOwner };
+}
+
+describe("durable material folders", () => {
+  it("keeps finished units, resumes the failed folder, and deletes only after stable completion", async () => {
+    const f = await materialFixture();
+    const first = await fetchCourseMaterials("course-1", undefined, true);
+    expect(first.complete).toBe(false);
+    expect(first.materials.map(item => item.id)).toContain("obsolete");
+    expect(first.materials.map(item => item.contentId)).toContain("file-1");
+    expect(first.crawl?.doneFolders).toContain("root");
+    expect(f.requests).toHaveLength(4);
+    f.model.failFolder = false;
+    f.requests.length = 0;
+    vi.resetModules();
+    const restored = await import("./cle");
+    const resumed = await restored.fetchCourseMaterials("course-1", undefined, true);
+    expect(resumed.complete).toBe(true);
+    expect(resumed.materials.map(item => item.contentId).sort()).toEqual(["file-1", "file-2"]);
+    expect(resumed.crawl).toBeUndefined();
+    expect(f.requests).toHaveLength(2);
+    expect(f.requests.every(path => !path.includes("file-1") && !path.endsWith("/contents?limit=100"))).toBe(true);
+  });
+
+  it("retains a page inside an unfinished folder listing across reconstruction", async () => {
+    const f = await materialFixture();
+    f.model.rootPaged = true;
+    f.model.failRootPage = true;
+    const first = await fetchCourseMaterials("course-1", undefined, true);
+    expect(first.complete).toBe(false);
+    expect(Object.values(first.crawl!.pages)[0].rows).toHaveLength(1);
+    expect(f.requests).toHaveLength(2);
+    f.model.failRootPage = false;
+    f.requests.length = 0;
+    const resumed = await fetchCourseMaterials("course-1", undefined, true);
+    expect(resumed.complete).toBe(true);
+    expect(resumed.materials).toHaveLength(2);
+    expect(f.requests).toHaveLength(4);
+  });
+
+  it("preserves foreign cached files while displaying only the new owner's partial files", async () => {
+    const f = await materialFixture(true);
+    expect(getCachedCourseMaterials("course-1")).toBeNull();
+    const first = await fetchCourseMaterials("course-1", undefined, true);
+    expect(first.complete).toBe(false);
+    expect(first.materials.map(item => item.id)).not.toContain("obsolete");
+    const stored = loadCleMaterialsCache<Record<string, CleMaterialList>>()!["course-1"];
+    expect(stored.materials.map(item => item.id)).toContain("obsolete");
+    expect(getCachedCourseMaterials("course-1")!.materials.map(item => item.contentId)).toEqual(["file-1"]);
+    f.model.failFolder = false;
+    const complete = await fetchCourseMaterials("course-1", undefined, true);
+    expect(complete.ownerHash).toBe(f.owner);
+    expect(complete.materials.map(item => item.id)).not.toContain("obsolete");
+  });
+
+  it("confirms zero only with a stable listing and known owner", async () => {
+    const f = await materialFixture();
+    f.model.empty = true;
+    expect((await fetchCourseMaterials("course-1", undefined, true)).materials).toEqual([]);
+    saveCleCache(EMPTY_CLE_DATA);
+    saveCleMaterialsCache({ "course-1": { courseId: "course-1", materials: [material("legacy")], updatedAt: new Date().toISOString() } });
+    expect((await fetchCourseMaterials("course-1", undefined, true)).materials.map(item => item.id)).toContain("legacy");
+  });
+
+  it("keeps unidentified material progress separately from an already identified cache", async () => {
+    await materialFixture();
+    saveCleCache(EMPTY_CLE_DATA);
+    const result = await fetchCourseMaterials("course-1", undefined, true);
+    const stored = loadCleMaterialsCache<Record<string, CleMaterialList>>()!["course-1"];
+    expect(result.materials.map(item => item.id)).toContain("obsolete");
+    expect(stored.materials.map(item => item.id)).toEqual(["obsolete"]);
+    expect(stored.unownedCrawl?.materials.map(item => item.contentId)).toContain("file-1");
+  });
+
+  it("retains and resumes an earlier owner's pending folder after an intervening account", async () => {
+    const f = await materialFixture(true);
+    await fetchCourseMaterials("course-1", undefined, true);
+    const third = (await hashCacheOwner("cle", "synthetic-third"))!;
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: third });
+    await fetchCourseMaterials("course-1", undefined, true);
+    const stored = loadCleMaterialsCache<Record<string, CleMaterialList>>()!["course-1"];
+    expect(stored.retainedResources?.materials?.some(entry => entry.ownerHash === f.owner)).toBe(true);
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: f.owner });
+    f.model.failFolder = false;
+    f.requests.length = 0;
+    const resumed = await fetchCourseMaterials("course-1", undefined, true);
+    expect(resumed.complete).toBe(true);
+    expect(f.requests).toHaveLength(2);
+    expect(resumed.retainedResources?.materials).toBeUndefined();
+  });
+
+  it("does not confirm deletion on a cyclic folder", async () => {
+    const f = await materialFixture();
+    f.model.failFolder = false;
+    f.model.cycle = true;
+    const result = await fetchCourseMaterials("course-1", undefined, true);
+    expect(result.complete).toBe(false);
+    expect(result.materials.map(item => item.id)).toContain("obsolete");
+    expect(f.requests).toHaveLength(3);
+  });
+
+  it("stops on write failure, keeps old storage, and never exposes foreign fallback files", async () => {
+    await materialFixture(true);
+    const old = values.get(CLE_MATERIALS_CACHE_KEY);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (key === CLE_MATERIALS_CACHE_KEY) throw new Error("synthetic quota");
+        values.set(key, value);
+      },
+    });
+    const result = await fetchCourseMaterials("course-1", undefined, true);
+    expect(values.get(CLE_MATERIALS_CACHE_KEY)).toBe(old);
+    expect(result.complete).toBe(false);
+    expect(result.materials).toEqual([]);
+  });
+});
+
+it("detects an owner from an existing membership response without an identity request", async () => {
+  const oldOwner = (await hashCacheOwner("cle", "synthetic-alpha"))!;
+  const expected = await hashCacheOwner("cle", "synthetic-beta");
+  const previous: CleData = { ...EMPTY_CLE_DATA, ownerHash: oldOwner,
+    courses: [{ courseId: "old-course", displayId: "old-course", timetableCode: "", name: "合成旧科目" }],
+    messages: [{ courseId: "old-course", courseName: "合成旧科目", unreadCount: 1 }], messagesComplete: false,
+    messagesNextPage: "/learn/api/v1/messages/summary?offset=100&limit=100", messagesPendingCount: 1 };
+  saveCleCache(previous);
+  const paths: string[] = [];
+  vi.stubGlobal("chrome", { runtime: { sendMessage: vi.fn(async (message: any) => {
+    const url = new URL(message.request.url);
+    paths.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/users/me/courses")) return envelope({ results: [{ id: "synthetic-beta-membership", userId: "synthetic-beta", courseId: "new-course",
+      course: { id: "new-course", name: "合成新科目" } }], paging: { nextPage: "" } });
+    return envelope({ results: [], paging: { nextPage: "" } });
+  }) } });
+  const result = await refreshCle(previous, undefined, undefined, true);
+  expect(result.ownerHash).toBe(expected);
+  expect(visibleCleData(result).courses.map(item => item.courseId)).toEqual(["new-course"]);
+  expect(visibleCleData(result).messages).toEqual([]);
+  expect(paths.filter(path => path.includes("/users/me"))).toHaveLength(1);
+  expect(paths.find(path => path.includes("/messages/summary"))).not.toContain("offset=100");
+  expect([...values.values()].join(" ")).not.toContain("synthetic-beta");
+  expect(paths).toHaveLength(3);
+  expect(values.has(CLE_CACHE_KEY)).toBe(true);
+});
+
+async function switchedFixture() {
+  const oldOwner = (await hashCacheOwner("cle", "synthetic-alpha"))!;
+  const newOwner = (await hashCacheOwner("cle", "synthetic-beta"))!;
+  const previous: CleData = { ...EMPTY_CLE_DATA, ownerHash: oldOwner,
+    courses: [{ courseId: "old-course", displayId: "old-course", timetableCode: "", name: "合成旧科目" }],
+    tasks: [{ id: "old-task", courseId: "old-course", courseName: "合成旧科目", title: "合成旧課題", dueAt: null, status: "提出済み" }],
+    messages: [{ courseId: "old-course", courseName: "合成旧科目", unreadCount: 1 }], unreadMessages: 1,
+    messagesComplete: false, messagesNextPage: "/learn/api/v1/messages/summary?limit=100&offset=100", messagesPendingCount: 1 };
+  saveCleCache(previous);
+  const model = { unidentified: false, partialCourses: false, failedLists: false, failSecond: true };
+  const paths: string[] = [];
+  vi.stubGlobal("chrome", { runtime: { sendMessage: vi.fn(async (message: any) => {
+    const url = new URL(message.request.url);
+    paths.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/users/me/courses")) {
+      const second = url.searchParams.has("offset");
+      if (second && model.failSecond) return envelope({}, 403);
+      return envelope({ results: [{ ...(model.unidentified ? {} : { userId: "synthetic-beta" }), courseId: second ? "new-course-2" : "new-course-1",
+        course: { name: "合成新科目" } }], paging: { nextPage: model.partialCourses && !second
+          ? "/learn/api/public/v1/users/me/courses?limit=100&expand=course&offset=100" : "" } });
+    }
+    if (model.failedLists) return envelope({}, 403);
+    return envelope({ results: [], paging: { nextPage: "" } });
+  }) } });
+  return { previous, model, paths, newOwner };
+}
+
+it("preserves failed resources on a switch and does not enrich the previous owner's tasks", async () => {
+  const f = await switchedFixture();
+  f.model.failedLists = true;
+  const result = await refreshCle(f.previous, undefined, undefined, true);
+  expect(result.ownerHash).toBe(f.newOwner);
+  expect(result.tasks).toEqual(f.previous.tasks);
+  expect(result.messages).toEqual(f.previous.messages);
+  expect(visibleCleData(result).tasks).toEqual([]);
+  expect(visibleCleData(result).messages).toEqual([]);
+  expect(visibleCleData(result).courses[0].courseId).toBe("new-course-1");
+  expect(f.paths).toHaveLength(3);
+  expect(f.paths.some(path => path.includes("old-task"))).toBe(false);
+});
+
+it("persists a foreign partial course list and replaces it only after a stable resumed end", async () => {
+  const f = await switchedFixture();
+  f.model.partialCourses = true;
+  const partial = await refreshCle(f.previous, undefined, undefined, true);
+  saveCleCache(partial);
+  expect(partial.courses).toEqual(f.previous.courses);
+  expect(visibleCleData(partial).courses.map(course => course.courseId)).toEqual(["new-course-1"]);
+  expect(Object.values(partial.listCrawls || {}).some(state => state.state === "failed" && state.rows.length === 1)).toBe(true);
+  f.model.failSecond = false;
+  f.paths.length = 0;
+  const complete = await refreshCle(partial, undefined, undefined, true);
+  expect(complete.courses.map(course => course.courseId).sort()).toEqual(["new-course-1", "new-course-2"]);
+  expect(complete.pendingResources?.courses).toBeUndefined();
+  expect(f.paths.filter(path => path.includes("/users/me/courses"))).toHaveLength(2);
+});
+
+it("does not delete identified data when fresh list responses contain no owner identifier", async () => {
+  const f = await switchedFixture();
+  f.model.unidentified = true;
+  const result = await refreshCle(f.previous, undefined, undefined, true);
+  expect(result.ownerHash).toBe(f.previous.ownerHash);
+  expect(result.courses).toEqual(f.previous.courses);
+  expect(result.tasks).toEqual(f.previous.tasks);
+  expect(result.messages).toEqual(f.previous.messages);
+  expect(result.warnings?.join(" ")).toContain("利用者を確認できない");
+});
+
+it("does not promote old task data when a late grade response identifies a different owner", async () => {
+  const f = await switchedFixture();
+  const now = new Date().toISOString();
+  const previous = { ...f.previous, coursesUpdatedAt: now, tasksUpdatedAt: now, messagesUpdatedAt: now,
+    messagesComplete: true, messagesPendingCount: 0, messagesNextPage: null };
+  saveCleCache(previous);
+  const send = vi.fn(async () => envelope({ userId: "synthetic-beta", status: "Graded", score: 20 }));
+  vi.stubGlobal("chrome", { runtime: { sendMessage: send } });
+  const result = await refreshCle(previous, undefined, undefined, false, { bypassBackoff: true });
+  expect(result.ownerHash).toBe(f.newOwner);
+  expect(result.tasks).toEqual(previous.tasks);
+  expect(visibleCleData(result).tasks).toEqual([]);
+  expect(visibleCleData(result).courses).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(1);
+});

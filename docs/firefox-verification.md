@@ -4,7 +4,7 @@
 
 ## ビルド
 
-[開発環境](../CONTRIBUTING.md#開発環境)のNode.js・npmを用意します。過去の `v1.6.0` 候補を再現する場合は、ソースZIPと [BUILDING.md](../BUILDING.md) の記録を使ってください。
+[package.json](../package.json) に記載したNode.jsとnpmを用意します。過去の `v1.6.0` 候補を再現する場合は、ソースZIPと [BUILDING.md](../BUILDING.md) の記録を使ってください。
 
 ```sh
 npm ci

@@ -1,4 +1,12 @@
-import type { CleData } from "./cle";
+import type { CleData, CleTask } from "./cle";
+
+export function cleTaskDisplayStatus(task: CleTask, now = Date.now()): CleTask["status"] {
+  if (["提出済み", "採点済み", "状態不明"].includes(task.status)) return task.status;
+  if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() < now)) {
+    return "期限切れ";
+  }
+  return task.status;
+}
 
 /** Use persisted resource evidence as well as the latest in-memory operation. */
 export function cleCacheIssue(data: CleData) {

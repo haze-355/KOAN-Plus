@@ -6,6 +6,7 @@ export const CLE_CACHE_KEY = "koan-plus-cle-v2";
 export const CLE_MATERIALS_CACHE_KEY = "koan-plus-cle-materials-v14";
 export const ONBOARDING_KEY = "koan-plus-onboarding-v1";
 export const THEME_KEY = "koan-plus-theme";
+const OWNER_SALT_KEY = "koan-plus-cache-owner-salt-v1";
 
 /**
  * Keys that were used by versions that predate the current cache key names.
@@ -154,7 +155,7 @@ function recordDiagnostic(
   const diagnostic: StorageDiagnostic = {
     key,
     kind,
-    message: errorMessage(error),
+    message: errorMessage(error).replace(/owner-v1:[a-f0-9]{64}/gi, "[owner omitted]"),
     at: new Date().toISOString(),
     ...(bytes === undefined ? {} : { bytes }),
   };
@@ -306,7 +307,7 @@ function isManagedKey(key: string) {
 
 function isClearableKey(key: string, includePreferences: boolean) {
   return CLEARABLE_KEYS.has(key) || isNoticeAttemptKey(key) ||
-    (includePreferences && (key === ONBOARDING_KEY || key === THEME_KEY));
+    (includePreferences && (key === ONBOARDING_KEY || key === THEME_KEY || key === OWNER_SALT_KEY));
 }
 
 /** Enumerate existing managed keys, including dynamic per-notice keys. */
@@ -406,10 +407,10 @@ export function exportCacheJson(): StorageExportResult {
     const raw = readRaw(key);
     if (raw === null) continue;
     try {
-      entries[key] = JSON.parse(raw) as unknown;
+      entries[key] = stripOwnerFields(JSON.parse(raw));
       keys.push(key);
     } catch (error) {
-      rawEntries[key] = raw;
+      rawEntries[key] = raw.replace(/owner-v1:[a-f0-9]{64}/gi, "[owner omitted]");
       rawKeys.push(key);
       recordDiagnostic(key, "parse", error, utf8Bytes(raw));
     }
@@ -469,6 +470,23 @@ export function saveOnboardingRecord(): OnboardingRecord | null {
 
 export function loadCache<T>(): T | null {
   return readJson<T>(KOAN_CACHE_KEY);
+}
+
+export function loadOwnerSalt(): string | null {
+  const value = readJson<unknown>(OWNER_SALT_KEY);
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : null;
+}
+
+export function saveOwnerSalt(value: string): StorageWriteResult {
+  return writeJson(OWNER_SALT_KEY, value);
+}
+
+export function stripOwnerFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripOwnerFields);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => ![
+    "ownerHash", "resourceOwners", "ownerSalt", "currentUserId", "userId", "userName", "username", "loginId", "studentId",
+  ].includes(key)).map(([key, item]) => [key, stripOwnerFields(item)]));
 }
 
 export function saveCache<T>(cache: T): StorageWriteResult {

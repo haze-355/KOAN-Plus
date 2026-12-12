@@ -45,7 +45,7 @@ You can switch screens during retrieval. Not fetched, partially fetched, failed,
 
 If data still does not update, check your connection, complete login in the official KOAN/CLE pages, and retry. A visible, online dashboard can resume queued updates after a waiting period. Do not delete the cache as a first troubleshooting step: it contains the information you can still read.
 
-University service changes or network conditions can delay or prevent retrieval. Verify important deadlines, submission status, and grades in the official services. See the [refresh strategy](./docs/sync-policy.en.md) for technical details.
+University service changes or network conditions can delay or prevent retrieval. Verify important deadlines, submission status, and grades in the official services.
 
 ## Data and login information
 
@@ -59,7 +59,7 @@ See the bilingual [privacy policy](./PRIVACY.md) for data categories, permission
 
 ## Install from source
 
-Use the Node.js and npm versions described in the [development environment](./CONTRIBUTING.md#開発環境). Supported versions are recorded in `package.json`; `.nvmrc` selects the local development version of Node.js. The following instructions are for Chrome, with a declared minimum version of 102. Other Chromium browsers may behave differently.
+See [package.json](./package.json) for supported Node.js and npm versions and [.nvmrc](./.nvmrc) for the local development version of Node.js. The following instructions are for Chrome, with a declared minimum version of 102. Other Chromium browsers may behave differently.
 
 ```sh
 git clone https://github.com/haze-355/KOAN-Plus.git
@@ -78,7 +78,7 @@ Do not select the project root. Its manifest only shows a development guide when
 
 Bug reports, feature suggestions, translations, and improvements to code or documentation are welcome. Use [GitHub Issues](https://github.com/haze-355/KOAN-Plus/issues) or Pull Requests. Do not attach university IDs, credentials, personal grades, or message bodies. Report vulnerabilities according to [SECURITY.md](./SECURITY.md), not in public issues.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup and required checks, and [DEVELOPMENT.md](./DEVELOPMENT.md) for project goals and design decisions.
+See [CI](./.github/workflows/ci.yml) for verification commands.
 
 ```sh
 npm run dev                      # UI development server

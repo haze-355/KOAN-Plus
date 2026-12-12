@@ -1,15 +1,19 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import "../public/response-policy.js";
+import { memoryArea } from "./helpers/background.mjs";
 
 const source = readFileSync("public/background.js", "utf8");
 const transport = source.slice(source.lastIndexOf("  const targets = {"), source.lastIndexOf("});"));
 const timeoutSource = source.slice(source.indexOf("async function withTimeout("), source.indexOf("async function tabExists("));
-const run = new Function("chrome", "message", "sender", "sendResponse", "requireExtensionPageSender", "waitForTabComplete", "KOAN_PORTAL_URL", "MAX_CLE_RESPONSE_TEXT_LENGTH", `${timeoutSource}\n${transport}`);
+const run = new Function("responsePolicy", "requestState", "chrome", "message", "sender", "sendResponse", "requireExtensionPageSender", "waitForTabComplete", "KOAN_PORTAL_URL", "MAX_CLE_RESPONSE_TEXT_LENGTH", `${timeoutSource}\n${transport}`);
 const url = "https://koan.osaka-u.ac.jp/campusweb/campussquare.do";
 function harness(tabs = [{ id: 1, status: "loading" }], execute) {
   const chrome = { tabs: { query: vi.fn(async () => tabs), create: vi.fn(async () => ({ id: 3 })), remove: vi.fn(async () => {}) }, scripting: { executeScript: vi.fn(execute || (async () => [{ result: { ok: true, status: 200, text: "fixture", url } }])) } };
   const ready = vi.fn(async () => {});
-  const start = (request = { url }, tabId = 1) => new Promise(resolve => run(chrome, { type: "koan-fetch", request, tabId }, {}, resolve, () => {}, ready, url, 1024));
+  const policy = globalThis.KoanPlusResponsePolicy;
+  const state = policy.createRequestState(memoryArea());
+  const start = (request = { url }, tabId = 1) => new Promise(resolve => run(policy, state, chrome, { type: "koan-fetch", request, tabId }, {}, resolve, () => {}, ready, url, 1024));
   return { chrome, ready, start };
 }
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -35,7 +39,7 @@ describe("KOAN tab transport", () => {
     const { chrome, start } = harness(undefined, () => new Promise(() => {}));
     const result = start({ url, options: { method: "POST", body: "_eventId=display" } });
     await vi.advanceTimersByTimeAsync(21001);
-    expect(await result).toMatchObject({ ok: false, error: expect.stringContaining("応答しませんでした") });
+    expect(await result).toMatchObject({ ok: false, kind: "network" });
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
   });
   it("does not send a POST if injection resumes after its deadline", async () => {

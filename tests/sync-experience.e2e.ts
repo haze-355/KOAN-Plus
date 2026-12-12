@@ -92,7 +92,7 @@ async function setup(page: Page, options: { auto?: boolean; gradesAge?: number; 
     const url = route.request().url();
     requests.push(url);
     const root = GENRES.map((genre, i) => `<a href="?fixtureGenre=${i}">${genre}</a>`).join("");
-    await route.fulfill({ status: 200, contentType: "text/html", body: url.includes("fixtureGenre=") ? "<p>掲示はありません</p>" : url.includes("KHW0001100") ? '<table class="kyuko-kyukohoko"></table>' : root });
+    await route.fulfill({ status: 200, contentType: "text/html", body: url.includes("fixtureGenre=") ? '<form id="keijiReferForm"><p>掲示はありません</p></form>' : url.includes("KHW0001100") ? '<table class="kyuko-kyukohoko"></table>' : root });
   });
   // Catch any accidental real upstream request in new/changed code paths.
   await page.route("https://www.cle.osaka-u.ac.jp/**", (route) => route.abort());
@@ -366,7 +366,8 @@ test("a failed manual refresh stays queued with automatic login disabled", async
   await page.getByRole("button", { name: "成績", exact: true }).click();
   await page.getByRole("button", { name: "更新", exact: true }).click();
   await page.locator(".sync-details summary").click();
-  await expect(page.getByText(/fixture grade unavailable/).first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("通信に失敗しました。ログイン状態は未確認です。");
+  expect(await gradesCredits(page)).toBe(42);
   await page.keyboard.press("Escape");
   await page.evaluate(() => { (window as any).failGrades = false; });
   await page.clock.fastForward(150_000);

@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { backgroundHarness } from "./helpers/background.mjs";
 
 const source = readFileSync("public/background.js", "utf8");
 const portalUrl = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main";
 const koanSource = source.slice(source.indexOf("let koanProbeTask;"), source.indexOf("function wait(milliseconds)"));
 const cleSource = source.slice(source.indexOf("const cleProbeTasks ="), source.indexOf("async function findCleTab("));
-const koanProbe = () => new Function("KOAN_PORTAL_URL", `${koanSource}; return probeKoanLogin;`)(portalUrl);
+const koanProbe = () => backgroundHarness({ fetch: (...args) => globalThis.fetch(...args) }).context.probeKoanLogin;
 const deferred = () => {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -21,10 +22,12 @@ function loginHarness(ready = false) {
   const ensureTab = vi.fn(async () => ({ id: 1 }));
   const noop = async () => {};
   const loginSource = source.slice(source.indexOf("const KOAN_LOGIN_POLL_INTERVAL_MS"), source.indexOf("const cleProbeTasks ="));
-  const login = new Function("probeKoanLogin", "openLoginTab", "wait", "tabExists", "ensureKoanTab", "readManualFlow", "clearManualFlow", "focusTab", "waitForTabComplete", "returnToDashboard", "chrome", "KOAN_PORTAL_URL", "rememberLoginTab", `let koanLoginTask; ${loginSource}; return ensureKoanLogin;`)(
-    probe, open, ms => new Promise(resolve => setTimeout(resolve, ms)), exists, ensureTab,
-    async () => null, noop, noop, noop, noop, { tabs: { remove: noop } }, portalUrl, noop,
-  );
+  const { context } = backgroundHarness();
+  Object.assign(context, { probeKoanLogin: probe, openLoginTab: open, tabExists: exists,
+    ensureKoanTab: ensureTab, readManualFlow: async () => null, clearManualFlow: noop,
+    focusTab: noop, waitForTabComplete: noop, returnToDashboard: noop,
+    rememberLoginTab: noop, findLoginTab: async () => null, confirmAuthentication: noop });
+  const login = context.ensureKoanLogin;
   return { login, probe, open, exists };
 }
 
@@ -38,7 +41,7 @@ describe("KOAN authentication polling", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(probe).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(85_000);
-    expect(await result).toBeInstanceOf(Error);
+    expect(await result).toMatchObject({ message: expect.stringContaining("認証が完了していません") });
     expect(probe).toHaveBeenCalledTimes(19);
   });
 
@@ -78,12 +81,12 @@ describe("authentication request sharing without a result cache", () => {
   it("twenty simultaneous KOAN checks send one request and a later check observes logout", async () => {
     const response = deferred();
     const fetch = vi.fn().mockReturnValueOnce(response.promise).mockResolvedValue({
-      ok: true, url: portalUrl, text: async () => "<p>Login</p>",
+      ok: true, url: portalUrl, text: async () => '<form><input name="USER_PASSWORD"></form>',
     });
     vi.stubGlobal("fetch", fetch);
     const probe = koanProbe();
     const checks = Array.from({ length: 20 }, () => probe());
-    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     response.resolve({ ok: true, url: portalUrl, text: async () => '<div id="portal-body"></div>' });
     expect((await Promise.all(checks)).every(result => result.ok)).toBe(true);
     expect((await probe()).ok).toBe(false);
@@ -100,8 +103,8 @@ describe("authentication request sharing without a result cache", () => {
     const first = probe();
     const second = probe();
     response.resolve(Promise.reject(new Error("synthetic network failure")));
-    expect((await first).ok).toBe(false);
-    expect((await second).ok).toBe(false);
+    await expect(first).rejects.toMatchObject({ kind: "network" });
+    await expect(second).rejects.toMatchObject({ kind: "network" });
     expect((await probe()).ok).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
@@ -113,15 +116,14 @@ describe("authentication request sharing without a result cache", () => {
       pending.set(target.tabId, request);
       return request.promise;
     });
-    const probe = new Function("chrome", "withTimeout", "CLE_PROBE_URL", `${cleSource}; return cleApiReady;`)(
-      { scripting: { executeScript } }, task => task, "https://example.invalid/summary",
-    );
-    const checks = [probe(1), probe(1), probe(2), probe(2)];
-    expect(executeScript).toHaveBeenCalledTimes(2);
+    const probe = backgroundHarness({ execute: executeScript }).context.cleApiReady;
+    const checks = [probe(1), probe(1), probe(2), probe(2)].map(task => task.catch(error => error.kind));
+    await vi.waitFor(() => expect(executeScript).toHaveBeenCalledTimes(2));
     pending.get(1).resolve([{ result: { ok: true, contentType: "application/json" } }]);
     pending.get(2).resolve(Promise.reject(new Error("synthetic unavailable tab")));
-    expect(await Promise.all(checks)).toEqual([true, true, false, false]);
+    expect(await Promise.all(checks)).toEqual([true, true, "network", "network"]);
     const later = probe(2);
+    await vi.waitFor(() => expect(executeScript).toHaveBeenCalledTimes(3));
     pending.get(2).resolve([{ result: { ok: true, contentType: "application/json" } }]);
     expect(await later).toBe(true);
     expect(executeScript).toHaveBeenCalledTimes(3);

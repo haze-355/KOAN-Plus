@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { webcrypto } from "node:crypto";
+import { memoryArea } from "./helpers/background.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const source = readFileSync("public/background.js", "utf8");
@@ -41,7 +43,7 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   const query = vi.fn(async ({ url }) => [...tabs.values()].filter(tab =>
     (Array.isArray(url) ? url : [url]).some(pattern => tab.url.startsWith(pattern.replace(/\*$/, ""))),
   ).map(tab => ({ ...tab })));
-  const storage = { session: {
+  const storage = { local: memoryArea({}), session: {
     get: async key => key ? { [key]: stored[key] } : { ...stored },
     set: async values => Object.assign(stored, values),
     remove: async key => {
@@ -59,15 +61,17 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     runtime: { id: "synthetic", getURL: path => `chrome-extension://synthetic/${path}`, onMessage: { addListener() {} } },
     tabs: { get, create, update, remove, query, onRemoved: { addListener() {} } },
     windows: { update: vi.fn(async () => {}) },
-    storage: sessionAvailable ? storage : {},
+    storage: sessionAvailable ? storage : { local: storage.local },
     scripting: { executeScript: vi.fn(async ({ target }) => [{ result: {
       ok: Boolean(ready.cle && tabs.get(target.tabId)?.url.startsWith(origins.cle)),
+      status: ready.cle ? 200 : 401,
       contentType: "application/json",
     } }]) },
   };
   let context;
   const restart = () => {
-    context = vm.createContext({ URL, TextEncoder, TextDecoder, Date, AbortController, setTimeout, clearTimeout, fetch, chrome });
+    context = vm.createContext({ URL, TextEncoder, TextDecoder, Date, crypto: webcrypto, AbortController, setTimeout, clearTimeout, fetch, chrome });
+    vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
     vm.runInContext(source, context);
   };
   restart();

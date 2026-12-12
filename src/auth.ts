@@ -1,3 +1,5 @@
+import { requestFailure, responseFailure, type FailureResponse } from "./request-error";
+
 export type AuthSettings = {
   configured: boolean;
   enabled: boolean;
@@ -49,7 +51,7 @@ export async function requestAuthenticationInfoPermission(): Promise<boolean> {
   }
 }
 
-type AuthResponse = AuthSettings & {
+type AuthResponse = AuthSettings & FailureResponse & {
   ok: boolean;
   error?: string;
   loginStarted?: boolean;
@@ -74,10 +76,11 @@ async function sendAuthMessage(message: unknown): Promise<AuthResponse> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     throw new Error("自動ログイン設定はブラウザ拡張機能から開いてください。");
   }
-  const response = requireRuntimeResponse(
-    await chrome.runtime.sendMessage(message) as AuthResponse | null | undefined,
-  );
-  if (!response.ok) throw new Error(response.error || "自動ログイン設定の更新に失敗しました。");
+  let result;
+  try { result = await chrome.runtime.sendMessage(message) as AuthResponse | null | undefined; }
+  catch { throw requestFailure("network"); }
+  const response = requireRuntimeResponse(result);
+  if (!response.ok) throw response.kind ? responseFailure(response) : new Error(response.error || "自動ログイン設定の更新に失敗しました。");
   return response;
 }
 
@@ -113,6 +116,10 @@ export function ensureKoanLogin(options?: { requireTab?: boolean }) {
 
 export function ensureCleLogin() {
   return sendAuthMessage({ type: "auth-ensure-cle" });
+}
+
+export function reconnectAfterMfa() {
+  return sendAuthMessage({ type: "auth-mfa-reconnect" });
 }
 
 export function refreshCleLogin() {
@@ -169,16 +176,17 @@ export async function getSavedMfaSecrets(): Promise<MfaSecrets> {
 
 export async function checkLoginStatus(): Promise<{ koanLoggedIn: boolean; cleLoggedIn: boolean }> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
-    return { koanLoggedIn: false, cleLoggedIn: false };
+    throw requestFailure("network");
   }
-  const response = requireRuntimeResponse(
-    await chrome.runtime.sendMessage({ type: "auth-check-login" }) as {
+  const response = await sendAuthMessage({ type: "auth-check-login" }) as unknown as {
       ok: boolean;
       koanLoggedIn: boolean;
       cleLoggedIn: boolean;
       error?: string;
-    } | null | undefined,
-  );
-  if (!response.ok) throw new Error(response.error || "ログイン状態の確認に失敗しました。");
+      kind?: FailureResponse["kind"];
+      status?: number;
+      retryAt?: number;
+    };
+  if (typeof response.koanLoggedIn !== "boolean" || typeof response.cleLoggedIn !== "boolean") throw requestFailure("structure");
   return { koanLoggedIn: response.koanLoggedIn, cleLoggedIn: response.cleLoggedIn };
 }

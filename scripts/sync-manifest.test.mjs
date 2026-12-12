@@ -50,3 +50,33 @@ it("keeps Firefox shared fields and permissions in sync while allowing browser-s
   expect(() => assertFirefoxManifestParity(chrome, { ...firefox, host_permissions: [] })).toThrow("host_permissions");
   expect(() => assertFirefoxManifestParity(chrome, { ...firefox, permissions: chrome.permissions })).toThrow("permissions");
 });
+
+it.each(["manifest.json", "public/manifest.json", "public/manifest.firefox.json"])(
+  "limits browser grants and content script matches in %s",
+  async (file) => {
+    const manifest = JSON.parse(await readFile(join(projectRoot, file), "utf8"));
+    const allowedHosts = [
+      "https://koan.osaka-u.ac.jp/*",
+      "https://www.cle.osaka-u.ac.jp/*",
+      "https://ou-idp.auth.osaka-u.ac.jp/*",
+      "https://auth-mfa.auth.osaka-u.ac.jp/*",
+    ];
+    const allowedScriptMatches = [
+      "https://www.cle.osaka-u.ac.jp/*",
+      "https://ou-idp.auth.osaka-u.ac.jp/idp/*",
+      "https://auth-mfa.auth.osaka-u.ac.jp/*",
+    ];
+    const allowedPermissions = ["scripting", "storage", "tabs", "downloads", "downloads.ui"];
+
+    for (const field of ["host_permissions", "optional_host_permissions"]) {
+      for (const host of manifest[field] ?? []) expect(allowedHosts).toContain(host);
+    }
+    for (const field of ["permissions", "optional_permissions"]) {
+      for (const permission of manifest[field] ?? []) expect(allowedPermissions).toContain(permission);
+    }
+    for (const script of manifest.content_scripts ?? []) {
+      for (const match of script.matches) expect(allowedScriptMatches).toContain(match);
+    }
+    expect(manifest.externally_connectable).toBeUndefined();
+  },
+);

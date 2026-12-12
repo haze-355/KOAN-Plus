@@ -1,4 +1,7 @@
 import { MANUAL_REFRESH_TTL_MS } from "./sync";
+import { httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
+import { loadCache, saveCache, loadGradesCache } from "./storage";
+import { applyCacheOwnership, documentCacheOwner, ownerView, type CacheOwnership } from "./cache-owner";
 
 const BASE_URL = "https://koan.osaka-u.ac.jp/campusweb/";
 export const PORTAL_URL = `${BASE_URL}campusportal.do?page=main`;
@@ -108,7 +111,22 @@ export type Notice = {
   live: boolean;
   isNew?: boolean;
 };
-export type KoanData = {
+type NoticeCursor = {
+  nextPage: number;
+  head: string;
+  boundary: string;
+  seen: string[];
+  signatures: string[];
+  changed: boolean;
+};
+export type SnapshotGenreState = {
+  state: "unfetched" | "partial" | "failed" | "ready";
+  count: number;
+  checkedAt: string | null;
+  coverage?: "all" | "prefix";
+  cursor?: NoticeCursor;
+};
+export type KoanData = CacheOwnership & {
   schedule: ScheduleItem[];
   courses: CourseRegistration[];
   changes: ChangeItem[];
@@ -127,6 +145,8 @@ export type KoanData = {
   snapshotGenreSyncAt?: Record<string, string>;
   snapshotGenreVersions?: Record<string, number>;
   snapshotComplete?: boolean;
+  snapshotState?: SnapshotGenreState["state"];
+  snapshotGenres?: Record<string, SnapshotGenreState>;
   warnings?: string[];
 };
 export type GradeHistoryItem = {
@@ -157,7 +177,7 @@ export type TermGpa = {
   term: string;
   gpa: string;
 };
-export type GradeData = {
+export type GradeData = CacheOwnership & {
   creditsTotal: number | null;
   cumulativeGpa: string;
   termGpas: TermGpa[];
@@ -168,6 +188,25 @@ export type GradeData = {
 };
 
 const normalize = (value: unknown) => String(value || "").replace(/\s+/g, " ").trim();
+export const KOAN_OWNER_RESOURCES = {
+  schedule: ["schedule", "scheduleUpdatedAt", "futureScheduleUpdatedAt"],
+  courses: ["courses", "coursesUpdatedAt"],
+  changes: ["changes", "changesUpdatedAt", "futureChangesUpdatedAt"],
+  surveys: ["surveys", "surveysUpdatedAt"],
+  notices: ["notices", "noticesUpdatedAt", "snapshotUpdatedAt", "snapshotVersion", "snapshotGenreSyncAt", "snapshotGenreVersions", "snapshotComplete", "snapshotState", "snapshotGenres"],
+} as const;
+
+function emptyKoanData(data: KoanData): KoanData {
+  return { ...data, schedule: [], courses: [], changes: [], surveys: [], notices: [],
+    lightUpdatedAt: null, scheduleUpdatedAt: null, futureScheduleUpdatedAt: null, coursesUpdatedAt: null,
+    changesUpdatedAt: null, futureChangesUpdatedAt: null, surveysUpdatedAt: null, noticesUpdatedAt: null,
+    snapshotUpdatedAt: null, snapshotVersion: undefined, snapshotGenreSyncAt: {}, snapshotGenreVersions: {},
+    snapshotComplete: false, snapshotState: "unfetched", snapshotGenres: {} };
+}
+
+export function visibleKoanData(data: KoanData, owner = data.ownerHash) {
+  return ownerView(data, emptyKoanData(data), KOAN_OWNER_RESOURCES, owner);
+}
 const pause = (milliseconds: number) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 const htmlRequests = new Map<string, Promise<{ doc: Document; url: string }>>();
@@ -207,6 +246,7 @@ async function fetchHtml(url: string, options?: RequestInit) {
   const existing = key ? htmlRequests.get(key) : undefined;
   if (existing) return existing;
   const request = (async () => {
+    await universityWait("koan");
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -216,18 +256,24 @@ async function fetchHtml(url: string, options?: RequestInit) {
         ...options,
         signal: controller.signal,
       });
-      if (!response.ok) {
-        throw new Error(`KOANの取得に失敗しました (${response.status})。`);
-      }
+      const until = serverRetryAt(response.headers?.get("retry-after"));
+      if (until) await universityWait("koan", until);
+      const failure = httpFailure(response.status, until);
+      if (failure) throw failure;
+      if (!response.ok) throw requestFailure("network");
+      const text = await response.text();
+      const htmlError = pageFailure(text, response.url);
+      if (htmlError) throw htmlError;
       requireKoanUrl(response.url);
       return {
-        doc: new DOMParser().parseFromString(await response.text(), "text/html"),
+        doc: new DOMParser().parseFromString(text, "text/html"),
         url: response.url,
       };
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
-        throw new Error("KOANの応答が15秒以内に返りませんでした。");
+        throw requestFailure("network");
       }
+      if (error instanceof TypeError) throw requestFailure("network");
       throw error;
     } finally {
       window.clearTimeout(timeout);
@@ -463,6 +509,7 @@ function latestTimestamp(values: Array<string | null | undefined>) {
 }
 
 export function isKoanCacheFresh(data: KoanData, refreshRecent = false) {
+  data = visibleKoanData(data);
   const recentTtl = refreshRecent ? MANUAL_REFRESH_TTL_MS : LIGHT_REFRESH_TTL_MS;
   // Older cache records predate these independently refreshed datasets. Treat
   // them as stale instead of borrowing lightUpdatedAt and silently skipping the
@@ -535,9 +582,10 @@ type KoanTabResponse = {
   status: number;
   text: string;
   url: string;
+  retryAfter?: string;
 };
 
-type KoanTabMessage = {
+type KoanTabMessage = FailureResponse & {
   ok: boolean;
   response?: KoanTabResponse;
   error?: string;
@@ -577,8 +625,11 @@ async function fetchHtmlFromKoanTab(
     "成績取得から応答がありませんでした。保存済みデータを保持し、再試行します。",
   );
   if (!result.ok || !result.response) {
-    throw new Error(result.error || "KOANタブから応答を取得できませんでした。");
+    throw responseFailure(result);
   }
+  const failure = httpFailure(result.response.status, serverRetryAt(result.response.retryAfter))
+    || pageFailure(result.response.text, result.response.url);
+  if (failure) throw failure;
   if (!result.response.ok) {
     throw new Error(`KOANの取得に失敗しました (${result.response.status})。`);
   }
@@ -1301,6 +1352,15 @@ export function noticeKey(notice: Notice) {
     : `${url.pathname}${url.search}`;
 }
 
+function snapshotNoticeKey(notice: Notice) {
+  const url = new URL(notice.href);
+  url.searchParams.delete("_flowExecutionKey");
+  url.searchParams.delete("jsessionid");
+  url.pathname = url.pathname.replace(/;jsessionid=[^/;]*/gi, "");
+  url.searchParams.sort();
+  return noticeKey({ ...notice, href: url.href });
+}
+
 function isImportantNotice(notice: Notice) {
   return notice.priority === "○" ||
     /重要|要確認|締切|期限|停止|休講|変更|試験/.test(notice.title);
@@ -1357,10 +1417,10 @@ export function retainNotices(notices: Notice[]): NoticeRetentionResult {
   return { notices: kept, warnings, dropped };
 }
 
-export function mergeNotices(notices: Notice[], warningSink?: string[]) {
+export function mergeNotices(notices: Notice[], warningSink?: string[], retain = true, keyOf = noticeKey) {
   const merged = new Map<string, Notice>();
   for (const notice of notices) {
-    const key = noticeKey(notice);
+    const key = keyOf(notice);
     const previous = merged.get(key);
     merged.set(key, {
       ...previous,
@@ -1371,6 +1431,7 @@ export function mergeNotices(notices: Notice[], warningSink?: string[]) {
       live: Boolean(previous?.live || notice.live),
     });
   }
+  if (!retain) return [...merged.values()];
   const retained = retainNotices([...merged.values()]);
   warningSink?.push(...retained.warnings);
   return retained.notices;
@@ -1396,6 +1457,10 @@ export async function refreshLight(
     onProgress?: (value: string) => void;
   },
 ) {
+  const storedPrevious = previous;
+  previous = visibleKoanData(previous);
+  const completedResources = new Set<string>();
+  const partialResources = new Set<string>();
   const force = Boolean(options?.force);
   if (!force) requireRetryAvailable(LIGHT_FAILURE_KEY, "KOAN通常更新");
   if (!force) {
@@ -1451,6 +1516,9 @@ export async function refreshLight(
       }
       : await fetchHtml(PORTAL_URL);
     requireLogin(portal.doc);
+    const owner = await documentCacheOwner(portal.doc);
+    if (!owner && storedPrevious.ownerHash) warnings.push("利用者を確認できないため、以前のデータを保持しました。");
+    if (owner) previous = visibleKoanData(storedPrevious, owner);
     markDone("ポータル");
     const [
       scheduleResult,
@@ -1470,6 +1538,7 @@ export async function refreshLight(
         })
         : fetchScheduleRange(!futureScheduleFresh)
           .then((pages) => {
+            (!futureScheduleFresh ? completedResources : partialResources).add("schedule");
             markDone(!futureScheduleFresh ? "8週間時間割" : "当月時間割");
             return {
               pages,
@@ -1497,6 +1566,7 @@ export async function refreshLight(
         })
         : fetchHtml(COURSE_REGISTRATION_URL)
           .then((result) => {
+            completedResources.add("courses");
             markDone("履修授業");
             return { courses: mergeCourses(parseCourseRegistrations(result.doc)), updatedAt: now };
           })
@@ -1517,6 +1587,7 @@ export async function refreshLight(
           return result;
         })
         : fetchChangesRange(!futureChangesFresh).then((result) => {
+          (!futureChangesFresh ? completedResources : partialResources).add("changes");
           markDone(!futureChangesFresh ? "8週間休講補講" : "今週の休講補講");
           return {
             changes: !futureChangesFresh
@@ -1549,6 +1620,7 @@ export async function refreshLight(
         })
         : fetchHtml(SURVEYS_URL).then((result) => {
           requireSurveyRoot(result.doc);
+          completedResources.add("surveys");
           markDone("アンケート");
           return { surveys: parseSurveys(result.doc), updatedAt: now };
         }).catch((error) => {
@@ -1568,6 +1640,7 @@ export async function refreshLight(
         })
         : fetchHtml(BOARD_URL).then((board) => {
           requireBoardRoot(board.doc);
+          partialResources.add("notices");
           markDone("新着掲示");
           return { board, updatedAt: now };
         }).catch((error) => {
@@ -1606,6 +1679,7 @@ export async function refreshLight(
         ]
         : previous.notices,
       warnings,
+      previous.snapshotComplete !== false,
     );
     const lightUpdatedAt = latestTimestamp([
       scheduleResult.updatedAt,
@@ -1633,7 +1707,11 @@ export async function refreshLight(
       warnings,
     };
     safeStorageRemove(LIGHT_FAILURE_KEY);
-    return result;
+    const owned = applyCacheOwnership(storedPrevious, { ...previous, ...result }, owner,
+      [...completedResources], KOAN_OWNER_RESOURCES, [...partialResources]);
+    return { ...result, ...Object.fromEntries(Object.keys(result).map(key => [key, owned[key as keyof KoanData]])),
+      ownerHash: owned.ownerHash, resourceOwners: owned.resourceOwners, pendingResources: owned.pendingResources, retainedResources: owned.retainedResources,
+      freshNotices: boardResult.board ? unread : null } as typeof result & CacheOwnership & { freshNotices: Notice[] | null };
   } catch (error) {
     recordFailure(LIGHT_FAILURE_KEY);
     throw error;
@@ -1641,6 +1719,39 @@ export async function refreshLight(
     options?.onProgress?.("");
     release();
   }
+}
+
+export function mergeKoanLightUpdate(current: KoanData, update: Partial<KoanData> & { freshNotices?: Notice[] | null }, started = current): KoanData {
+  const { freshNotices, ...fields } = update;
+  if (current.ownerHash && started.ownerHash !== current.ownerHash && update.ownerHash !== current.ownerHash) return current;
+  const next = { ...current, ...fields };
+  if (current.notices === started.notices || (current.ownerHash && update.ownerHash && current.ownerHash !== update.ownerHash)) return next;
+  // A snapshot can finish while the light request is in flight. Apply only
+  // freshly read rows, never its inherited cache, to avoid resurrecting removals.
+  const owner = update.ownerHash || current.ownerHash;
+  const viewed = visibleKoanData(current, owner);
+  const notices = mergeNotices([...(freshNotices ? viewed.notices.map(notice => ({ ...notice, isNew: false, live: false, unread: false })) : viewed.notices),
+    ...(freshNotices || [])], undefined, viewed.snapshotComplete !== false);
+  const oldOwner = current.resourceOwners?.notices || current.ownerHash;
+  next.resourceOwners = { ...next.resourceOwners, ...(oldOwner ? { notices: oldOwner } : {}) };
+  next.pendingResources = { ...next.pendingResources };
+  next.retainedResources = { ...next.retainedResources };
+  if (owner && oldOwner && oldOwner !== owner) {
+    next.notices = current.notices;
+    next.retainedResources.notices = current.retainedResources?.notices || [];
+    next.pendingResources.notices = { ownerHash: owner, values: {
+      ...current.pendingResources?.notices?.values, notices,
+      noticesUpdatedAt: fields.noticesUpdatedAt || viewed.noticesUpdatedAt,
+    } };
+  } else {
+    next.notices = notices;
+    delete next.pendingResources.notices;
+    delete next.retainedResources.notices;
+  }
+  for (const key of KOAN_OWNER_RESOURCES.notices) {
+    if (key !== "notices" && key !== "noticesUpdatedAt") (next as Record<string, unknown>)[key] = current[key];
+  }
+  return next;
 }
 
 type GenreResult = {
@@ -1651,171 +1762,353 @@ type GenreResult = {
   stop?: boolean;
 };
 
+type SnapshotUpdate = CacheOwnership & Pick<KoanData, "notices" | "snapshotUpdatedAt" | "snapshotVersion" |
+  "snapshotGenreSyncAt" | "snapshotGenreVersions" | "snapshotComplete" | "snapshotState" | "snapshotGenres" | "warnings">;
+
+function genreState(value: SnapshotGenreState | undefined): SnapshotGenreState {
+  if (!value || !["unfetched", "partial", "failed", "ready"].includes(value.state)) {
+    return { state: "unfetched", count: 0, checkedAt: null };
+  }
+  const cursor = value.cursor;
+  const valid = cursor && Number.isSafeInteger(cursor.nextPage) && cursor.nextPage >= 2 &&
+    typeof cursor.head === "string" && typeof cursor.boundary === "string" && typeof cursor.changed === "boolean" &&
+    Array.isArray(cursor.seen) && cursor.seen.every(key => typeof key === "string") &&
+    Array.isArray(cursor.signatures) && cursor.signatures.every(signature => typeof signature === "string") &&
+    cursor.signatures.length === cursor.nextPage - 1;
+  return {
+    state: cursor && !valid ? "failed" : value.state,
+    count: Number.isSafeInteger(value.count) && value.count >= 0 ? value.count : 0,
+    checkedAt: typeof value.checkedAt === "string" ? value.checkedAt : null,
+    ...(value.coverage === "all" || value.coverage === "prefix" ? { coverage: value.coverage } : {}),
+    ...(valid ? { cursor: { ...cursor, seen: [...cursor.seen], signatures: [...cursor.signatures] } } : {}),
+  };
+}
+
+class NoticeCrawlStop extends Error {
+  constructor(message: string, readonly timedOut = false) { super(message); }
+}
+
+function boardNavigation(href: string, base: string) {
+  const url = new URL(href, base);
+  requireKoanUrl(url.href);
+  if (url.searchParams.get("seqNo") || ["_eventId", "event"].some(key =>
+    /^(?:read|detail|confirm|delete|update|insert|submit|register|save|displayMidoku)$/i.test(url.searchParams.get(key) || ""))) {
+    throw new Error("掲示一覧のページ送りを確認できませんでした。");
+  }
+  return url.href;
+}
+
 async function fetchGenre(
   root: { doc: Document; url: string },
   genre: string,
   deadline: number,
   knownKeys: Set<string>,
   stopAtKnown: boolean,
+  previous: SnapshotGenreState,
+  checkpoint: (items: Notice[], state: SnapshotGenreState, authoritative: boolean, members?: string[]) => boolean,
 ): Promise<GenreResult> {
-  requireTimeBudget(deadline, "掲示同期は3分で中断しました。時間を置いて再試行してください。");
-  const link = [...root.doc.querySelectorAll("a")].find(
-    (item) => normalize(item.textContent) === genre,
-  );
-  if (!link) {
-    throw new Error(`${genre}の掲示リンクを確認できませんでした。`);
-  }
-  await pause(BOARD_REQUEST_GAP_MS);
-  requireTimeBudget(deadline, "掲示同期は3分で中断しました。時間を置いて再試行してください。");
-  let page = await fetchHtml(new URL(link.getAttribute("href") || "", root.url).href);
-  const notices: Notice[] = [];
+  type Page = { doc: Document; url: string; notices: Notice[]; next: string | null };
+  let cursor = previous.cursor;
+  const resumed = Boolean(cursor);
+  let state: SnapshotGenreState = { ...previous, state: "partial", coverage: undefined, cursor };
+  const pages = new Map<number, Page>();
   const visited = new Set<string>();
-  let knownOnlyPages = 0;
-  let newPages = 0;
-  for (let index = 0; index < MAX_BOARD_TRAVERSE_PAGES_PER_GENRE; index += 1) {
-    if (!findBoardTable(page.doc, false) && !isEmptyNoticePage(page.doc)) {
-      return {
-        notices, complete: false, failed: true, stop: true,
-        warning: "掲示一覧を確認できませんでした。",
-      };
+  const notices: Notice[] = [];
+  let requests = 0, newPages = 0, knownOnlyPages = 0;
+  let complete = false, warning = "";
+  const save = (items: Notice[], authoritative = false) => {
+    if (!checkpoint(items, state, authoritative, authoritative ? cursor?.seen : undefined)) throw new Error("掲示の途中保存に失敗したため、巡回を中断しました。");
+  };
+  const budget = () => {
+    if (Date.now() >= deadline) throw new NoticeCrawlStop("制限時間に達したため次回へ継続します", true);
+    if (requests >= MAX_BOARD_TRAVERSE_PAGES_PER_GENRE || newPages >= MAX_BOARD_PAGES_PER_GENRE) {
+      throw new NoticeCrawlStop(requests + "ページで中断しました");
     }
-    const pageNotices = parseNotices(page.doc, page.url);
-    notices.push(...pageNotices);
-    const onlyKnown = pageNotices.length > 0 &&
-      pageNotices.every((notice) => knownKeys.has(noticeKey(notice)));
-    knownOnlyPages = onlyKnown ? knownOnlyPages + 1 : 0;
-    if (!onlyKnown) newPages += 1;
-    const next = [...page.doc.querySelectorAll("a")].find(
-      (item) => normalize(item.textContent) === "次へ >>",
-    );
-    if (!next || (stopAtKnown && knownOnlyPages >= 2)) {
-      return { notices, complete: true };
+  };
+  const consume = (page: Page, number: number, verification: boolean) => {
+    const items = page.notices, keys = items.map(snapshotNoticeKey), signature = JSON.stringify(keys);
+    // A changed head starts a fresh pass using this response, without fetching it twice.
+    if (!cursor || number === 1 && (!page.next || cursor.head !== signature || cursor.changed)) {
+      cursor = { nextPage: 1, head: signature, boundary: "", seen: [], signatures: [], changed: false };
+      verification = false;
     }
-    if (newPages >= MAX_BOARD_PAGES_PER_GENRE || index === MAX_BOARD_TRAVERSE_PAGES_PER_GENRE - 1) {
-      return { notices, complete: false, warning: `${index + 1}ページで中断しました` };
+    if (verification && number > 1 && cursor.signatures[number - 1] !== signature) {
+      const head = pages.get(1)!, firstKeys = head.notices.map(snapshotNoticeKey), firstSignature = JSON.stringify(firstKeys);
+      // Keep the fetched boundary page. Reuse it when the fresh pass reaches it.
+      cursor = { nextPage: 2, head: firstSignature, boundary: firstSignature,
+        seen: firstKeys, signatures: [firstSignature], changed: false };
+      state = { state: "partial", count: firstKeys.length, checkedAt: previous.checkedAt, cursor };
+      save(items);
+      return;
     }
-    const nextUrl = new URL(next.getAttribute("href") || "", page.url).href;
-    if (visited.has(nextUrl)) {
-      return { notices, complete: false, warning: "ページ送りが循環したため中断しました", failed: true };
+    if (!verification) {
+      if (keys.length && cursor.signatures.some((old, index) => index !== number - 1 && old === signature)) {
+        state = { ...state, state: "failed", cursor: undefined };
+        save(items);
+        throw new Error("ページ送りが循環したため中断しました");
+      }
+      if (keys.some(key => cursor!.seen.includes(key))) cursor.changed = true;
+      cursor.nextPage = number + 1;
+      cursor.boundary = signature;
+      cursor.signatures[number - 1] = signature;
     }
-    visited.add(nextUrl);
+    cursor.seen = [...new Set([...cursor.seen, ...keys])];
+    const onlyKnown = keys.length > 0 && keys.every(key => knownKeys.has(key));
+    if (!verification) knownOnlyPages = onlyKnown ? knownOnlyPages + 1 : 0;
+    state = { state: "partial", count: cursor.seen.length, checkedAt: previous.checkedAt, cursor };
+    if (!verification && (!page.next || stopAtKnown && knownOnlyPages >= 2)) {
+      const full = !page.next;
+      if (!full || !cursor.changed) {
+        complete = true;
+        state = { state: "ready", count: cursor.seen.length, checkedAt: new Date().toISOString(), coverage: full ? "all" : "prefix" };
+        save(items, full);
+      } else {
+        state = { ...state, cursor: undefined };
+        warning = "一覧の位置ずれを検出したため、削除を保留し次回に再確認します";
+        save(items);
+      }
+    } else {
+      save(items);
+    }
+  };
+  const read = async (url: string, number: number, verification = false): Promise<Page> => {
+    budget();
+    if (visited.has(url)) throw new Error("ページ送りが循環したため中断しました");
     await pause(BOARD_REQUEST_GAP_MS);
-    if (Date.now() >= deadline) {
-      return { notices, complete: false, warning: "制限時間に達したため次回へ継続します", stop: true };
+    budget();
+    requests++;
+    visited.add(url);
+    const response = await fetchHtml(url);
+    const table = findBoardTable(response.doc, false);
+    const rows = table ? [...table.querySelectorAll("tr")].slice(boardHeaderRowIndex(table, false) + 1) : [];
+    const expectedRows = rows.filter(row => row.querySelectorAll("td").length >= 4 && normalize(row.textContent)).length;
+    const empty = expectedRows === 0 && isEmptyNoticePage(response.doc);
+    const listForm = response.doc.querySelector?.("#keijiReferForm, #keijiDeleteGakuseiForm");
+    if (!table && !(empty && listForm)) throw new Error("掲示一覧を確認できませんでした。");
+    const items = parseNotices(response.doc, response.url);
+    const anchors = [...response.doc.querySelectorAll("a")];
+    const next = anchors.find(link => normalize(link.textContent) === "次へ >>");
+    if (!items.length && (next || table && !empty && rows.some(row => normalize(row.textContent)))) {
+      throw new Error("掲示一覧の空応答を確認できませんでした。");
     }
-    try {
-      page = await fetchHtml(nextUrl);
-    } catch (error) {
-      return {
-        notices, complete: false, failed: true, stop: true,
-        warning: error instanceof Error ? error.message : String(error),
-      };
+    if (items.length < expectedRows) {
+      notices.push(...items);
+      state = { ...state, state: "failed" };
+      save(items);
+      throw new Error("掲示一覧に解析できない行があるため、取得済み分を保持しました。");
     }
+    const page: Page = { ...response, notices: items,
+      next: next ? next.getAttribute("href") || response.url : null };
+    pages.set(number, page);
+    notices.push(...items);
+    if (!items.length || !items.every(notice => knownKeys.has(snapshotNoticeKey(notice)))) newPages++;
+    consume(page, number, verification);
+    return page;
+  };
+  const jump = (page: Page, number: number): string | null => {
+    for (const link of [...page.doc.querySelectorAll("a")]) {
+      if (normalize(link.textContent) !== String(number)) continue;
+      try { return boardNavigation(link.getAttribute("href") || "", page.url); } catch { /* Ignore non-navigation links. */ }
+    }
+    const head = pages.get(1);
+    if (!head?.next) return null;
+    let next: URL;
+    try { next = new URL(head.next, head.url); } catch { return null; }
+    const first = new URL(head.url);
+    for (const key of ["page", "pageNo", "pageNumber", "pageIndex", "currentPage", "offset", "start", "startIndex"]) {
+      const target = next.searchParams.get(key);
+      if (!target || !/^\d+$/.test(target)) continue;
+      const value = Number(target), current = first.searchParams.get(key);
+      let start: number, step: number;
+      if (current !== null && /^\d+$/.test(current)) {
+        start = Number(current); step = value - start;
+      } else if (/offset|start/i.test(key)) {
+        if (key !== "offset" || value !== head.notices.length) continue;
+        start = 0; step = value;
+      } else if (value === 1 || value === 2) {
+        start = value - 1; step = 1;
+      } else continue;
+      const position = start + (number - 1) * step;
+      if (step <= 0 || !Number.isSafeInteger(position)) continue;
+      next.searchParams.set(key, String(position));
+      return boardNavigation(next.href, head.url);
+    }
+    return null;
+  };
+  const reach = async (number: number, verification: boolean): Promise<Page> => {
+    const cached = pages.get(number);
+    if (cached) {
+      if (!verification && cursor?.nextPage === number) consume(cached, number, false);
+      return cached;
+    }
+    let index = Math.max(...[...pages.keys()].filter(value => value < number));
+    let page = pages.get(index)!;
+    // Sequential reads always use the source's actual next link.
+    const direct = number > index + 1 ? jump(page, number) : null;
+    if (direct) return read(direct, number, verification);
+    // An opaque next-link can only be followed through its current live flow.
+    // Bridge pages are checkpointed and charged against the same request budget.
+    while (index < number) {
+      if (!page.next) throw new Error("掲示一覧の再開位置を確認できませんでした。");
+      index++;
+      const cachedStep = pages.get(index);
+      if (cachedStep) {
+        page = cachedStep;
+        consume(page, index, index < number || verification);
+      } else page = await read(boardNavigation(page.next, page.url), index, index < number || verification);
+    }
+    return page;
+  };
+  try {
+    const link = [...root.doc.querySelectorAll("a")].find(item => normalize(item.textContent) === genre);
+    if (!link) throw new Error(genre + "の掲示リンクを確認できませんでした。");
+    const head = await read(boardNavigation(link.getAttribute("href") || "", root.url), 1, resumed);
+    if (!complete && cursor && head.next) {
+      const target = cursor.nextPage;
+      if (resumed && target > 2) await reach(target - 1, true);
+      while (!complete && state.cursor) await reach(cursor.nextPage, false);
+    }
+    return { notices, complete, ...(warning ? { warning } : {}) };
+  } catch (error) {
+    const paused = error instanceof NoticeCrawlStop;
+    const cyclic = error instanceof Error && /循環|再開位置/.test(error.message);
+    state = { ...state, state: paused ? "partial" : "failed", ...(cyclic ? { cursor: undefined } : {}) };
+    // Keep the last successful cursor when the next page or a save fails.
+    checkpoint([], state, false);
+    return { notices, complete: false, warning: error instanceof Error ? error.message : "掲示の取得に失敗しました。",
+      failed: !paused, stop: !paused || error.timedOut };
   }
-  return { notices, complete: false };
 }
 
 export async function refreshSnapshot(
   previous: KoanData,
   onProgress?: (value: string) => void,
-) {
+  onCheckpoint?: (value: SnapshotUpdate) => void,
+): Promise<SnapshotUpdate> {
   requireRetryAvailable(SNAPSHOT_FAILURE_KEY, "掲示同期");
   requireCooldown(SNAPSHOT_COMPLETED_KEY, SNAPSHOT_TTL_MS, "掲示同期は6時間に1回までです。");
   requireCooldown(SNAPSHOT_ATTEMPT_KEY, 10 * 60 * 1000, "掲示同期の再試行は10分後にできます。");
   requireNoActiveLease(NOTICE_RESOLVE_LEASE_KEY, "掲示を検索中です。完了後に同期してください。");
   const release = acquireLease(SNAPSHOT_LEASE_KEY, SNAPSHOT_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の画面で掲示を同期中です。");
+  const storedPrevious = previous;
+  let root: { doc: Document; url: string };
+  let owner: string | null;
+  const deadline = Date.now() + SNAPSHOT_MAX_DURATION_MS;
   try {
-    const notices: Notice[] = [];
-    const deadline = Date.now() + SNAPSHOT_MAX_DURATION_MS;
-    const root = await fetchHtml(BOARD_URL);
-    if (new URL(root.url).origin !== "https://koan.osaka-u.ac.jp") {
-      throw new Error("KOANにログインしてから更新してください。");
-    }
+    root = await fetchHtml(BOARD_URL);
     requireBoardRoot(root.doc);
+    owner = await documentCacheOwner(root.doc);
+    previous = visibleKoanData(storedPrevious, owner || storedPrevious.ownerHash);
+  } catch (error) {
+    const failed: KoanData = { ...storedPrevious, snapshotComplete: false, snapshotState: "failed",
+      snapshotGenres: Object.fromEntries(GENRES.map(genre => [genre, genreState(storedPrevious.snapshotGenres?.[genre])])),
+      warnings: ["掲示一覧の取得に失敗したため、以前のデータを保持します。"] };
+    saveCache(failed);
+    onCheckpoint?.(failed);
+    recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000); release(); throw error;
+  }
+  const snapshotGenres = Object.fromEntries(GENRES.map(genre => [genre, genreState(previous.snapshotGenres?.[genre])]));
+  const snapshotGenreSyncAt = { ...(previous.snapshotGenreSyncAt || {}) };
+  const snapshotGenreVersions = { ...(previous.snapshotGenreVersions || {}) };
+  const confirmed = new Map<string, Set<string>>();
+  let collected: Notice[] = [];
+  const warnings: string[] = [];
+  let snapshot: SnapshotUpdate = {
+    notices: previous.notices, snapshotUpdatedAt: previous.snapshotUpdatedAt,
+    snapshotVersion: previous.snapshotVersion, snapshotGenreSyncAt, snapshotGenreVersions,
+    snapshotComplete: false, snapshotState: "partial", snapshotGenres, warnings,
+  };
+  let published = snapshot;
+  const publish = () => {
+    const saved = loadCache<KoanData>();
+    const validSaved = saved && Array.isArray(saved.notices) && saved.notices.every(notice => {
+      try { return typeof notice?.href === "string" && new URL(notice.href).origin === new URL(BASE_URL).origin; }
+      catch { return false; }
+    });
+    const base = validSaved ? saved : previous;
+    const current = visibleKoanData(base, owner || base.ownerHash);
+    const retained = [...current.notices, ...collected].filter(notice =>
+      !confirmed.has(notice.genre) || confirmed.get(notice.genre)!.has(snapshotNoticeKey(notice)));
+    const completeScan = snapshot.snapshotComplete && GENRES.every(genre =>
+      snapshotGenres[genre].state === "ready" && snapshotGenres[genre].coverage === "all");
+    snapshot = { ...snapshot, notices: mergeNotices(retained, warnings, Boolean(completeScan), snapshotNoticeKey),
+      snapshotGenres: Object.fromEntries(Object.entries(snapshotGenres).map(([genre, state]) => [genre, genreState(state)])),
+      snapshotGenreSyncAt: { ...snapshotGenreSyncAt },
+      snapshotGenreVersions: { ...snapshotGenreVersions }, warnings: [...new Set(warnings)] };
+    const owned = applyCacheOwnership(base, { ...current, ...snapshot }, owner,
+      completeScan ? ["notices"] : [], KOAN_OWNER_RESOURCES, ["notices"]);
+    published = { ...snapshot, ...Object.fromEntries(KOAN_OWNER_RESOURCES.notices.map(key => [key, owned[key]])),
+      ownerHash: owned.ownerHash, resourceOwners: owned.resourceOwners, pendingResources: owned.pendingResources, retainedResources: owned.retainedResources } as SnapshotUpdate;
+    const result = saveCache(owned);
+    if (!result.ok) {
+      warnings.push("掲示の途中保存に失敗したため、巡回を中断しました。");
+      snapshot = { ...snapshot, snapshotComplete: false, snapshotState: "failed",
+        snapshotUpdatedAt: previous.snapshotUpdatedAt, snapshotVersion: previous.snapshotVersion, warnings: [...new Set(warnings)] };
+    }
+    onCheckpoint?.(published);
+    return result.ok;
+  };
+  try {
     safeStorageSet(SNAPSHOT_ATTEMPT_KEY, String(Date.now()));
-    const syncAt = new Date().toISOString();
-    const snapshotGenreSyncAt = { ...(previous.snapshotGenreSyncAt || {}) };
-    const snapshotGenreVersions = { ...(previous.snapshotGenreVersions || {}) };
-    const warnings: string[] = [];
-    let complete = true;
-    let failed = false;
+    let complete = true, failed = false;
     for (const [index, genre] of GENRES.entries()) {
-      onProgress?.(`${index + 1}/${GENRES.length} ${genre}`);
-      // Resume interrupted crawls at unfinished genres. Re-reading completed
-      // genres can consume the entire time budget and starve the final genres.
-      if (previous.snapshotComplete === false &&
+      onProgress?.(String(index + 1) + "/" + GENRES.length + " " + genre);
+      const progress = snapshotGenres[genre];
+      if (previous.snapshotComplete === false && !progress.cursor && progress.state !== "failed" && progress.state !== "partial" &&
           snapshotGenreVersions[genre] === NOTICE_SNAPSHOT_VERSION &&
-          isFresh(snapshotGenreSyncAt[genre], SNAPSHOT_TTL_MS)) continue;
-      const canResume =
-        previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION ||
-        previous.snapshotComplete === false;
-      const genreCompleteForCurrentVersion =
-        (previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION &&
-          previous.snapshotComplete !== false) ||
-        snapshotGenreVersions[genre] === NOTICE_SNAPSHOT_VERSION;
+          isFresh(snapshotGenreSyncAt[genre], SNAPSHOT_TTL_MS)) {
+        snapshotGenres[genre] = { ...progress, state: "ready", checkedAt: snapshotGenreSyncAt[genre],
+          count: previous.notices.filter(notice => notice.genre === genre).length };
+        continue;
+      }
+      const canResume = previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION || previous.snapshotComplete === false;
       const knownKeys = new Set(
-        (canResume ? previous.notices : [])
-          .filter((notice) => notice.genre === genre)
-          .map(noticeKey),
+        (canResume ? previous.notices : []).filter(notice => notice.genre === genre).map(snapshotNoticeKey),
       );
-      let genreResult: Awaited<ReturnType<typeof fetchGenre>>;
-      try {
-        genreResult = await fetchGenre(
-          root,
-          genre,
-          deadline,
-          knownKeys,
-          genreCompleteForCurrentVersion,
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const genreFailed = !message.includes("3分で中断");
-        failed ||= genreFailed;
+      const knownComplete = !progress.cursor && progress.state !== "failed" && progress.state !== "partial" &&
+        (previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION && previous.snapshotComplete !== false ||
+          snapshotGenreVersions[genre] === NOTICE_SNAPSHOT_VERSION);
+      const result = await fetchGenre(root, genre, deadline, knownKeys, knownComplete, progress,
+        (items, state, authoritative, members) => {
+          collected = mergeNotices([...collected, ...items], undefined, false, snapshotNoticeKey);
+          snapshotGenres[genre] = state;
+          if (state.state === "ready") {
+            snapshotGenreSyncAt[genre] = state.checkedAt!;
+            snapshotGenreVersions[genre] = NOTICE_SNAPSHOT_VERSION;
+          }
+          if (authoritative) {
+            confirmed.set(genre, new Set(members));
+          }
+          return publish();
+        });
+      if (!result.complete) {
         complete = false;
-        warnings.push(`${genre}: ${genreFailed ? message : "制限時間に達したため次回へ継続します"}`);
-        break;
+        warnings.push(genre + ": " + (result.warning || "一部未取得です"));
       }
-      notices.push(...genreResult.notices);
-      if (genreResult.complete) {
-        snapshotGenreSyncAt[genre] = syncAt;
-        snapshotGenreVersions[genre] = NOTICE_SNAPSHOT_VERSION;
-      } else {
-        complete = false;
-        warnings.push(`${genre}: ${genreResult.warning || "一部未取得です"}`);
-      }
-      failed ||= Boolean(genreResult.failed);
-      if (genreResult.stop) break;
+      failed ||= Boolean(result.failed);
+      if (result.stop) break;
       await pause(BOARD_REQUEST_GAP_MS);
-      if (Date.now() >= deadline) {
+      if (Date.now() >= deadline && index < GENRES.length - 1) {
         complete = false;
         warnings.push("制限時間に達したため次回へ継続します");
         break;
       }
     }
-    if (complete) {
-      safeStorageSet(SNAPSHOT_COMPLETED_KEY, String(Date.now()));
-    }
-    // App merges the returned snapshot with its current cache. Run retention
-    // against that final shape here so a warning is still surfaced, while
-    // returning only the fetched snapshot preserves the existing merge API.
-    mergeNotices([...previous.notices, ...notices], warnings);
-    onProgress?.("");
-    const result = {
-      notices: mergeNotices(notices),
-      snapshotUpdatedAt: complete ? syncAt : previous.snapshotUpdatedAt,
-      snapshotVersion: complete ? NOTICE_SNAPSHOT_VERSION : previous.snapshotVersion,
-      snapshotGenreSyncAt,
-      snapshotGenreVersions,
-      snapshotComplete: complete,
-      warnings,
-    };
-    if (failed) recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
+    snapshot = { ...snapshot, snapshotComplete: complete, snapshotState: complete ? "ready" : failed ? "failed" : "partial",
+      snapshotUpdatedAt: complete ? new Date().toISOString() : previous.snapshotUpdatedAt,
+      snapshotVersion: complete ? NOTICE_SNAPSHOT_VERSION : previous.snapshotVersion };
+    if (!publish()) complete = false;
+    if (complete) safeStorageSet(SNAPSHOT_COMPLETED_KEY, String(Date.now()));
+    if (failed || snapshot.snapshotState === "failed") recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
     else safeStorageRemove(SNAPSHOT_FAILURE_KEY);
-    return result;
+    return published;
   } catch (error) {
+    snapshot = { ...snapshot, snapshotComplete: false, snapshotState: "failed" };
+    publish();
     recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
     throw error;
   } finally {
+    onProgress?.("");
     release();
   }
 }
@@ -2135,7 +2428,10 @@ export async function refreshGrades(
     throw new Error("単位修得状況の表を確認できませんでした。以前の成績データを保持します。");
   }
   const courses = parseCreditCourses(creditStatus.doc).filter(isEarnedCredit);
-  return {
+  const gradeOwner = await documentCacheOwner(gradeHistory.doc);
+  const creditOwner = await documentCacheOwner(creditStatus.doc);
+  if (gradeOwner && creditOwner && gradeOwner !== creditOwner) throw new Error("取得中にアカウントが変わったため、以前の成績を保持します。");
+  const next: GradeData = {
     creditsTotal: parseCreditsTotal(creditStatus.doc),
     cumulativeGpa: parseCumulativeGpa(creditStatus.doc),
     termGpas: parseTermGpas(creditStatus.doc),
@@ -2144,6 +2440,8 @@ export async function refreshGrades(
     history: parseGradeHistory(gradeHistory.doc),
     updatedAt: new Date().toISOString(),
   };
+  return applyCacheOwnership(loadGradesCache<GradeData>() || next, next, gradeOwner || creditOwner,
+    ["grades"], { grades: ["creditsTotal", "cumulativeGpa", "termGpas", "groups", "courses", "history", "updatedAt"] });
   } finally {
     release();
   }
