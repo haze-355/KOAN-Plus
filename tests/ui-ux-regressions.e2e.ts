@@ -291,22 +291,26 @@ test("grades tables expose captions and column scopes", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "成績", exact: true }).click();
 
-  await expect(page.locator("table.record-table caption.sr-only")).toHaveCount(3);
-  const headersHaveColumnScope = await page.locator("table.record-table th").evaluateAll((headers) =>
-    headers.length > 0 && headers.every((header) => header.getAttribute("scope") === "col"),
-  );
-  expect(headersHaveColumnScope).toBe(true);
-  const group = page.locator(".credit-groups details").first();
-  await group.locator("summary").press("Enter");
-  await expect(group.getByRole("cell", { name: "脳科学", exact: true })).toBeVisible();
-  await expect(group.locator(".grade-common-category")).toHaveText("詳細区分：専門");
-  await expect(group.getByRole("columnheader", { name: "詳細区分", exact: true })).toHaveCount(0);
-  await expect(group.getByRole("columnheader")).toHaveCount(4);
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  const motion = await group.locator(".grade-group-content").evaluate(el => getComputedStyle(el).animationDuration);
-  expect(parseFloat(motion)).toBeLessThan(0.001);
-  await group.locator("summary").press("Enter");
-  await expect(group.getByRole("cell", { name: "脳科学", exact: true })).not.toBeVisible();
+  const gradeTable = page.locator(".desktop-grade-table");
+  await expect(gradeTable.getByRole("caption")).toHaveText("科目小区分の成績一覧");
+  await expect(gradeTable.getByRole("columnheader")).toHaveCount(4);
+  expect(await gradeTable.getByRole("columnheader").evaluateAll((headers) =>
+    headers.every((header) => header.getAttribute("scope") === "col"))).toBe(true);
+  await expect(gradeTable.getByRole("rowheader", { name: "専門 1科目" })).toHaveAttribute("scope", "rowgroup");
+  await expect(gradeTable.getByRole("rowheader", { name: "脳科学" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /専門 1科目/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("表示中", { exact: true })).toHaveCount(0);
+  await page.getByRole("tab", { name: "学期 GPA" }).click();
+  const gpa = page.getByRole("table", { name: "学期ごとの GPA" });
+  await expect(gpa).toBeVisible();
+  expect(await gpa.getByRole("columnheader").evaluateAll((headers) =>
+    headers.length === 3 && headers.every((header) => header.getAttribute("scope") === "col"))).toBe(true);
+  await expect(page.locator(".gpa-point circle")).toHaveCount(1);
+  await page.getByRole("tab", { name: "履修成績" }).click();
+  const history = page.getByRole("table", { name: "履修成績" });
+  await expect(history).toBeVisible();
+  expect(await history.getByRole("columnheader").evaluateAll((headers) =>
+    headers.length === 5 && headers.every((header) => header.getAttribute("scope") === "col"))).toBe(true);
 });
 
 test("material download controls name the item and batch count", async ({ page }) => {
@@ -376,7 +380,7 @@ test("material download controls name the item and batch count", async ({ page }
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await page.getByRole("button", { name: /資料授業/ }).first().click();
-  await page.getByRole("tab", { name: "資料", exact: true }).click();
+  await page.getByRole("tab", { name: "資料 2", exact: true }).click();
 
   await expect(page.getByRole("button", { name: "講義資料をダウンロード", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "演習資料をダウンロード", exact: true })).toBeVisible();
@@ -406,20 +410,27 @@ test("notice filters prioritize importance and keep search controls concise", as
   await seed(page, value);
   await page.goto("/");
   await page.getByRole("button", { name: "掲示", exact: true }).click();
-  await page.getByRole("button", { name: /重要 1/ }).click();
-  await expect(page.locator(".notice-row")).toHaveCount(1);
-  await expect(page.locator(".notice-scope-tabs button").first()).toContainText("重要");
-  await expect(page.locator(".notice-results-summary, .notice-filter-help")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "条件をクリア", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "試験の日程変更について", exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: /要確認/ }).first().click();
+  const filters = page.locator(".notice-filter");
+  await filters.locator("summary").press("Enter");
+  await filters.getByLabel("状態", { exact: true }).selectOption("important");
+  await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
+  await expect(filters.locator("summary")).toContainText("1件適用中");
+  await filters.getByLabel("ジャンル", { exact: true }).selectOption("その他");
+  await expect(filters.locator("summary")).toContainText("2件適用中");
+  await expect(page.getByRole("heading", { name: "条件に一致する掲示はありません" })).toBeVisible();
+  await filters.getByLabel("ジャンル", { exact: true }).selectOption("教務");
+  await filters.getByLabel("状態", { exact: true }).selectOption("attention");
   await expect(page.getByText("候補の理由：未読・件名に「試験」を含む", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(filters.locator("summary")).toBeFocused();
+  await expect(filters).not.toHaveAttribute("open", "");
   await page.getByRole("textbox", { name: "掲示を検索" }).fill("一致しない語句");
-  await expect(page.locator(".notice-row")).toHaveCount(0);
-  await page.getByRole("textbox", { name: "掲示を検索" }).fill("");
-  await page.getByRole("button", { name: /すべて 2/ }).click();
+  await expect(page.locator(".desktop-notice-row")).toHaveCount(0);
+  await page.getByRole("button", { name: "検索語を消去" }).click();
   await expect(page.getByRole("textbox", { name: "掲示を検索" })).toHaveValue("");
-  await expect(page.locator(".notice-row")).toHaveCount(2);
+  await expect(filters.locator("summary")).toContainText("2件適用中");
+  await page.getByRole("button", { name: "絞り込みを解除" }).click();
+  await expect(page.locator(".desktop-notice-row")).toHaveCount(2);
 });
 
 test("unknown assignment evidence stays unfinished and legacy grades remain visible", async ({ page }) => {
@@ -436,15 +447,11 @@ test("unknown assignment evidence stays unfinished and legacy grades remain visi
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await page.getByRole("button", { name: /基礎神経科学/ }).first().click();
-  const detail = page.locator(".course-detail");
-  await detail.getByText("期限切れ 1件", { exact: true }).click();
+  const detail = page.locator(".desktop-course-detail");
   const unknown = detail.getByRole("link", { name: /確認が必要な合成課題/ });
   await expect(unknown).toBeVisible();
-  await expect(unknown.locator(".course-status-label")).toHaveText("状態不明");
-  await expect(unknown.locator(".course-status-label")).toHaveClass(/attention/);
-  await expect(unknown.locator("small")).toContainText("状態不明");
-  await expect(detail.getByRole("link", { name: /保存済みの合成成績/ })).not.toBeVisible();
-  await detail.getByText("提出済み・採点済み 1件", { exact: true }).click();
+  await expect(unknown.locator(".task-submission")).toHaveText("状態不明");
+  await expect(unknown.locator(".task-due")).toContainText("期限超過");
   await expect(detail.getByRole("link", { name: /保存済みの合成成績/ })).toContainText("18/20");
 });
 
@@ -471,155 +478,142 @@ test("course tabs keep timetable and changes visible, merge communications, and 
   await seed(page, courseOverviewFixture());
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
+  const side = page.locator(".weekly-side");
+  const initialBounds = await side.boundingBox();
   await page.getByRole("button", { name: /基礎神経科学/ }).first().click();
-  const detail = page.locator(".course-detail");
-  const widths = await detail.getByRole("tab").evaluateAll(tabs => tabs.map(tab => tab.getBoundingClientRect().width));
-  expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);
-  await expect(detail.getByRole("tab", { name: /課題 今日 1/ })).toHaveAttribute("aria-selected", "true");
+  expect(await side.boundingBox()).toEqual(initialBounds);
+  const rows = await side.locator(".desktop-course-meta dd").evaluateAll(items =>
+    items.map(item => ({ left: item.getBoundingClientRect().left, top: item.getBoundingClientRect().top })));
+  expect(rows).toHaveLength(3);
+  expect(rows[1].left).toBe(rows[0].left);
+  expect(rows[2].left).toBe(rows[0].left);
+  expect(rows[1].top).toBeGreaterThan(rows[0].top);
+  expect(rows[2].top).toBeGreaterThan(rows[1].top);
+  const detail = page.locator(".desktop-course-detail");
+  await expect(detail.getByRole("tab", { name: "課題 2" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByRole("link", { name: /取り組むレポート/ })).toBeVisible();
-  await expect(detail.getByRole("link", { name: /完了したレポート/ })).not.toBeVisible();
-  await detail.getByText("提出済み・採点済み 1件", { exact: true }).click();
   await expect(detail.getByRole("link", { name: /完了したレポート/ })).toBeVisible();
-  await detail.getByRole("tab", { name: /課題/ }).focus();
+  await detail.getByRole("tab", { name: "課題 2" }).focus();
   await page.keyboard.press("ArrowRight");
-  await expect(detail.getByRole("tab", { name: /連絡・掲示 未読 3/ })).toBeFocused();
+  await expect(detail.getByRole("tab", { name: "連絡 3" })).toBeFocused();
   await expect(detail.getByText("基礎神経科学 KOAN掲示", { exact: true })).toBeVisible();
   await expect(detail.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
   await expect(detail.locator(".course-current-changes")).toContainText("休講");
   await expect(detail.locator(".course-current-changes")).not.toContainText("補講");
-  await expect(detail.getByRole("link", { name: /^CLEを開く/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /統計学/ }).first()).toBeVisible();
-  await page.getByRole("button", { name: /統計学/ }).first().click();
-  await expect(detail.getByRole("heading", { name: "統計学", exact: true })).toBeVisible();
-  await expect(detail.getByRole("tab", { name: "課題", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(detail.getByRole("link", { name: /^CLE ↗/ })).toBeVisible();
+  const secondCourse = page.getByRole("button", { name: "統計学" });
+  await secondCourse.click();
+  await expect(detail.getByRole("heading", { name: "統計学", exact: true })).toBeFocused();
+  await expect(detail.getByRole("tab", { name: "課題 0" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByText("取り組むレポート", { exact: true })).toHaveCount(0);
+  expect(await side.boundingBox()).toEqual(initialBounds);
+  await detail.getByRole("button", { name: "授業詳細を閉じる" }).click();
+  await expect(secondCourse).toBeFocused();
 });
 
-test("home shows source sections at the same heading level as next actions", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 960 });
+test("home shows tasks and both communication sources at the same time", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await seed(page, courseOverviewFixture());
   await page.goto("/");
-  const main = page.locator(".dashboard-main");
-  const headings = await main.getByRole("heading", { level: 2 }).allTextContents();
-  expect(headings).toEqual(["課題・締切", "直近の休講・変更", "CLEの連絡", "KOANのお知らせ"]);
-  await expect(page.locator(".selected-deadline-panel")).toHaveCount(0);
-  await expect(page.locator(".upcoming-changes")).toContainText("休講");
-  await expect(page.locator(".upcoming-changes")).not.toContainText("補講");
-  const cle = page.getByRole("region", { name: "CLEの連絡", exact: true });
-  const koan = page.getByRole("region", { name: "KOANのお知らせ", exact: true });
-  await expect(cle.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
-  await expect(koan.getByRole("button", { name: "重要", exact: true })).toHaveAttribute("aria-pressed", "true");
-  await expect(koan.getByText("取得済みの情報に重要なお知らせはありません", { exact: true })).toBeVisible();
-  await koan.getByRole("button", { name: "最新", exact: true }).click();
-  await expect(koan.getByText("基礎神経科学 KOAN掲示", { exact: true })).toBeVisible();
-  await expect(main.getByRole("link", { name: /CLEカレンダー/ })).toHaveCount(0);
-  for (const [section, link] of [[cle, cle.getByRole("link", { name: /^CLEを開く/ })], [koan, koan.getByRole("button", { name: "掲示を検索", exact: true })]] as const) {
-    const heading = (await section.getByRole("heading").boundingBox())!;
-    const action = (await link.boundingBox())!;
-    expect(action.x).toBeGreaterThan(heading.x + heading.width);
-    expect(Math.abs(action.y + action.height / 2 - heading.y - heading.height / 2)).toBeLessThan(2);
-  }
-  await expect(cle.getByText("基礎神経科学 KOAN掲示", { exact: true })).toHaveCount(0);
-  await expect(main.getByRole("heading", { name: "連絡・掲示", exact: true })).toHaveCount(0);
-  await expect(main.locator(".communication-source")).toHaveCount(0);
-  await expect(koan.getByRole("button", { name: "最新", exact: true })).toHaveAttribute("aria-pressed", "true");
-  await koan.getByRole("button", { name: "重要", exact: true }).click();
-  await expect(koan.getByText("取得済みの情報に重要なお知らせはありません", { exact: true })).toBeVisible();
-  await expect(cle.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
-  await page.locator(".upcoming-changes").getByRole("button").click();
-  await expect(page.locator(".course-detail").getByRole("heading", { name: "基礎神経科学", exact: true })).toBeVisible();
+  const home = page.locator(".home-content");
+  await expect(home.getByRole("heading", { level: 2 })).toHaveText(["課題", "連絡"]);
+  const communications = home.getByRole("region", { name: "連絡", exact: true });
+  await expect(communications.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
+  await expect(communications.getByText("基礎神経科学 KOAN掲示", { exact: true })).toBeVisible();
+  await expect(communications.getByText("未読メッセージ 2件")).toBeVisible();
+  await expect(home.locator(".communication-source, .selected-deadline-panel")).toHaveCount(0);
+  await home.getByRole("button", { name: /連絡一覧/ }).click();
+  await expect(home.getByRole("heading", { name: "連絡一覧" })).toBeFocused();
+  const body = home.getByRole("button", { name: /CLEからの授業連絡/ });
+  await body.click();
+  await expect(page.getByRole("dialog")).toContainText("連絡の本文です。");
+  await page.keyboard.press("Escape");
+  await expect(body).toBeFocused();
+  await home.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(home.getByRole("button", { name: /連絡一覧/ })).toBeFocused();
 });
 
-test("desktop scrolling keeps the header and navigation in place and each column reachable", async ({ page }) => {
+test("desktop scrolling keeps both home panes and top navigation independent", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 600 });
   const value = courseOverviewFixture();
-  Object.assign(value.koan, { notices: Array.from({ length: 24 }, (_, i) => ({
-    title: `確認用の長い掲示 ${i + 1}：履修登録と授業に関するお知らせ`,
-    href: `https://koan.osaka-u.ac.jp/notice?keijino=${i + 1}`,
-    genre: "教務", priority: "○", unread: true, department: "全学", author: "教務係",
-    period: "2026/09/05から2026/09/30まで", live: true,
-  })) });
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo" }).format(new Date());
+  Object.assign(value.koan, {
+    schedule: Array.from({ length: 16 }, (_, i) => ({ date: today, title: `合成授業 ${i + 1}`, period: "1", room: "A101" })),
+    notices: Array.from({ length: 24 }, (_, i) => ({
+      title: `確認用の長い掲示 ${i + 1}：履修登録と授業に関するお知らせ`,
+      href: `https://koan.osaka-u.ac.jp/campusweb/notice?keijino=${i + 1}`,
+      genre: "教務", priority: "○", unread: true, department: "全学", author: "教務係",
+      period: "2025/09/05", live: true,
+    })),
+  });
   await seed(page, value);
   await page.goto("/");
   const header = page.locator(".app-topbar");
-  const main = page.locator(".dashboard-main");
-  const rail = page.locator(".dashboard-right-rail");
+  const home = page.locator(".home-content");
+  const schedule = page.locator(".daily-schedule");
   const headerY = (await header.boundingBox())!.y;
-  const expectFixedShell = async () => {
-    expect((await header.boundingBox())!.y).toBe(headerY);
-    expect(await page.locator(".app-shell").evaluate((element) => element.scrollTop)).toBe(0);
-    expect(await page.evaluate(() => window.scrollY)).toBe(0);
-    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(600);
-    await expect(page.getByRole("button", { name: "ホーム", exact: true })).toBeInViewport();
-  };
+  await home.getByRole("button", { name: /連絡一覧/ }).click();
+  await home.getByRole("button", { name: /確認用の長い掲示 24/ }).focus();
+  await expect(home.getByRole("button", { name: /確認用の長い掲示 24/ })).toBeInViewport();
+  expect(await home.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  expect(await schedule.evaluate((element) => element.scrollTop)).toBe(0);
 
-  // Keyboard navigation to the final action reveals the list footer without moving the shell.
-  await main.getByRole("button", { name: /さらに表示/ }).click();
-  await main.getByRole("button", { name: /さらに表示/ }).click();
-  const footerLink = main.getByRole("button", { name: /KOANのお知らせをさらに表示/ });
-  await main.locator(".communication-row").last().focus();
-  await page.keyboard.press("Tab");
-  await expect(footerLink).toBeFocused();
-  await expect(footerLink).toBeInViewport();
-  expect(await main.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-  expect(await rail.evaluate((element) => element.scrollTop)).toBe(0);
-  await expectFixedShell();
-
-  await main.hover();
+  await schedule.hover();
   await page.mouse.wheel(0, 4000);
-  await expectFixedShell();
-  await rail.hover();
-  await page.mouse.wheel(0, 4000);
-  await expect.poll(() => rail.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-  await expectFixedShell();
-
+  await expect.poll(() => schedule.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  expect((await header.boundingBox())!.y).toBe(headerY);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  expect(await page.locator(".app-shell").evaluate((element) => element.scrollTop)).toBe(0);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(600);
+  await expect(page.getByRole("button", { name: "ホーム", exact: true })).toBeInViewport();
   await page.getByRole("button", { name: "設定", exact: true }).click();
-  const settingsFooter = page.getByRole("button", { name: "キャッシュを削除", exact: true });
   await page.locator(".storage-management-summary").press("Enter");
-  await settingsFooter.focus();
-  await expect(settingsFooter).toBeInViewport();
-  await expectFixedShell();
+  const deleteCache = page.getByRole("button", { name: "キャッシュを削除", exact: true });
+  await deleteCache.focus();
+  await expect(deleteCache).toBeInViewport();
+  expect((await header.boundingBox())!.y).toBe(headerY);
 });
 
-test("course messages survive a large university feed and official importance has a dedicated leading label", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
+test("unread CLE subjects, an important notice, and an announcement lead the home feed", async ({ page }) => {
   const value = courseOverviewFixture();
-  const general = Array.from({ length: 400 }, (_, i) => ({
-    title: `大学からの合成お知らせ ${i + 1}`, href: `https://koan.osaka-u.ac.jp/notice?keijino=${i + 2}`,
-    genre: "学生生活", priority: i === 399 ? "○" : "", unread: true, department: "全学", author: "教務係",
+  const general = Array.from({ length: 40 }, (_, i) => ({
+    title: `大学からの合成お知らせ ${i + 1}`, href: `https://koan.osaka-u.ac.jp/campusweb/notice?keijino=${i + 2}`,
+    genre: "学生生活", priority: i === 39 ? "○" : "", unread: true, department: "全学", author: "教務係",
     period: "2025/01/01", live: true,
   }));
   Object.assign(value.koan, { notices: [
-    { ...general[0], href: "https://koan.osaka-u.ac.jp/notice?keijino=new", title: "【重要】件名だけの新しい案内", unread: false, period: "2026/09/08" },
+    { ...general[0], href: "https://koan.osaka-u.ac.jp/campusweb/notice?keijino=new", title: "【重要】件名だけの新しい案内", unread: false, period: "2026/09/08" },
     ...general,
-    { ...general[0], href: "https://koan.osaka-u.ac.jp/notice?keijino=course", title: "基礎神経科学の重要な授業連絡", priority: "○", period: "2026/09/05" },
   ] });
+  const unread = [{ courseId: "cle-0", courseName: "基礎神経科学", unreadCount: 2 },
+    { courseId: "cle-1", courseName: "統計学", unreadCount: 1 },
+    { courseId: "cle-2", courseName: "数学", unreadCount: 4 },
+    { courseId: "cle-3", courseName: "情報科学", unreadCount: 3 }];
+  Object.assign(value.cle, { messages: [...unread, unread[0]], unreadMessages: 10 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   await seed(page, value);
   await page.goto("/");
-  const courses = page.getByRole("region", { name: "CLEの連絡", exact: true });
-  const university = page.getByRole("region", { name: "KOANのお知らせ", exact: true });
-  await expect(courses.locator(".communication-row")).toHaveCount(2);
-  await expect(courses.locator(".communication-row").first()).toContainText("基礎神経科学");
-  await expect(courses.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
-  await expect(university.getByRole("button", { name: "重要", exact: true })).toHaveAttribute("aria-pressed", "true");
-  await university.getByRole("button", { name: "最新", exact: true }).click();
-  await expect(university.locator(".communication-row")).toHaveCount(3);
-  await expect(university.locator(".communication-row").first()).toContainText("【重要】件名だけの新しい案内");
-  await expect(university.locator(".communication-row").first()).not.toHaveClass(/communication-important/);
-
-  const importantCourse = university.locator(".communication-important");
-  await expect(importantCourse.locator(".communication-attention")).toHaveText("重要（大学の指定）");
-  await expect(importantCourse.locator(".communication-content .communication-source")).toHaveCount(0);
-  await expect(importantCourse.locator(".communication-state")).toHaveText("未読");
-  await university.getByRole("button", { name: "重要", exact: true }).click();
-  await expect(university.locator(".communication-row")).toHaveCount(2);
-  await expect(university.locator(".communication-row").last()).toContainText("合成お知らせ 400");
-  // Filtering university notices must not hide or reorder course messages.
-  await expect(courses.locator(".communication-row").first()).toContainText("基礎神経科学");
-  await university.getByRole("button", { name: "最新", exact: true }).click();
-  await university.getByRole("button", { name: /KOANのお知らせをさらに表示/ }).click();
-  await expect(university.locator(".communication-row")).toHaveCount(9);
-  await expect(university.getByRole("button", { name: /残り 393件/ })).toBeVisible();
+  const preview = page.getByRole("region", { name: "連絡", exact: true });
+  await expect(preview.locator(".communication-item")).toHaveCount(3);
+  const rows = preview.locator(".communication-item");
+  await expect(rows.nth(0)).toContainText("未読メッセージ 2件");
+  await expect(rows.nth(0).locator("time, .communication-date")).toHaveCount(0);
+  await expect(rows.nth(1)).toContainText("大学からの合成お知らせ 40");
+  await expect(rows.nth(1).locator("em")).toHaveText("重要");
+  await expect(rows.nth(2)).toContainText("CLEからの授業連絡");
+  await preview.getByRole("button", { name: /連絡一覧/ }).click();
+  const list = page.getByRole("region", { name: "連絡一覧", exact: true });
+  await expect(list.getByRole("button", { name: /件名だけの新しい案内/ }).locator("em")).toHaveCount(0);
+  const allRows = list.locator(".communication-item");
+  await expect(allRows).toHaveCount(46);
+  await expect(allRows.nth(0)).toContainText("未読メッセージ 2件");
+  await expect(allRows.nth(1)).toContainText("大学からの合成お知らせ 40");
+  await expect(allRows.nth(2)).toContainText("CLEからの授業連絡");
+  for (const [index, message] of unread.slice(1).entries()) {
+    await expect(allRows.nth(index + 3)).toContainText(message.courseName);
+    await expect(allRows.nth(index + 3)).toBeInViewport();
+  }
+  await expect(list.getByText("未読メッセージ 2件", { exact: true })).toHaveCount(1);
 });
 
 test("benefits filter distinguishes explicit rewards from research requiring confirmation", async ({ page }) => {
@@ -630,8 +624,9 @@ test("benefits filter distinguishes explicit rewards from research requiring con
   await seed(page, value);
   await page.goto("/");
   await page.getByRole("button", { name: "掲示", exact: true }).click();
-  await page.getByRole("button", { name: /特典・謝礼 3/ }).click();
-  await expect(page.locator(".notice-row")).toHaveCount(3);
+  await page.locator(".notice-filter summary").click();
+  await page.getByLabel("状態", { exact: true }).selectOption("benefits");
+  await expect(page.locator(".desktop-notice-row")).toHaveCount(3);
   await expect(page.locator(".notice-benefit-reason")).toHaveText(["無料・無償", "謝礼あり", "研究参加・謝礼未確認"]);
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
@@ -676,6 +671,7 @@ test("academic links and known notices navigate without waiting for auth probes"
     (window as any).navigationChecks = [];
     Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: { sendMessage: (message: { type: string }) => {
       if (message.type === "auth-settings") return Promise.resolve({ ok: true, configured: false, enabled: false });
+      if (message.type === "auth-get-secrets") return Promise.resolve({ ok: true, configured: false });
       (window as any).navigationChecks.push(message.type);
       return new Promise(() => {}); // A stalled probe must not hold navigation hostage.
     } } } });
@@ -692,10 +688,12 @@ test("academic links and known notices navigate without waiting for auth probes"
     expect(await popup.evaluate(() => window.opener === null)).toBe(true);
     await popup.close();
   };
-  await open(() => page.getByRole("region", { name: "CLEの連絡", exact: true }).getByRole("link", { name: /^CLEを開く/ }).click(), "https://www.cle.osaka-u.ac.jp/ultra/messages");
-  await open(() => page.getByRole("region", { name: "KOANのお知らせ", exact: true }).getByRole("button", { name: /基礎神経科学 KOAN掲示/ }).click(), value.koan.notices[0].href);
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  await open(() => page.getByRole("link", { name: /^CLE ↗/ }).click(), "https://www.cle.osaka-u.ac.jp/ultra/messages");
+  await page.getByRole("button", { name: "ホーム", exact: true }).click();
+  await open(() => page.getByRole("region", { name: "連絡", exact: true }).getByRole("button", { name: /基礎神経科学 KOAN掲示/ }).click(), value.koan.notices[0].href);
   await page.getByRole("button", { name: "掲示", exact: true }).click();
-  await open(() => page.locator(".notice-row").first().click(), value.koan.notices[0].href);
+  await open(() => page.locator(".desktop-notice-row").first().click(), value.koan.notices[0].href);
   expect(await page.evaluate(() => (window as any).navigationChecks)).toEqual([]);
 });
 
@@ -705,8 +703,7 @@ test("empty states distinguish verified zero, unfetched grades and unavailable s
   Object.assign(value.cle, { announcementsUpdatedAt: new Date().toISOString(), announcements: [], messagesComplete: true });
   await seed(page, value);
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "対応が必要な課題・締切はありません" })).toBeVisible();
-  await expect(page.locator(".next-actions .empty-state-icon")).toHaveCSS("border-top-width", "0px");
+  await expect(page.locator(".next-actions").getByText("課題はありません", { exact: true })).toBeVisible();
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("01-home-empty.png") });
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await expect(page.getByRole("heading", { name: "授業情報がありません" })).toBeVisible();
@@ -728,17 +725,16 @@ test("unconfirmed course empty states retain their recovery guidance in both the
   await seed(page, value);
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
-  await page.getByRole("button", { name: "確認用の授業", exact: true }).click();
+  await page.getByRole("button", { name: /^確認用の授業、/ }).click();
   const panel = page.getByRole("tabpanel");
-  await expect(panel.getByRole("heading", { name: "課題の取得状況は未確認です" })).toBeVisible();
-  await expect(panel.getByText("ヘッダーの同期の詳細を確認してください。")).toBeVisible();
+  await expect(panel.getByText("CLEの対応する授業が未確認です")).toBeVisible();
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("04-course-unconfirmed.png") });
-  await page.getByRole("tab", { name: "連絡・掲示", exact: true }).click();
-  await expect(panel.getByRole("heading", { name: "連絡・掲示の取得状況は未確認です" })).toBeVisible();
-  await expect(panel.getByText("ヘッダーの同期の詳細を確認してください。")).toBeVisible();
+  await page.getByRole("tab", { name: "連絡 件数未確認", exact: true }).click();
+  await expect(panel.getByText("連絡はまだ取得していません")).toBeVisible();
   await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
-  await expect(panel.getByText("ヘッダーの同期の詳細を確認してください。")).toBeVisible();
-  await expect(page.getByRole("tab", { name: "連絡・掲示", exact: true })).toHaveCSS("color", "rgb(226, 226, 236)");
+  const selected = page.getByRole("tab", { name: "連絡 件数未確認", exact: true, selected: true });
+  await expect(selected).toHaveCSS("color", "rgb(180, 175, 240)");
+  await expect(selected).toHaveCSS("border-bottom-color", "rgb(130, 123, 201)");
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("05-course-dark.png") });
 });
 
@@ -798,18 +794,6 @@ test("MFA QR dialog keeps copy feedback inside and masks secrets again after clo
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("mfa-qr-dark.png") });
 });
 
-test("course headings name both quarters in each semester", async ({ page }) => {
-  await seed(page, courseOverviewFixture());
-  await page.clock.setFixedTime(new Date("2026-09-05T12:00:00+09:00"));
-  await page.goto("/");
-  await page.getByRole("button", { name: "授業", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "2026年 春・夏学期" })).toBeVisible();
-  await page.clock.setFixedTime(new Date("2026-10-05T12:00:00+09:00"));
-  await page.getByRole("button", { name: "ホーム", exact: true }).click();
-  await page.getByRole("button", { name: "授業", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "2026年 秋・冬学期" })).toBeVisible();
-});
-
 for (const allowTechnicalData of [false, true]) {
   test(`Firefox contact link respects technical data consent (${allowTechnicalData}) without replacing the dashboard`, async ({ page, context }) => {
     await seed(page, fixture());
@@ -826,6 +810,7 @@ for (const allowTechnicalData of [false, true]) {
       } });
     }, allowTechnicalData);
     await page.goto("/");
+    await page.getByRole("button", { name: "設定", exact: true }).click();
     const dashboardUrl = page.url();
     const [popup] = await Promise.all([
       page.waitForEvent("popup"),

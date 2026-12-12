@@ -12,7 +12,8 @@ const state = h => vm.runInContext("requestState", h.context);
 function harness(options = {}) {
   const h = backgroundHarness(options);
   h.context.fixtureRecord = options.record || { enabled: true, mfaEnabled: true, payload: { encrypted: "synthetic-generation" } };
-  h.context.decryptCredentials = async () => ({ id: "synthetic-student", password: "synthetic-password", totpSecret: "A".repeat(16), mfaConsent: true });
+  const decrypt = h.context.decryptCredentials;
+  h.context.decryptCredentials = async record => record?.key ? decrypt(record) : ({ id: "synthetic-student", password: "synthetic-password", totpSecret: "A".repeat(16), mfaConsent: true });
   h.context.writeAuthRecord = vi.fn(async value => { h.context.fixtureRecord = value; });
   h.context.generateTotp = vi.fn(h.context.generateTotp);
   return h;

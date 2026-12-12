@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { communicationItems, homeCommunicationGroups, noticeTimestamp } from "./communications";
+import { communicationItems, homeCommunicationFeed } from "./communications";
 import type { Notice } from "./koan";
 
 const notice: Notice = { title: "授業の連絡", href: "https://koan.osaka-u.ac.jp/notice?keijino=1", genre: "授業", priority: "", unread: false,
@@ -28,23 +28,72 @@ it("keeps undated records after dated records without dropping them", () => {
   expect(items[1].timestamp).toBe(0);
 });
 
-it("hundreds of old unread KOAN notices cannot displace CLE communications", () => {
-  const old = Array.from({ length: 400 }, (_, i) => ({ ...notice, title: `募集のお知らせ ${i}`, href: `https://koan.osaka-u.ac.jp/notice?keijino=${i}`, unread: true, period: "2025/01/01" }));
+it("reserves preview slots for unread messages, important notices, and course announcements", () => {
+  const old = Array.from({ length: 400 }, (_, i) => ({ ...notice, title: `募集のお知らせ ${i}`, href: `https://koan.osaka-u.ac.jp/notice?keijino=${i + 10}`, unread: true, period: "2025/01/01" }));
   const latest = { ...notice, title: "大学の新しいお知らせ", period: "2026/09/07" };
-  const related = { ...notice, title: "基礎神経科学の資料について", unread: true };
-  const messages = [{ courseId: "c", courseName: "基礎神経科学", unreadCount: 2 }];
-  const groups = homeCommunicationGroups([...old, latest, related], [announcement], messages);
-  expect(groups.messages[0]).toMatchObject({ kind: "message", unreadCount: 2, timestamp: 0 });
-  expect(groups.cle.map(item => item.kind)).toEqual(["announcement"]);
-  expect(groups.koan[0]).toMatchObject({ notice: latest });
-  expect(groups.koan).toHaveLength(402);
-  expect(groups.koan[1]).toMatchObject({ notice: related });
+  const related = { ...notice, title: "基礎神経科学の資料について", href: "https://koan.osaka-u.ac.jp/notice?keijino=2", unread: true, priority: "○" };
+  const firstMessage = { courseId: "c", courseName: "基礎神経科学", unreadCount: 2 };
+  const messages = [
+    firstMessage, firstMessage,
+    { courseId: "d", courseName: "数学", unreadCount: 1 },
+    { courseId: "e", courseName: "物理", unreadCount: 4 },
+    { courseId: "f", courseName: "化学", unreadCount: 3 },
+  ];
+  const { items, preview } = homeCommunicationFeed(
+    [...old, latest, related, related],
+    [announcement, announcement, { ...announcement, id: "new", created: "2026-09-07T12:00:00+09:00" }],
+    messages,
+  );
+  expect(preview).toEqual(items.slice(0, 3));
+  expect(preview[0]).toMatchObject({ kind: "message", message: firstMessage, unreadCount: 2, timestamp: 0 });
+  expect(preview[1]).toMatchObject({ notice: related });
+  expect(preview[2]).toMatchObject({ kind: "announcement", announcement: { id: "new" }, unreadCount: 0 });
+  expect(items.slice(3, 6).map((item) => item.key)).toEqual(["message:d", "message:e", "message:f"]);
+  expect(items[6]).toMatchObject({ notice: latest });
+  expect(items).toHaveLength(408);
+  expect(new Set(items.map((item) => item.key)).size).toBe(items.length);
 });
 
-it("source grouping retains undated notices and does not infer CLE read state", () => {
-  const undated = { ...notice, period: "不明" };
-  const groups = homeCommunicationGroups([undated, notice], [announcement], []);
-  expect(groups.koan.map(item => item.timestamp)).toEqual([noticeTimestamp(notice), 0]);
-  expect(groups.cle[0]).toMatchObject({ kind: "announcement", unreadCount: 0 });
-  expect(groups.messages).toEqual([]);
+it("keeps a KOAN preview slot even if three CLE announcements are newer", () => {
+  const announcements = [announcement, { ...announcement, id: "b" }, { ...announcement, id: "c" }];
+  const { items, preview } = homeCommunicationFeed([notice], announcements, [
+    { courseId: "read", courseName: "既読の科目", unreadCount: 0 },
+  ]);
+  expect(items.map((item) => item.kind)).toEqual(["announcement", "announcement", "announcement", "notice"]);
+  expect(preview.map((item) => item.kind)).toEqual(["announcement", "announcement", "notice"]);
+});
+
+it("uses remaining preview slots for unread subjects when other kinds are absent", () => {
+  const messages = [
+    { courseId: "first", courseName: "数学", unreadCount: 1 },
+    { courseId: "second", courseName: "物理", unreadCount: 2 },
+    { courseId: "third", courseName: "化学", unreadCount: 3 },
+  ];
+  const { items, preview } = homeCommunicationFeed([notice], [], messages);
+  expect(preview).toMatchObject([
+    { kind: "message", message: { courseId: "first" } },
+    { kind: "notice", notice },
+    { kind: "message", message: { courseId: "second" } },
+  ]);
+  expect(items.map((item) => item.kind)).toEqual(["message", "notice", "message", "message"]);
+});
+
+it("returns an empty preview and list with no notices, announcements, or unread messages", () => {
+  expect(homeCommunicationFeed([], [], [])).toEqual({ items: [], preview: [] });
+});
+
+it("keeps unread KOAN notices first on the same day and messages in source order", () => {
+  const notices = [
+    { ...notice, title: "既読", href: notice.href + "&fixture=read" },
+    { ...notice, title: "最初の未読", href: notice.href + "&fixture=first", unread: true },
+    { ...notice, title: "次の未読", href: notice.href + "&fixture=next", unread: true },
+  ];
+  const messages = [
+    { courseId: "one", courseName: "合成科目1", unreadCount: 1 },
+    { courseId: "two", courseName: "合成科目2", unreadCount: 3 },
+  ];
+  const { items } = homeCommunicationFeed(notices, [], messages);
+  expect(items.flatMap((item) => item.kind === "notice" ? [item.notice.title] : []))
+    .toEqual(["最初の未読", "次の未読", "既読"]);
+  expect(items.flatMap((item) => item.kind === "message" ? [item.key] : [])).toEqual(["message:one", "message:two"]);
 });

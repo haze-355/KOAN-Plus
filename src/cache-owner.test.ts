@@ -27,13 +27,13 @@ it("records a salted service-specific owner without storing a raw identifier", a
   expect(await hashCacheOwner("koan", "synthetic-account-alpha")).not.toBe(owner);
   const owned = applyCacheOwnership(cache(), next(), owner, ["courses"], CLE_OWNER_RESOURCES);
   expect(saveCleCache(owned).ok).toBe(true);
-  expect(loadCleCache<CleData>()?.ownerHash).toBe(owner);
+  expect(loadCleCache()?.ownerHash).toBe(owner);
   expect([...values.values()].join(" ")).not.toContain("synthetic-account-alpha");
 });
 
 it("loads an ownerless legacy cache and adopts it only after a successful identified read", async () => {
   values.set(CLE_CACHE_KEY, JSON.stringify(cache()));
-  const loaded = loadCleCache<CleData>()!;
+  const loaded = loadCleCache()!;
   expect(visibleCleData(loaded)).toEqual(cache());
   expect(loaded.ownerHash).toBeUndefined();
   const owner = await hashCacheOwner("cle", "synthetic-account-alpha");
@@ -113,7 +113,7 @@ it("preserves the prior owner and data if an owner-switch write mutates and then
 
 it("omits owner hashes and source identity fields from exports, including malformed entries", async () => {
   const owner = await hashCacheOwner("cle", "synthetic-account-alpha");
-  saveCleCache({ ...cache(), ownerHash: owner, resourceOwners: { courses: owner }, listCrawls: { sample: { ownerHash: owner, rows: [{ userId: "synthetic-account-alpha", id: "row-1" }] } } });
+  values.set(CLE_CACHE_KEY, JSON.stringify({ ...cache(), ownerHash: owner, resourceOwners: { courses: owner }, listCrawls: { sample: { ownerHash: owner, rows: [{ userId: "synthetic-account-alpha", id: "row-1" }] } } }));
   const exported = exportCacheJson();
   expect(exported.ok).toBe(true);
   if (exported.ok) {

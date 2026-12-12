@@ -6,7 +6,7 @@
 
 KOAN Plus is an **unofficial browser extension for viewing Osaka University's KOAN and CLE information together**. Check assignment deadlines, class cancellations, room changes, announcements, and grades in a desktop dashboard.
 
-It leaves the ordinary KOAN and CLE page designs unchanged. The source code is available under the MIT license. This README describes repository version **1.6.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
+It leaves the ordinary KOAN and CLE page designs unchanged. The source code is available under the MIT license. This README describes repository version **2.0.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
 
 **The September 7, 2026 record shows Chrome 1.5.0 published and 1.6.0 awaiting review.** Version 1.6.0 was submitted with automatic publication after approval. Firefox had not been submitted as of that date. See the [changelog](./CHANGELOG.md) and [Chrome submission record](./docs/chrome-submission-1.6.0.md) (Japanese) for details, and the Chrome Web Store link above for current availability.
 
@@ -18,13 +18,14 @@ The interface uses Japanese labels.
 
 | Screen | What it shows |
 | --- | --- |
-| Home (ホーム) | Assignment and survey deadlines, upcoming class changes, CLE communications, and KOAN bulletins. Select a date in the calendar to see that day's classes. |
+| Home (ホーム) | Select a day of the week on the left to see classes and changes. The right displays assignments for all courses, CLE communications, KOAN bulletins, and surveys. |
 | Courses (授業) | Select a class in the timetable to see its room, instructor, changes, and assignments, communications, or materials in the right column. The timetable stays visible. |
+| Assignments (課題) | Search all assignments by course or assignment title, filter by submission status, and sort by priority or deadline. |
 | Bulletins (掲示) | Search by keyword or category and filter by university importance, attention candidates, unread state, or benefits and rewards. |
-| Grades (成績) | Earned credits, cumulative GPA, term GPA, course grades, and academic history. Expand a course category to view its records. |
+| Grades (成績) | Earned credits, cumulative GPA, a term GPA chart, course grades, and academic history. Select a course category on the left to see its credit details on the right. |
 | Settings (設定) | Optional auto-login and two-factor authentication assistance. Expand Data management (データ管理) to export or delete cached academic data. |
 
-Home keeps CLE and KOAN in separate sections so a large bulletin feed does not crowd out course communications. The course detail panel brings related CLE communications and KOAN bulletins together. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
+Home shows CLE communications and KOAN bulletins together, with unread CLE messages at the top when there are any. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
 
 **Important (重要) means the university marked the bulletin as important.** Attention (要確認) and Benefits/rewards (特典・謝礼) are discovery aids. They do not establish personal relevance or eligibility; check the original bulletin for conditions.
 

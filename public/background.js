@@ -11,7 +11,8 @@ const AUTH_STORE_NAME = "vault";
 const AUTH_RECORD_KEY = "primary";
 const AUTH_ORIGIN = "https://ou-idp.auth.osaka-u.ac.jp";
 const MFA_ORIGIN = "https://auth-mfa.auth.osaka-u.ac.jp";
-const KOAN_PORTAL_URL = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main";
+const KOAN_ORIGIN = "https://koan.osaka-u.ac.jp";
+const KOAN_PORTAL_URL = `${KOAN_ORIGIN}/campusweb/campusportal.do?page=main`;
 const CLE_ORIGIN = "https://www.cle.osaka-u.ac.jp";
 const CLE_HOME_URL = `${CLE_ORIGIN}/ultra`;
 const CLE_PROBE_URL = `${CLE_ORIGIN}/learn/api/v1/messages/summary?offset=0&limit=1`;
@@ -53,6 +54,8 @@ const MANUAL_FLOW_TTL_MS = 5 * 60 * 1000;
 const STARTUP_REFRESH_CLAIMED_KEY = "startupRefreshClaimed";
 const DASHBOARD_REFRESH_ATTEMPT_KEY = "dashboardRefreshAttempt";
 const autoCollectTabIds = new Set();
+let autoCollectTabIdsLoaded;
+let autoCollectWriteTask = Promise.resolve();
 let startupRefreshClaimTask = Promise.resolve();
 let dashboardRefreshClaimTask = Promise.resolve();
 let authUpdateTask = Promise.resolve();
@@ -62,7 +65,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   // the tab was registered, so deleting from an empty in-memory Set would
   // otherwise erase registrations for every other tab.
   void removeAutoCollectTabId(tabId).catch(() => {});
-  void clearManualFlow(tabId).catch(() => {});
+  void forgetClosedLoginTabs(tabId).catch(() => {});
+  void readManualFlow(tabId).then((flow) => {
+    if (flow) return clearManualFlow(tabId);
+  }).catch(() => {});
   void readMfaAutoFlow(tabId).then((flow) => {
     if (flow?.status === "pending") {
       return writeMfaAutoFlow(tabId, {
@@ -98,16 +104,18 @@ function senderUrl(sender) {
 
 const AUTHENTICATION_PERMISSION_ERROR = "Firefoxで自動ログインまたはMFAを使用するには認証情報の利用許可が必要です。設定画面から再許可してください。";
 
-function isFirefoxDataConsentEnv() {
+const extensionLocation = (() => {
   try {
-    return new URL(chrome.runtime.getURL("")).protocol === "moz-extension:";
+    return new URL(chrome.runtime.getURL(""));
   } catch {
-    return false;
+    return null;
   }
-}
+})();
+const EXTENSION_HOST = extensionLocation?.host;
+const IS_FIREFOX_CONSENT_ENV = extensionLocation?.protocol === "moz-extension:";
 
 async function hasDataCollectionPermission(type) {
-  const firefox = isFirefoxDataConsentEnv();
+  const firefox = IS_FIREFOX_CONSENT_ENV;
   if (typeof chrome.permissions?.getAll !== "function") return !firefox;
   try {
     const permissions = await chrome.permissions.getAll();
@@ -130,18 +138,11 @@ async function requireAuthenticationInfoPermission() {
 
 /** 拡張ページ由来の sender かどうか (Chrome/Firefox 両対応) */
 function isExtensionPageSender(sender) {
-  const url = senderUrl(sender);
   if (!sender || sender.id !== chrome.runtime.id) return false;
   // Firefox では runtime.id (gecko.id) と拡張ページ URL の host (内部 UUID) が
   // 一致しないため、chrome.runtime.getURL("") から実際の host を取得して比較する
-  if (!url?.host) return false;
-  let extensionHost;
-  try {
-    extensionHost = new URL(chrome.runtime.getURL("")).host;
-  } catch {
-    return false;
-  }
-  if (url.host !== extensionHost) return false;
+  const url = senderUrl(sender);
+  if (!url?.host || url.host !== EXTENSION_HOST) return false;
   return url.protocol === "chrome-extension:" || url.protocol === "moz-extension:";
 }
 
@@ -199,16 +200,24 @@ async function readAuthRecord() {
   });
 }
 
-async function writeAuthRecord(record) {
+const existingAuthMessage = "保存済みの設定があります。画面を再読み込みしてください。";
+
+async function writeAuthRecord(record, createOnly = false) {
   const db = await openAuthDb();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(AUTH_STORE_NAME, "readwrite");
-    transaction.objectStore(AUTH_STORE_NAME).put(record, AUTH_RECORD_KEY);
+    const store = transaction.objectStore(AUTH_STORE_NAME);
+    // Another onboarding tab may have saved after the initial settings read.
+    if (createOnly) store.add(record, AUTH_RECORD_KEY);
+    else store.put(record, AUTH_RECORD_KEY);
     transaction.oncomplete = () => {
       db.close();
       resolve();
     };
-    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => {
+      db.close();
+      reject(transaction.error?.name === "ConstraintError" ? new Error(existingAuthMessage) : transaction.error);
+    };
   });
 }
 
@@ -285,31 +294,67 @@ async function generateTotp(secret, now = Date.now()) {
   return String(binary % 1000000).padStart(6, "0");
 }
 
-async function readAuthSettings(record) {
-  const current = record || await readAuthRecord();
-  let idHint = "";
-  let isConfigured = false;
-  if (current?.payload) {
-    try {
-      const credentials = await decryptCredentials(current);
-      if (credentials.id && credentials.password) {
-        isConfigured = true;
-        idHint = credentials.id.length <= 4
-          ? "*".repeat(credentials.id.length)
-          : `${credentials.id.slice(0, 2)}${"*".repeat(credentials.id.length - 4)}${credentials.id.slice(-2)}`;
-      }
-    } catch {
-      idHint = "読み込み失敗";
-      isConfigured = false;
-    }
+function credentialSummary({ id, password }) {
+  if (!id || !password) return { configured: false, idHint: "" };
+  const idHint = id.length <= 4
+    ? "*".repeat(id.length)
+    : `${id.slice(0, 2)}${"*".repeat(id.length - 4)}${id.slice(-2)}`;
+  return { configured: true, idHint };
+}
+
+const AUTH_READ_FAILED_HINT = "読み込み失敗";
+let legacySummary;
+
+async function authSummary(record) {
+  if (!record?.payload) {
+    legacySummary = undefined;
+    return { configured: false, idHint: "" };
   }
+  if (typeof record.configured === "boolean" && typeof record.idHint === "string" &&
+      record.idHint !== AUTH_READ_FAILED_HINT) {
+    legacySummary = undefined;
+    return { configured: record.configured, idHint: record.idHint };
+  }
+  const { iv, encrypted } = record.payload;
+  if (legacySummary && legacySummary.iv === iv && legacySummary.encrypted === encrypted) {
+    return legacySummary.result;
+  }
+  // IndexedDB clones records on every read. Cache only the legacy summary for
+  // the current ciphertext, and write it to disk with the next settings change.
+  const result = decryptCredentials(record).then(credentialSummary).catch(() => {
+    if (legacySummary?.result === result) legacySummary = undefined;
+    return null;
+  });
+  if (typeof iv === "string" && typeof encrypted === "string") legacySummary = { iv, encrypted, result };
+  return result;
+}
+
+function authSettings(record, summary = { configured: false, idHint: "" }) {
   return {
-    configured: isConfigured,
-    enabled: Boolean(current?.enabled),
-    autoSubmit: current?.autoSubmit !== false,
-    mfaEnabled: Boolean(current?.mfaEnabled),
-    idHint,
+    ...(summary ?? { configured: false, idHint: AUTH_READ_FAILED_HINT }),
+    enabled: Boolean(record?.enabled),
+    autoSubmit: record?.autoSubmit !== false,
+    mfaEnabled: Boolean(record?.mfaEnabled),
   };
+}
+
+async function readAuthSettings() {
+  const record = await readAuthRecord();
+  return authSettings(record, await authSummary(record));
+}
+
+async function saveCredentials(credentials, flags, createOnly = false, beforeSave) {
+  const key = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+  const payload = await encryptCredentials(credentials, key);
+  const summary = credentialSummary(credentials);
+  const record = { ...flags, ...summary, key, payload };
+  await beforeSave?.(record);
+  await writeAuthRecord(record, createOnly);
+  return authSettings(record, summary);
 }
 
 let koanProbeTask;
@@ -331,7 +376,7 @@ async function totpScope(message, sender, record) {
     if (!isMfaRegistrationSender(sender)) throw responsePolicy.failure("permission", 403);
     const pending = await readPendingMfa();
     if (!pending || pending.transactionId !== message.transactionId || pending.tabId !== sender.tab?.id) throw responsePolicy.failure("submission");
-    return { secret: pending.secret, generation: `registration:${pending.transactionId}`, registration: true, sourceGeneration: await authGeneration(record) };
+    return { secret: (await decryptPendingMfa(pending)).secret, generation: `registration:${pending.transactionId}`, registration: true, sourceGeneration: await authGeneration(record) };
   }
   if (!isMfaSender(sender) && !isIdpSender(sender)) throw responsePolicy.failure("permission", 403);
   if (!record?.enabled || !record.mfaEnabled) throw responsePolicy.failure("submission");
@@ -425,7 +470,7 @@ async function probeKoanLoginOnce() {
     if (pageError?.kind === "authentication") return { ok: false, text: "", url: KOAN_PORTAL_URL };
     if (pageError) throw pageError;
     const ok = response.ok &&
-      new URL(response.url).origin === "https://koan.osaka-u.ac.jp" &&
+      new URL(response.url).origin === KOAN_ORIGIN &&
       /id=["']portal-body["']/.test(text);
     if (!ok) throw responsePolicy.failure("structure");
     if (submission) await confirmAuthentication(await readAuthRecord(), submission.tabId, "koan", submission.token);
@@ -437,43 +482,46 @@ async function probeKoanLoginOnce() {
   }
 }
 
-function wait(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function restoreAutoCollectTabIds() {
+function restoreAutoCollectTabIds() {
   if (!chrome.storage?.session) return;
-  const stored = await chrome.storage.session.get(AUTO_COLLECT_TAB_IDS_KEY);
-  const tabIds = Array.isArray(stored[AUTO_COLLECT_TAB_IDS_KEY])
-    ? stored[AUTO_COLLECT_TAB_IDS_KEY]
-    : [];
-  autoCollectTabIds.clear();
-  for (const tabId of tabIds) {
-    if (Number.isInteger(tabId)) autoCollectTabIds.add(tabId);
-  }
-}
-
-async function persistAutoCollectTabIds() {
-  if (!chrome.storage?.session) return;
-  await chrome.storage.session.set({
-    [AUTO_COLLECT_TAB_IDS_KEY]: [...autoCollectTabIds],
+  autoCollectTabIdsLoaded ??= chrome.storage.session.get(AUTO_COLLECT_TAB_IDS_KEY).then((stored) => {
+    const tabIds = stored[AUTO_COLLECT_TAB_IDS_KEY];
+    if (Array.isArray(tabIds)) {
+      for (const tabId of tabIds) {
+        if (Number.isInteger(tabId)) autoCollectTabIds.add(tabId);
+      }
+    }
+  }).catch((error) => {
+    autoCollectTabIdsLoaded = undefined;
+    throw error;
   });
+  return autoCollectTabIdsLoaded;
 }
 
-async function addAutoCollectTabId(tabId) {
-  await restoreAutoCollectTabIds();
-  autoCollectTabIds.add(tabId);
-  await persistAutoCollectTabIds();
+function setAutoCollectTabId(tabId, registered) {
+  const write = autoCollectWriteTask.then(async () => {
+    await restoreAutoCollectTabIds();
+    if (registered === autoCollectTabIds.has(tabId)) return;
+    const tabIds = [...autoCollectTabIds];
+    if (registered) tabIds.push(tabId);
+    else tabIds.splice(tabIds.indexOf(tabId), 1);
+    if (chrome.storage?.session) {
+      await chrome.storage.session.set({ [AUTO_COLLECT_TAB_IDS_KEY]: tabIds });
+    }
+    if (registered) autoCollectTabIds.add(tabId);
+    else autoCollectTabIds.delete(tabId);
+  });
+  autoCollectWriteTask = write.catch(() => {});
+  return write;
 }
 
-async function removeAutoCollectTabId(tabId) {
-  await restoreAutoCollectTabIds();
-  autoCollectTabIds.delete(tabId);
-  await persistAutoCollectTabIds();
+function removeAutoCollectTabId(tabId) {
+  return setAutoCollectTabId(tabId, false);
 }
 
 async function isAutoCollectTabId(tabId) {
   await restoreAutoCollectTabIds();
+  await autoCollectWriteTask;
   return autoCollectTabIds.has(tabId);
 }
 
@@ -504,28 +552,26 @@ async function writeMfaAutoFlow(tabId, value) {
   await chrome.storage.session.set({ [mfaAutoFlowKey(tabId)]: value });
 }
 
-async function cleanupExpiredMfaAutoFlows() {
+async function cleanupExpiredSessionFlows() {
   if (!chrome.storage?.session) return;
   const stored = await chrome.storage.session.get();
   const now = Date.now();
-  const expiredKeys = Object.entries(stored)
-    .filter(([key, value]) => {
-      const flow = value && typeof value === "object" ? value : null;
-      const completedAt = Number(flow?.completedAt || 0);
-      return key.startsWith(MFA_AUTO_FLOW_KEY_PREFIX) &&
+  const expiredKeys = [];
+  for (const [key, flow] of Object.entries(stored)) {
+    if (key.startsWith(MFA_AUTO_FLOW_KEY_PREFIX) &&
         (flow?.status === "saved" || flow?.status === "cancelled") &&
-        completedAt > 0 &&
-        now - completedAt > MFA_AUTO_FLOW_TTL_MS;
-    })
-    .map(([key]) => key);
+        flow.completedAt > 0 && now - flow.completedAt > MFA_AUTO_FLOW_TTL_MS) {
+      expiredKeys.push(key);
+    } else if (key.startsWith(MANUAL_FLOW_KEY_PREFIX) &&
+               flow?.createdAt > 0 && now - flow.createdAt > MANUAL_FLOW_TTL_MS) {
+      expiredKeys.push(key);
+    }
+  }
   if (expiredKeys.length) await chrome.storage.session.remove(expiredKeys);
 }
 
 chrome.runtime.onStartup?.addListener(() => {
-  void Promise.all([
-    cleanupExpiredMfaAutoFlows(),
-    cleanupExpiredManualFlows(),
-  ]).catch(() => {});
+  void cleanupExpiredSessionFlows().catch(() => {});
 });
 
 function manualFlowKey(tabId) {
@@ -589,22 +635,6 @@ async function clearManualFlow(tabId) {
   }
 }
 
-async function cleanupExpiredManualFlows() {
-  if (!chrome.storage?.session) return;
-  const stored = await chrome.storage.session.get();
-  const now = Date.now();
-  const expiredKeys = Object.entries(stored)
-    .filter(([key, value]) => {
-      const flow = value && typeof value === "object" ? value : null;
-      const createdAt = Number(flow?.createdAt || 0);
-      return key.startsWith(MANUAL_FLOW_KEY_PREFIX) &&
-        createdAt > 0 &&
-        now - createdAt > MANUAL_FLOW_TTL_MS;
-    })
-    .map(([key]) => key);
-  if (expiredKeys.length) await chrome.storage.session.remove(expiredKeys);
-}
-
 async function beginMfaAutoFlow(tabId) {
   const current = await readMfaAutoFlow(tabId);
   if (current?.status === "saved") return;
@@ -631,10 +661,19 @@ async function consumeMfaAutoFlow(tabId) {
   return flow;
 }
 
-async function savePendingMfa(value) {
-  pendingMfa = value;
+async function importPendingMfaKey(wrappingKey) {
+  return crypto.subtle.importKey("raw", wrappingKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+async function savePendingMfa({ secret, temporaryCancelCode, tabId, transactionId, createdAt }) {
+  const wrappingKey = crypto.getRandomValues(new Uint8Array(32));
+  const key = await importPendingMfaKey(wrappingKey);
+  const payload = await encryptCredentials({ secret, temporaryCancelCode }, key);
+  // Session storage serializes values as JSON. Keep the temporary wrapping key
+  // within this session so a new worker can still confirm the registration.
+  pendingMfa = { tabId, transactionId, createdAt, wrappingKey: toBase64(wrappingKey), payload };
   if (chrome.storage?.session) {
-    await chrome.storage.session.set({ [PENDING_MFA_KEY]: value });
+    await chrome.storage.session.set({ [PENDING_MFA_KEY]: pendingMfa });
   }
 }
 
@@ -655,6 +694,12 @@ async function clearPendingMfa() {
   if (chrome.storage?.session) {
     await chrome.storage.session.remove(PENDING_MFA_KEY);
   }
+}
+
+async function decryptPendingMfa(record) {
+  if (!record.payload) return record; // Read an in-progress registration from the previous format.
+  const key = await importPendingMfaKey(fromBase64(record.wrappingKey));
+  return decryptCredentials({ key, payload: record.payload });
 }
 
 async function cancelMfaAutoTab(tabId) {
@@ -683,8 +728,9 @@ async function cancelMfaAutoTab(tabId) {
 }
 
 async function handleAuthenticationPermissionRemoved(permissions) {
-  if (!isFirefoxDataConsentEnv() || !permissions.data_collection?.includes("authenticationInfo")) return;
+  if (!IS_FIREFOX_CONSENT_ENV || !permissions.data_collection?.includes("authenticationInfo")) return;
   await restoreAutoCollectTabIds();
+  await autoCollectWriteTask;
   for (const tabId of [...autoCollectTabIds]) await cancelMfaAutoTab(tabId);
   // Discard only an unfinished registration; keep the encrypted saved settings.
   await clearPendingMfa();
@@ -720,39 +766,84 @@ async function tabExists(tabId) {
   }
 }
 
+function usableTab(tab) {
+  return Number.isInteger(tab?.id) && !tab.discarded && !tab.frozen;
+}
+
+function isAtOrigin(url, origin) {
+  return url === origin || url?.startsWith(`${origin}/`) === true;
+}
+
+function tabAtOrigin(tab, origin) {
+  return usableTab(tab) && isAtOrigin(tab.url, origin) &&
+    (!tab.pendingUrl || isAtOrigin(tab.pendingUrl, origin));
+}
+
+function recentTabFirst(left, right) {
+  return (right.lastAccessed || 0) - (left.lastAccessed || 0);
+}
+
+async function queryServiceTabs(origin) {
+  const tabs = await chrome.tabs.query({ url: `${origin}/*` });
+  return tabs.filter((tab) => tabAtOrigin(tab, origin));
+}
+
+async function getServiceTab(tabId, origin) {
+  if (!Number.isInteger(tabId)) return null;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  return tabAtOrigin(tab, origin) ? tab : null;
+}
+
+function watchTab(tabId, onChange, onClose) {
+  const onUpdated = (id, changes, tab) => {
+    if (id === tabId) onChange(tab, changes);
+  };
+  const onRemoved = (id) => {
+    if (id === tabId) onClose();
+  };
+  chrome.tabs.onUpdated?.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  return () => {
+    chrome.tabs.onUpdated?.removeListener?.(onUpdated);
+    chrome.tabs.onRemoved.removeListener?.(onRemoved);
+  };
+}
+
+async function waitForTab(tabId, matches, milliseconds, closedMessage, timeoutMessage) {
+  let stopWatching;
+  let timer;
+  try {
+    return await new Promise((resolve, reject) => {
+      const check = (tab) => {
+        if (matches(tab)) resolve(tab);
+      };
+      const onClose = () => reject(new Error(closedMessage));
+      stopWatching = watchTab(tabId, check, onClose);
+      timer = setTimeout(() => reject(new Error(timeoutMessage)), milliseconds);
+      // Subscribe first so even a very fast navigation cannot slip between the check and listener.
+      chrome.tabs.get(tabId).then(check, onClose);
+    });
+  } finally {
+    stopWatching?.();
+    clearTimeout(timer);
+  }
+}
+
 async function findKoanTab() {
-  const tabs = await chrome.tabs.query({ url: "https://koan.osaka-u.ac.jp/*" });
-  return tabs
-    .filter((candidate) => !candidate.discarded && candidate.id)
-    .sort((left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0))[0];
+  return (await queryServiceTabs(KOAN_ORIGIN)).sort(recentTabFirst)[0];
 }
 
-async function waitForTabComplete(tabId, milliseconds = 15000) {
-  const deadline = Date.now() + milliseconds;
-  while (Date.now() < deadline) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.status === "complete") return tab;
-    } catch {
-      throw new Error("KOANタブが閉じられたため、取得を中止しました。");
-    }
-    await wait(250);
-  }
-  throw new Error("KOANタブの読み込みが完了しませんでした。再読み込みして再試行してください。");
+function waitForTabComplete(tabId, milliseconds = 15000) {
+  return waitForTab(tabId, (tab) => usableTab(tab) && tab.status === "complete",
+    milliseconds, "KOANタブが閉じられたため、取得を中止しました。",
+    "KOANタブの読み込みが完了しませんでした。再読み込みして再試行してください。");
 }
 
-async function waitForTabUrlIncludes(tabId, fragment, milliseconds = 15000) {
-  const deadline = Date.now() + milliseconds;
-  while (Date.now() < deadline) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.status === "complete" && tab.url?.includes(fragment)) return tab;
-    } catch {
-      throw new Error("CLEタブが閉じられたため、資料取得を中止しました。");
-    }
-    await wait(250);
-  }
-  throw new Error("CLE資料ページの読み込みが完了しませんでした。");
+function waitForTabUrlIncludes(tabId, fragment, milliseconds = 15000) {
+  return waitForTab(tabId, (tab) => tabAtOrigin(tab, CLE_ORIGIN) &&
+    tab.status === "complete" && new URL(tab.url).pathname.endsWith(fragment),
+    milliseconds, "CLEタブが閉じられたため、資料取得を中止しました。",
+    "CLE資料ページの読み込みが完了しませんでした。");
 }
 
 function sanitizeDownloadPath(value) {
@@ -780,92 +871,223 @@ async function startCleDownload(rawUrl, rawFileName) {
   });
 }
 
-async function waitForDownloadsToSettle(downloadIds, milliseconds = 10 * 60 * 1000) {
-  const deadline = Date.now() + milliseconds;
-  while (Date.now() < deadline) {
-    const states = await Promise.all(downloadIds.map(
-      (id) => chrome.downloads.search({ id }).then((items) => items[0]?.state).catch(() => "interrupted"),
-    ));
-    if (!states.includes("in_progress")) return;
-    await wait(500);
+const BATCH_DOWNLOADS_KEY = "cleBatchDownloads";
+const BATCH_DOWNLOAD_TTL_MS = 10 * 60_000;
+const CAN_TRACK_DOWNLOAD_UI = typeof chrome.downloads?.setUiOptions === "function" &&
+  Boolean(chrome.downloads.onChanged && chrome.storage?.session);
+let downloadUiTask = Promise.resolve();
+let batchDownloadState;
+let batchDownloadTimer;
+let launchingDownloadBatches = 0;
+const earlyCompletedDownloads = new Set();
+
+function updateDownloadUi(update) {
+  const task = downloadUiTask.then(update);
+  downloadUiTask = task.catch(() => {});
+  return task;
+}
+
+async function persistBatchDownloads() {
+  const { ids, expiresAt } = batchDownloadState;
+  await chrome.storage.session.set({ [BATCH_DOWNLOADS_KEY]: { ids: [...ids], expiresAt } });
+}
+
+async function restoreDownloadUi() {
+  await chrome.downloads.setUiOptions({ enabled: true });
+  clearTimeout(batchDownloadTimer);
+  batchDownloadTimer = undefined;
+  batchDownloadState = undefined;
+  await chrome.storage.session.remove(BATCH_DOWNLOADS_KEY);
+}
+
+function scheduleBatchDownloadExpiry() {
+  clearTimeout(batchDownloadTimer);
+  const delay = Math.max(0, batchDownloadState.expiresAt - Date.now());
+  batchDownloadTimer = setTimeout(() => {
+    batchDownloadTimer = undefined;
+    // Check the current deadline inside the queue in case a new batch extended it.
+    void updateDownloadUi(updateBatchDownloadState).catch(() => {});
+  }, delay);
+}
+
+async function updateBatchDownloadState() {
+  if (!batchDownloadState) return;
+  const expired = !(Date.now() < batchDownloadState.expiresAt);
+  if (expired || (!launchingDownloadBatches && !batchDownloadState.ids.size)) {
+    await restoreDownloadUi();
+  } else {
+    scheduleBatchDownloadExpiry();
+    await persistBatchDownloads();
   }
 }
 
-async function extractCleDocumentFiles(tabId) {
+function markDownloadFinished(id) {
+  void updateDownloadUi(async () => {
+    if (batchDownloadState?.ids.delete(id)) {
+      await updateBatchDownloadState();
+    } else if (launchingDownloadBatches) {
+      // A tiny file can finish before downloads.download() returns its ID.
+      earlyCompletedDownloads.add(id);
+    }
+  }).catch(() => {});
+}
+
+if (CAN_TRACK_DOWNLOAD_UI) {
+  chrome.downloads.onChanged.addListener(({ id, state }) => {
+    if (state?.current === "complete" || state?.current === "interrupted") markDownloadFinished(id);
+  });
+  chrome.downloads.onErased?.addListener(markDownloadFinished);
+
+  // Reconcile once per worker lifetime, including after an idle shutdown.
+  // The normal completion path is woken by downloads.onChanged.
+  void updateDownloadUi(async () => {
+    const stored = await chrome.storage.session.get(BATCH_DOWNLOADS_KEY);
+    const saved = stored[BATCH_DOWNLOADS_KEY];
+    if (!saved) return;
+    const ids = Date.now() < saved.expiresAt && Array.isArray(saved.ids) ? saved.ids : [];
+    const inProgress = await Promise.all(ids.map(async (id) => {
+      const items = await chrome.downloads.search({ id }).catch(() => null);
+      return items === null || items[0]?.state === "in_progress" ? id : null;
+    }));
+    batchDownloadState = {
+      ids: new Set(inProgress.filter((id) => id !== null)),
+      expiresAt: saved.expiresAt,
+    };
+    await updateBatchDownloadState();
+  }).catch(() => {});
+
+  chrome.runtime.onStartup?.addListener(() => {
+    // Browser restarts clear storage.session. Reset our UI preference even if a
+    // shutdown interrupted the batch before its final onChanged event.
+    void updateDownloadUi(async () => {
+      if (!batchDownloadState) await chrome.downloads.setUiOptions({ enabled: true });
+    }).catch(() => {});
+  });
+}
+
+async function extractCleDocumentFiles(tabId, milliseconds = 0) {
   const [execution] = await chrome.scripting.executeScript({
     target: { tabId },
-    world: "MAIN",
-    func: () => {
-      const files = [];
-      const seen = new Set();
-      const addFile = (url, fileName) => {
-        const normalizedUrl = String(url || "").trim();
-        const normalizedName = String(fileName || "").trim();
-        const key = `${normalizedUrl}\n${normalizedName}`;
-        if (!normalizedUrl || !normalizedName || seen.has(key)) return;
-        seen.add(key);
-        files.push({ url: normalizedUrl, fileName: normalizedName });
+    world: "ISOLATED",
+    args: [milliseconds, CLE_ORIGIN],
+    func: (waitMs, origin) => {
+      if (location.origin !== origin) return [];
+      const readFiles = () => {
+        const files = [];
+        const seen = new Set();
+        const addFile = (url, fileName) => {
+          const normalizedUrl = String(url || "").trim();
+          const normalizedName = String(fileName || "").trim();
+          const key = `${normalizedUrl}\n${normalizedName}`;
+          if (!normalizedUrl || !normalizedName || seen.has(key)) return;
+          seen.add(key);
+          files.push({ url: normalizedUrl, fileName: normalizedName });
+        };
+
+        document.querySelectorAll('[role="region"]').forEach((region) => {
+          const labelAttr = region.getAttribute("aria-label") || "";
+          if (!/^(ファイル|file|attachment)s?$/i.test(labelAttr.trim())) return;
+
+          const url = region.querySelector("[data-ally-file-preview-url]")
+            ?.getAttribute("data-ally-file-preview-url") ||
+            region.querySelector("a[href]")?.getAttribute("href") || "";
+          const preview = [...region.querySelectorAll("[aria-label][aria-controls]")]
+            .map((element) => {
+              const label = element.getAttribute("aria-label") || "";
+              const match = label.match(/^ファイル\s+(.+?)\s+をプレビュー$/) ||
+                label.match(/^Preview\s+(?:file\s+)?(.+?)$/i);
+              return match?.[1]?.trim() || "";
+            })
+            .find(Boolean);
+          const menu = [...region.querySelectorAll("[aria-label]")]
+            .map((element) => {
+              const label = element.getAttribute("aria-label") || "";
+              const match = label.match(/^(.+?)\s+のその他のオプション$/) ||
+                label.match(/^More\s+options\s+for\s+(.+?)$/i);
+              return match?.[1]?.trim() || "";
+            })
+            .find(Boolean);
+          const visibleText = region.querySelector(".js-file-viewer-attachment-meta")?.textContent?.trim() ||
+            region.querySelector("a")?.textContent?.trim() || "";
+          addFile(url, preview || menu || visibleText);
+        });
+
+        document.querySelectorAll("[aria-label][aria-controls]").forEach((element) => {
+          const label = element.getAttribute("aria-label") || "";
+          const controls = element.getAttribute("aria-controls") || "";
+          const match = label.match(/^ファイル\s+(.+?)\s+をプレビュー$/) ||
+            label.match(/^Preview\s+(?:file\s+)?(.+?)$/i);
+          if (match && controls) addFile(controls.replace(/^file-preview-/, ""), match[1]);
+        });
+
+        // Label wording varies by locale/version, so also pair the file-viewer
+        // preview targets with the visible file name text next to them.
+        document.querySelectorAll('[aria-controls^="file-preview-"]').forEach((element) => {
+          const url = (element.getAttribute("aria-controls") || "").replace(/^file-preview-/, "");
+          const scope = element.closest(".js-file-viewer-attachment-meta") || element;
+          const name = scope.querySelector('[class*="fileText"]')?.textContent?.trim() ||
+            scope.textContent?.trim() || "";
+          if (url && /\.[a-z0-9]{1,8}$/i.test(name)) addFile(url, name);
+        });
+        return files;
       };
 
-      document.querySelectorAll('[role="region"]').forEach((region) => {
-        const labelAttr = region.getAttribute("aria-label") || "";
-        if (!/^(ファイル|file|attachment)s?$/i.test(labelAttr.trim())) return;
-
-        const url = region.querySelector("[data-ally-file-preview-url]")
-          ?.getAttribute("data-ally-file-preview-url") ||
-          region.querySelector("a[href]")?.getAttribute("href") || "";
-        const preview = [...region.querySelectorAll("[aria-label][aria-controls]")]
-          .map((element) => {
-            const label = element.getAttribute("aria-label") || "";
-            const match = label.match(/^ファイル\s+(.+?)\s+をプレビュー$/) ||
-              label.match(/^Preview\s+(?:file\s+)?(.+?)$/i);
-            return match?.[1]?.trim() || "";
-          })
-          .find(Boolean);
-        const menu = [...region.querySelectorAll("[aria-label]")]
-          .map((element) => {
-            const label = element.getAttribute("aria-label") || "";
-            const match = label.match(/^(.+?)\s+のその他のオプション$/) ||
-              label.match(/^More\s+options\s+for\s+(.+?)$/i);
-            return match?.[1]?.trim() || "";
-          })
-          .find(Boolean);
-        const visibleText = region.querySelector(".js-file-viewer-attachment-meta")?.textContent?.trim() ||
-          region.querySelector("a")?.textContent?.trim() || "";
-        addFile(url, preview || menu || visibleText);
+      const initial = readFiles();
+      if (!waitMs || initial.length) return initial;
+      return new Promise((resolve) => {
+        let scheduled;
+        let settleTimer;
+        let readyRegion;
+        const finish = (files) => {
+          observer.disconnect();
+          clearTimeout(scheduled);
+          clearTimeout(settleTimer);
+          clearTimeout(timeout);
+          window.removeEventListener("pagehide", onLeave);
+          resolve(files);
+        };
+        const onLeave = () => finish([]);
+        const observer = new MutationObserver((changes) => {
+          scheduled ??= setTimeout(() => {
+            scheduled = undefined;
+            const files = readFiles();
+            if (files.length) finish(files);
+          }, 50);
+          for (const change of changes) {
+            if (change.attributeName === "aria-busy" && change.oldValue === "true" &&
+                change.target.matches("main, [role=main]") && change.target.getAttribute("aria-busy") === "false") {
+              readyRegion = change.target;
+            }
+          }
+          if (readyRegion) {
+            clearTimeout(settleTimer);
+            if (readyRegion.isConnected && readyRegion.getAttribute("aria-busy") === "false") {
+              settleTimer = setTimeout(() => finish(readFiles()), 500);
+            } else {
+              readyRegion = undefined;
+            }
+          }
+        });
+        const timeout = setTimeout(() => finish(readFiles()), waitMs);
+        window.addEventListener("pagehide", onLeave, { once: true });
+        // The shell can load before attachments. Wait for an explicit
+        // busy-to-ready transition or keep the existing retrieval deadline.
+        observer.observe(document, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+          attributeOldValue: true,
+          attributeFilter: ["role", "aria-label", "aria-controls", "aria-busy", "data-ally-file-preview-url", "href", "class"],
+        });
       });
-
-      document.querySelectorAll("[aria-label][aria-controls]").forEach((element) => {
-        const label = element.getAttribute("aria-label") || "";
-        const controls = element.getAttribute("aria-controls") || "";
-        const match = label.match(/^ファイル\s+(.+?)\s+をプレビュー$/) ||
-          label.match(/^Preview\s+(?:file\s+)?(.+?)$/i);
-        if (match && controls) addFile(controls.replace(/^file-preview-/, ""), match[1]);
-      });
-
-      // Label wording varies by locale/version, so also pair the file-viewer
-      // preview targets with the visible file name text next to them.
-      document.querySelectorAll('[aria-controls^="file-preview-"]').forEach((element) => {
-        const url = (element.getAttribute("aria-controls") || "").replace(/^file-preview-/, "");
-        const scope = element.closest(".js-file-viewer-attachment-meta") || element;
-        const name = scope.querySelector('[class*="fileText"]')?.textContent?.trim() ||
-          scope.textContent?.trim() || "";
-        if (url && /\.[a-z0-9]{1,8}$/i.test(name)) addFile(url, name);
-      });
-      return files;
     },
   });
   return Array.isArray(execution?.result) ? execution.result : [];
 }
 
 async function waitForCleDocumentFiles(tabId, milliseconds = 8000) {
-  const deadline = Date.now() + milliseconds;
-  while (Date.now() < deadline) {
-    const files = await extractCleDocumentFiles(tabId).catch(() => []);
-    if (files.length) return files;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  return [];
+  return withTimeout(extractCleDocumentFiles(tabId, milliseconds), milliseconds + 1000).catch(() => []);
 }
 
 function cleDocumentUrl(courseId, contentId) {
@@ -919,6 +1141,19 @@ async function rememberLoginTab(service, tabId) {
   }
 }
 
+async function forgetClosedLoginTabs(tabId) {
+  const services = ["koan", "cle"];
+  const unknownKeys = services.filter((service) => !loginTabs.has(service))
+    .map((service) => `${LOGIN_TAB_KEY_PREFIX}${service}`);
+  const stored = unknownKeys.length && chrome.storage?.session
+    ? await chrome.storage.session.get(unknownKeys).catch(() => ({}))
+    : {};
+  for (const service of services) {
+    const ownedId = loginTabs.has(service) ? loginTabs.get(service) : stored[`${LOGIN_TAB_KEY_PREFIX}${service}`];
+    if (ownedId === tabId) await rememberLoginTab(service, null);
+  }
+}
+
 async function findLoginTab(service) {
   let tabId = loginTabs.get(service);
   if (!loginTabs.has(service) && chrome.storage?.session) {
@@ -928,19 +1163,18 @@ async function findLoginTab(service) {
   }
   if (!Number.isInteger(tabId)) return null;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  try {
-    const url = new URL(tab?.pendingUrl || tab?.url);
-    const serviceOrigin = service === "koan" ? new URL(KOAN_PORTAL_URL).origin : CLE_ORIGIN;
-    if ([serviceOrigin, AUTH_ORIGIN, MFA_ORIGIN].includes(url.origin)) {
-      loginTabs.set(service, tabId);
-      return tab;
-    }
-  } catch { /* A closed tab or an unrelated navigation is no longer our login flow. */ }
+  const serviceOrigin = service === "koan" ? KOAN_ORIGIN : CLE_ORIGIN;
+  const url = tab?.pendingUrl || tab?.url;
+  if (usableTab(tab) && [serviceOrigin, AUTH_ORIGIN, MFA_ORIGIN].some((origin) => isAtOrigin(url, origin))) {
+    loginTabs.set(service, tabId);
+    return tab;
+  }
   await rememberLoginTab(service, null);
   return null;
 }
 
 async function openLoginTab(url, record, sender, activeWhenManual = true, existingTab = null) {
+  if (checkingCredentials) throw new Error("ログイン情報の確認中です。完了後にもう一度お試しください。");
   const manual = !record?.enabled || !record.payload;
   const guideMfa = Boolean(record?.enabled && record.payload && !record.mfaEnabled);
   const service = url === KOAN_PORTAL_URL ? "koan" : "cle";
@@ -961,8 +1195,95 @@ async function openLoginTab(url, record, sender, activeWhenManual = true, existi
 }
 
 const KOAN_LOGIN_POLL_INTERVAL_MS = 5 * 1000;
+const CLE_LOGIN_POLL_INTERVAL_MS = 4 * 1000;
 
-async function ensureKoanLogin(record, sender, requireTab = false) {
+async function waitForLoginProbe(tabId, origin, probe, milliseconds, timeoutMessage) {
+  const koan = origin === KOAN_ORIGIN;
+  const interval = koan ? KOAN_LOGIN_POLL_INTERVAL_MS : CLE_LOGIN_POLL_INTERVAL_MS;
+  const deadline = Date.now() + milliseconds;
+  let nextProbeAt = Date.now() + interval;
+  let timer;
+  let stopWatching;
+  let stopped = false;
+  let readyTab = false;
+  let navigation = 0;
+  let probing = false;
+  let pendingNavigationProbe = false;
+  try {
+    return await new Promise((resolve, reject) => {
+      const onClose = () => reject(new Error(koan
+        ? "認証画面が閉じられたため、更新を中止しました。"
+        : "CLE認証画面が閉じられたため、更新を中止しました。"));
+      const runProbe = async () => {
+        if (stopped || probing || (!koan && !readyTab)) return;
+        probing = true;
+        try {
+          do {
+            pendingNavigationProbe = false;
+            const currentNavigation = navigation;
+            const result = await probe();
+            if (stopped) return;
+            nextProbeAt = Date.now() + interval;
+            if (result && (koan || (readyTab && currentNavigation === navigation))) {
+              resolve(result);
+              return;
+            }
+          } while (pendingNavigationProbe && (koan || readyTab) && Date.now() < deadline);
+        } catch (error) {
+          reject(error);
+        } finally {
+          probing = false;
+          if (!koan && readyTab) schedule();
+        }
+      };
+      const schedule = () => {
+        if (stopped) return;
+        clearTimeout(timer);
+        // Chrome may suspend a worker after 30s without an extension API call.
+        // Off CLE, check the local tab occasionally without probing its API.
+        let delay = koan ? 1000 : 20_000;
+        if (!koan && readyTab) delay = probing ? interval : Math.max(0, nextProbeAt - Date.now());
+        timer = setTimeout(check, Math.min(delay, Math.max(0, deadline - Date.now())));
+      };
+      const check = async () => {
+        const currentNavigation = navigation;
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (stopped) return;
+        if (!tab) {
+          onClose();
+          return;
+        }
+        if (currentNavigation === navigation) {
+          const wasReady = readyTab;
+          readyTab = tabAtOrigin(tab, origin) && tab.status === "complete";
+          if (readyTab && !wasReady) nextProbeAt = Date.now();
+        }
+        if (Date.now() >= nextProbeAt) await runProbe();
+        if (stopped) return;
+        if (Date.now() >= deadline) reject(new Error(timeoutMessage));
+        else schedule();
+      };
+      stopWatching = watchTab(tabId, (tab, changes) => {
+        if (!changes.status && !changes.url && changes.discarded === undefined && changes.frozen === undefined) return;
+        navigation += 1;
+        readyTab = tabAtOrigin(tab, origin) && (changes.status || tab.status) === "complete";
+        if (readyTab) {
+          if (probing) pendingNavigationProbe = true;
+          else void runProbe();
+        }
+        schedule();
+      }, onClose);
+      void check().catch(reject);
+    });
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    stopWatching?.();
+  }
+}
+
+async function ensureKoanLogin(sender, requireTab = false) {
+  await requestState.check("koan");
   const initialProbe = await probeKoanLogin();
   if (initialProbe.ok) {
     if (!koanLoginTask) await rememberLoginTab("koan", null);
@@ -975,8 +1296,6 @@ async function ensureKoanLogin(record, sender, requireTab = false) {
       tabId: tab?.id,
     };
   }
-  if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
-  await requestState.check("koan");
   if (koanLoginTask) {
     const result = await koanLoginTask;
     if (!requireTab || result.tabId) return result;
@@ -986,53 +1305,41 @@ async function ensureKoanLogin(record, sender, requireTab = false) {
   koanLoginTask = (async () => {
     let tab;
     try {
+      const record = await readAuthRecord();
+      if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
       await checkAuthenticationOutcome(record);
       const opened = await openLoginTab(KOAN_PORTAL_URL, record, sender);
       const manual = opened.manual;
       tab = opened.tab;
-      const deadline = Date.now() + 90 * 1000;
-      let nextProbeAt = Date.now() + KOAN_LOGIN_POLL_INTERVAL_MS;
-      while (Date.now() < deadline) {
-        // Keep local tab-close detection responsive; only the network probe
-        // waits five seconds between attempts.
-        await wait(1000);
-        if (tab.id && !await tabExists(tab.id)) {
-          throw new Error("認証画面が閉じられたため、更新を中止しました。");
-        }
-        if (Date.now() < nextProbeAt) continue;
+      const ready = await waitForLoginProbe(tab.id, KOAN_ORIGIN, async () => {
         const probe = await probeKoanLogin();
-        nextProbeAt = Date.now() + KOAN_LOGIN_POLL_INTERVAL_MS;
-        if (probe.ok) {
-          await rememberLoginTab("koan", null);
-          if (tab.id) {
-            const flow = await readManualFlow(tab.id);
-            const shouldReturn = Boolean(flow);
-            if (requireTab) {
-              if (shouldReturn) {
-                await clearManualFlow(tab.id);
-                await focusTab(flow?.returnTabId);
-              }
-              await waitForTabComplete(tab.id);
-            } else if (shouldReturn) {
-              await returnToDashboard(tab.id);
-            } else {
-              await chrome.tabs.remove(tab.id);
-            }
-          }
-          return {
-            ok: true,
-            loginStarted: true,
-            portalHtml: probe.text,
-            portalUrl: probe.url,
-            tabId: requireTab ? tab.id : undefined,
-          };
-        }
-        await checkAuthenticationOutcome(record, true);
-      }
-      await checkAuthenticationOutcome(record);
-      throw new Error(manual
+        return probe.ok ? probe : null;
+      }, 90_000, manual
         ? "認証が完了していません。開いた認証画面でログインしてください。"
         : "KOANの自動ログインが完了しませんでした。開いた認証画面を確認してから、もう一度更新してください。");
+      await rememberLoginTab("koan", null);
+      let readyTabId;
+      const flow = await readManualFlow(tab.id);
+      if (requireTab) {
+        if (flow) {
+          await clearManualFlow(tab.id);
+          await focusTab(flow.returnTabId);
+        }
+        const koanTab = await getServiceTab(tab.id, KOAN_ORIGIN);
+        if (koanTab) await waitForTabComplete(koanTab.id);
+        readyTabId = (koanTab || await ensureKoanTab(false)).id;
+      } else if (flow) {
+        await returnToDashboard(tab.id);
+      } else {
+        await chrome.tabs.remove(tab.id).catch(() => {});
+      }
+      return {
+        ok: true,
+        loginStarted: true,
+        portalHtml: ready.text,
+        portalUrl: ready.url,
+        tabId: readyTabId,
+      };
     } finally {
       if (tab?.id) await clearManualFlow(tab.id);
       koanLoginTask = undefined;
@@ -1060,7 +1367,8 @@ async function cleApiReadyOnce(tabId) {
     const [execution] = await withTimeout(chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
-      func: async (url) => {
+      func: async (url, origin) => {
+        if (location.origin !== origin) return { contentType: "", ok: false };
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 5000);
         try {
@@ -1089,7 +1397,7 @@ async function cleApiReadyOnce(tabId) {
           clearTimeout(timeout);
         }
       },
-      args: [CLE_PROBE_URL],
+      args: [CLE_PROBE_URL, CLE_ORIGIN],
     }), 7000);
     const result = execution?.result;
     if (!result || result.kind) throw responsePolicy.failure("network");
@@ -1111,24 +1419,21 @@ async function cleApiReadyOnce(tabId) {
 }
 
 async function findCleTab() {
-  const tabs = await chrome.tabs.query({ url: `${CLE_ORIGIN}/*` });
-  return tabs
-    .filter((candidate) => !candidate.discarded)
-    .sort((left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0))[0];
+  return (await queryServiceTabs(CLE_ORIGIN)).sort(recentTabFirst)[0];
 }
 
 async function findReadyCleTab() {
-  const tabs = await chrome.tabs.query({ url: `${CLE_ORIGIN}/*` });
-  const candidates = tabs
-    .filter((candidate) => !candidate.discarded && candidate.id)
-    .sort((left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0));
-  const readiness = await Promise.allSettled(
-    candidates.map((candidate) => cleApiReady(candidate.id)),
-  );
-  const ready = candidates.find((candidate, index) => readiness[index].status === "fulfilled" && readiness[index].value);
-  if (ready) return ready;
-  const failed = readiness.find(result => result.status === "rejected");
-  if (failed) throw failed.reason;
+  const tabs = (await queryServiceTabs(CLE_ORIGIN)).sort(recentTabFirst);
+  let failure;
+  for (const tab of tabs) {
+    try {
+      if (await cleApiReady(tab.id)) return tab;
+    } catch (error) {
+      if (error.kind !== "network") throw error;
+      failure ??= error;
+    }
+  }
+  if (failure) throw failure;
   return null;
 }
 
@@ -1139,7 +1444,7 @@ async function focusPendingMfaTab() {
     `${CLE_ORIGIN}/*`,
   ] });
   for (const tab of tabs) {
-    if (!tab.id || tab.discarded) continue;
+    if (!usableTab(tab)) continue;
     try {
       const [execution] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
@@ -1168,43 +1473,30 @@ async function focusPendingMfaTab() {
   return { found: false };
 }
 
-async function ensureCleLogin(record, sender, force = false) {
+async function ensureCleLogin(sender, force = false) {
   await requestState.check("cle");
+  if (cleLoginTask) return cleLoginTask;
   let tab = !force ? await findReadyCleTab() : await findCleTab();
   if (!force && tab?.id) {
     if (!cleLoginTask) await rememberLoginTab("cle", null);
     return { ok: true, loginStarted: false, tabId: tab.id };
   }
   if (!tab?.id) tab = await findCleTab();
-  await requestState.check("cle");
-  if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
   if (cleLoginTask) return cleLoginTask;
   cleLoginTask = (async () => {
-    const manual = !record?.enabled || !record.payload;
     try {
+      const record = await readAuthRecord();
+      if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
       await checkAuthenticationOutcome(record);
-      ({ tab } = await openLoginTab(CLE_HOME_URL, record, sender, true, tab));
-      const deadline = Date.now() + 45 * 1000;
-      while (Date.now() < deadline) {
-        await wait(1000);
-        if (tab.id && !await tabExists(tab.id)) {
-          throw new Error("CLE認証画面が閉じられたため、更新を中止しました。");
-        }
-        if (tab.id && await cleApiReady(tab.id)) {
-          await rememberLoginTab("cle", null);
-          const flow = await readManualFlow(tab.id);
-          if (flow) {
-            await clearManualFlow(tab.id);
-            await focusTab(flow?.returnTabId);
-          }
-          return { ok: true, loginStarted: true, tabId: tab.id };
-        }
-        await checkAuthenticationOutcome(record, true);
-      }
-      await checkAuthenticationOutcome(record);
-      throw new Error(manual
+      const opened = await openLoginTab(CLE_HOME_URL, record, sender, true, tab);
+      tab = opened.tab;
+      await waitForLoginProbe(tab.id, CLE_ORIGIN, () => cleApiReady(tab.id), 45_000, opened.manual
         ? "CLEの認証が完了していません。開いた認証画面でログインしてください。"
         : "CLEの自動再認証が完了しませんでした。CLEタブを確認してください。");
+      await rememberLoginTab("cle", null);
+      const flow = await readManualFlow(tab.id);
+      if (flow) await focusTab(flow.returnTabId);
+      return { ok: true, loginStarted: true, tabId: tab.id };
     } finally {
       if (tab?.id) await clearManualFlow(tab.id);
       cleLoginTask = undefined;
@@ -1224,10 +1516,10 @@ function requireAuthenticatedTarget(rawUrl) {
   return { isKoan, url };
 }
 
-async function openAuthenticatedUrl(rawUrl, record, sender) {
+async function openAuthenticatedUrl(rawUrl, sender) {
   const target = requireAuthenticatedTarget(rawUrl);
   if (target.isKoan) {
-    await ensureKoanLogin(record, sender);
+    await ensureKoanLogin(sender);
     const tab = await chrome.tabs.create({
       url: target.url.toString(),
       active: true,
@@ -1238,7 +1530,7 @@ async function openAuthenticatedUrl(rawUrl, record, sender) {
     return { ok: true, tabId: tab.id };
   }
 
-  const auth = await ensureCleLogin(record, sender);
+  const auth = await ensureCleLogin(sender);
   const tab = auth.loginStarted && Number.isInteger(auth.tabId)
     ? await chrome.tabs.update(auth.tabId, {
         url: target.url.toString(),
@@ -1254,6 +1546,456 @@ async function openAuthenticatedUrl(rawUrl, record, sender) {
   return { ok: true, tabId: tab.id };
 }
 
+async function deleteSavedAuth(removeMfa) {
+  const record = await readAuthRecord();
+  const credentials = record?.payload ? await decryptCredentials(record).catch(() => null) : null;
+  if (removeMfa && credentials?.id && credentials?.password) {
+    return saveCredentials({
+      id: credentials.id,
+      password: credentials.password,
+      totpSecret: "",
+      temporaryCancelCode: "",
+      mfaConsent: false,
+    }, { enabled: record.enabled, autoSubmit: record.autoSubmit, mfaEnabled: false });
+  }
+  if (!removeMfa && credentials?.totpSecret) {
+    return saveCredentials({
+      id: "",
+      password: "",
+      totpSecret: credentials.totpSecret,
+      temporaryCancelCode: credentials.temporaryCancelCode || "",
+      mfaConsent: credentials.mfaConsent,
+    }, { enabled: false, autoSubmit: true, mfaEnabled: false });
+  }
+  if (record) await clearAuthRecord();
+  return authSettings(null);
+}
+
+// The port belongs to one settings form. Only a tab marker may survive a worker
+// restart, so the ordinary content script cannot retry with saved credentials.
+let checkingCredentials = false;
+const checkTabKey = id => "credential-check:" + id;
+
+function inspectLoginPage(auth, mfa, koan) {
+  if (location.origin === koan) return document.getElementById("portal-body") ? "portal" : null;
+  if (location.origin !== mfa && !(location.origin === auth && location.pathname.startsWith("/idp/"))) return null;
+  const text = document.body?.innerText || "";
+  if (location.origin === auth &&
+      /(?:ID|パスワード|ユーザー名|password|username)[」"']?.{0,40}(?:正しくありません|間違って|誤って|誤り|一致しません|違います|incorrect|invalid)|(?:invalid|incorrect)\s+(?:user(?:name)?|id|password)|認証エラー|(?:認証|ログイン)(?:に失敗しました|できません)|(?:authentication|login)\s+failed/i.test(text)) {
+    return "rejected";
+  }
+  if (document.querySelector("#USER_PASSWORD")) {
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const button = document.querySelector('input[name="cmdForm.Submit"]');
+    if (!(user instanceof HTMLInputElement && pass instanceof HTMLInputElement)) return "CC-04-B";
+    if (!(button instanceof HTMLInputElement)) return "CC-04-C";
+    if (document.querySelectorAll("#USER_ID").length !== 1 ||
+        document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1) return "CC-04-D4";
+    const isSafeFormAction = (form) => {
+      const raw = form.getAttribute?.("action");
+      if (raw !== null && raw !== undefined) {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#") || /^javascript:/i.test(trimmed)) return true;
+      }
+      try {
+        return new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin === auth;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      for (const owner of new Set([user.form, pass.form, button.form])) {
+        if (owner && !isSafeFormAction(owner)) return "CC-04-G";
+      }
+      if (button.hasAttribute("formaction") && new URL(button.formAction).origin !== auth) return "CC-04-G";
+    } catch {
+      return "CC-04-G";
+    }
+    if (!user.form || !pass.form) return "CC-04-D1";
+    if (user.form !== pass.form) {
+      // Osaka University IdP places USER_ID and USER_PASSWORD in separate forms
+      // and submits via cmdForm with a detached button (LoginSubmit).
+      const cmdForms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (!button.form && cmdForms.length === 1 &&
+          Reflect.get(HTMLFormElement.prototype, "method", cmdForms[0]) === "post" &&
+          isSafeFormAction(cmdForms[0])) {
+        return "login-detached";
+      }
+      return document.forms.length === 3 && !button.form ? "CC-04-D6" : "CC-04-D2";
+    }
+    if (!button.form) return "CC-04-D5";
+    if (button.form !== user.form) return "CC-04-D3";
+    if (document.forms.length > 1) {
+      const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (candidates.length !== 1 || candidates[0] !== user.form) return "CC-04-D7";
+    }
+    return "login";
+  }
+  const otp = document.querySelector('#OTP_CODE, input[name="OTP_CODE"], #totp-verification-input, input[name="secondaryAuthToken"], input[autocomplete="one-time-code"]') ||
+    [...document.querySelectorAll("input")].find(el =>
+      el instanceof HTMLInputElement && !["hidden", "checkbox", "submit", "button"].includes(el.type) &&
+      el.maxLength === 6 && el.getClientRects().length > 0);
+  const hasOtpInput = otp instanceof HTMLInputElement && otp.type !== "hidden" && otp.getClientRects().length > 0;
+  const hasMfaText = /認証コード|ワンタイムパスワード|OTP|MFA認証|二段階認証|多要素認証|Type the Code|パスキー|生体認証/i.test(text);
+  if (hasMfaText && (hasOtpInput || location.origin === mfa || /二段階認証|多要素認証|MFA認証|ワンタイムパスワード|認証コード|Type the Code/i.test(text))) {
+    return "mfa";
+  }
+  return null;
+}
+
+// Injected only into the dedicated IdP tab. No fallback click or second POST.
+async function prepareCheck(auth, id, password, token, detached = false) {
+  try {
+    if (location.origin !== auth || !location.pathname.startsWith("/idp/")) return "CC-04-A";
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const button = document.querySelector('input[name="cmdForm.Submit"]');
+    // Recheck the binding in case the document changed after inspection.
+    if (!(user instanceof HTMLInputElement && pass instanceof HTMLInputElement)) return "CC-04-B";
+    if (!(button instanceof HTMLInputElement)) return "CC-04-C";
+
+    const cmdForms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    const form = detached ? (cmdForms.length === 1 ? cmdForms[0] : null) : button.form;
+    if (!(form instanceof HTMLFormElement)) return "CC-04-D8";
+    if (!detached && (user.form !== form || pass.form !== form)) return "CC-04-D8";
+    if (detached && (!user.form || !pass.form || user.form === pass.form || button.form)) return "CC-04-D8";
+
+    const validate = () => {
+      const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (document.querySelectorAll("#USER_ID").length !== 1 ||
+          document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+          document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1) return "CC-04-J";
+      if (!detached && document.forms.length > 1 && (candidates.length !== 1 || candidates[0] !== form)) return "CC-04-J";
+      if (detached && (candidates.length !== 1 || candidates[0] !== form)) return "CC-04-J";
+      if (document.getElementById("USER_ID") !== user || document.getElementById("USER_PASSWORD") !== pass ||
+          document.querySelector('input[name="cmdForm.Submit"]') !== button) return "CC-04-J";
+      if (!detached && (user.form !== form || pass.form !== form || button.form !== form)) return "CC-04-J";
+      if (detached && (!user.form || !pass.form || user.form === pass.form || button.form)) return "CC-04-J";
+      // Named controls can shadow form.method and form.action. Read the browser's
+      // reflected properties, and check the form itself as well as overrides.
+      if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+          (button.hasAttribute("formmethod") && button.formMethod !== "post")) return "CC-04-F";
+      try {
+        const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", form));
+        if (destination.origin !== auth ||
+            (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return "CC-04-G";
+      } catch {
+        return "CC-04-G";
+      }
+      if (user.matches(":disabled") || pass.matches(":disabled")) return "CC-04-N";
+      if (!detached && (!user.name || !pass.name)) return "CC-04-N";
+      if (user.value && user.value !== id) return "CC-04-H";
+      if (pass.value && pass.value !== password) return "CC-04-I";
+      return null;
+    };
+
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    for (const [input, value] of [[user, id], [pass, password]]) {
+      // An input handler or password manager can populate the other field.
+      const failure = validate();
+      if (failure) return failure;
+      if (input.value) continue;
+      if (input.readOnly) return "CC-04-N";
+      if (valueSetter) valueSetter.call(input, value);
+      else input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      if (input.value !== value) return "CC-04-J";
+    }
+
+    // Some forms enable the button only after processing both input events.
+    // Wait without filling again. Never click a disabled button.
+    const deadline = Date.now() + 2500;
+    while (button.matches(":disabled") && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    const failure = validate();
+    if (failure) return failure;
+    if (user.value !== id || pass.value !== password) return "CC-04-J";
+    if (button.matches(":disabled")) return "CC-04-E";
+    if (detached) return true;
+    // The official handler may submit asynchronously or unload this document
+    // before executeScript resolves. Report only the attempt token, never fields.
+    const report = event => {
+      if (!event.isTrusted || !event.formData || user.value !== id || pass.value !== password) return;
+      if (!user.name || !pass.name || event.formData.get(user.name) !== id ||
+          event.formData.get(pass.name) !== password) return;
+      chrome.runtime.sendMessage({ type: "credential-check-post", token }).catch(() => {});
+    };
+    // Constructing FormData in a cancelled submit also emits formdata. Prefer
+    // the browser's POST navigation, which excludes that case and GET redirects.
+    if (window.navigation && typeof NavigateEvent !== "undefined" && "formData" in NavigateEvent.prototype) {
+      window.navigation.addEventListener("navigate", event => {
+        if (!event.defaultPrevented && new URL(event.destination.url).origin === auth) report(event);
+      }, { once: true });
+    } else {
+      // Without Navigation API require both an uncancelled submit and the
+      // browser's subsequent formdata event. Never guess on submit() alone.
+      let submission;
+      form.addEventListener("submit", event => { submission = event; }, true);
+      form.addEventListener("formdata", event => {
+        if (submission?.isTrusted && !submission.defaultPrevented && submission.eventPhase === Event.NONE) {
+          report(event);
+        }
+      });
+    }
+    return true;
+  } catch {
+    // Browsers differ in whether injected exceptions are returned to the worker.
+    return "CC-04-K";
+  }
+}
+
+// Shared page-world action. The caller selects the mode, never the page.
+// A started action says nothing about which credentials were accepted.
+function submitIdp(auth, mode) {
+  const stopped = { started: false, method: "no-target" };
+  if (location.origin !== auth || !location.pathname.startsWith("/idp/")) return stopped;
+  const button = document.querySelector('input[name="cmdForm.Submit"]');
+  if (mode === "check") {
+    const form = button?.form;
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    if (document.querySelectorAll("#USER_ID").length !== 1 ||
+        document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1 ||
+        (document.forms.length > 1 && (candidates.length !== 1 || candidates[0] !== form))) return stopped;
+    if (!(form instanceof HTMLFormElement) || button.matches(":disabled") || user?.form !== form || pass?.form !== form ||
+        !user.value || !pass.value || user.matches(":disabled") || pass.matches(":disabled") ||
+        Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+        (button.hasAttribute("formmethod") && button.formMethod !== "post")) return stopped;
+    try {
+      const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", form));
+      if (destination.origin !== auth ||
+          (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return stopped;
+    } catch {
+      return stopped;
+    }
+  } else if (mode === "detached" || mode === "available" || mode === "once") {
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const forms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    if (!user?.form || !pass?.form || user.form === pass.form ||
+        user.matches(":disabled") || pass.matches(":disabled") || user.readOnly || pass.readOnly ||
+        !button || button.form || button.matches(":disabled") ||
+        document.querySelectorAll("#USER_ID").length !== 1 || document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1 ||
+        forms.length !== 1 ||
+        Reflect.get(HTMLFormElement.prototype, "method", forms[0]) !== "post") return stopped;
+    try {
+      const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", forms[0]));
+      if (destination.origin !== auth ||
+          (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return stopped;
+    } catch {
+      return stopped;
+    }
+    if (mode === "available") return { available: typeof globalThis.LoginSubmit === "function" || button instanceof HTMLInputElement };
+    if (!user.value || !pass.value) return stopped;
+  } else if (mode !== "saved") return stopped;
+
+  if (typeof globalThis.LoginSubmit === "function") {
+    globalThis.LoginSubmit("ログイン");
+    return { started: true, method: "LoginSubmit" };
+  }
+  if (mode !== "once" && button instanceof HTMLInputElement) {
+    button.click();
+    return { started: true, method: "button-click" };
+  }
+  // Only the existing saved-credential flow permits a form fallback.
+  if (mode === "saved") {
+    const form = document.forms.namedItem("cmdForm") || document.querySelector("form");
+    if (form instanceof HTMLFormElement) {
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else HTMLFormElement.prototype.submit.call(form);
+      return { started: true, method: "form-submit" };
+    }
+  }
+  return stopped;
+}
+
+const checkFailure = (code, phase = "unknown") => ({ phase, code });
+
+async function checkCredentials(port, values, cancelled, stopRequested = () => false) {
+  await requireAuthenticationInfoPermission();
+  if (cancelled()) return "cancelled";
+  const originTabId = port?.sender?.tab?.id;
+  const token = crypto.randomUUID();
+  const { id: tabId } = await chrome.tabs.create({ active: false, url: "about:blank" });
+  if (!Number.isInteger(tabId)) return checkFailure("CC-01");
+  const key = checkTabKey(tabId);
+  let started = false;
+  let submitted = false;
+  let waiting = false;
+  let activatedTab = false;
+  let submissionDeadline = 0;
+  let manualCode = "";
+  const activateCheckTab = async () => {
+    if (activatedTab) return;
+    activatedTab = true;
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  };
+  const observe = (message, sender) => {
+    if (started && message?.type === "credential-check-post" && message.token === token &&
+        sender.id === chrome.runtime.id && sender.tab?.id === tabId && sender.frameId === 0 && isIdpSender(sender)) {
+      submitted = true;
+    }
+  };
+  chrome.runtime.onMessage.addListener(observe);
+  try {
+    await chrome.storage.session.set({ [key]: true });
+    if (cancelled()) return "cancelled";
+    await chrome.tabs.update(tabId, { url: KOAN_PORTAL_URL });
+    let deadline = Date.now() + 25000;
+    let inspectionErrors = 0;
+    let renderDeadline = 0;
+    while (!cancelled() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || cancelled()) return "cancelled";
+      if (manualCode && stopRequested()) return "stopped";
+      if (started && !submitted) {
+        if (Date.now() >= submissionDeadline) return checkFailure("CC-06");
+        continue;
+      }
+      if (tab.status !== "complete" || tab.pendingUrl || tab.url === "about:blank") continue;
+      if (/^(chrome-error:|about:neterror)/.test(tab.url)) return "network";
+      if (!tab.url || ![KOAN_ORIGIN, AUTH_ORIGIN, MFA_ORIGIN].includes(new URL(tab.url).origin)) {
+        return checkFailure("CC-02");
+      }
+      const target = { tabId };
+      // Once handed over, leave the university login and MFA pages entirely
+      // to the user. Only inspect the return to KOAN, never re-enter a form.
+      if (manualCode && new URL(tab.url).origin !== KOAN_ORIGIN) continue;
+      // A read may race a redirect. Only repeat the read, never the action.
+      let inspectErr = "";
+      const [page] = await chrome.scripting.executeScript({
+        target, func: inspectLoginPage, args: [AUTH_ORIGIN, MFA_ORIGIN, KOAN_ORIGIN],
+      }).catch((error) => {
+        inspectErr = error instanceof Error ? error.message : String(error || "");
+        return [];
+      });
+      if (cancelled()) return "cancelled";
+      if (!page || page.error) {
+        const detail = inspectErr || String(page?.error?.message || page?.error || "no-result");
+        console.warn("[KOAN Plus] credential-check inspect failed:", detail);
+        if (/Cannot access contents of url|Missing host permission/i.test(detail)) {
+          return "permission";
+        }
+        if (/Frame with ID .* was removed|The frame was removed|No frame with id|back\/forward cache/i.test(detail)) {
+          continue;
+        }
+        if (++inspectionErrors >= 3) return checkFailure("CC-03");
+        continue;
+      }
+      inspectionErrors = 0;
+      if (page.result === "portal") {
+        if (manualCode) return "manualReturn";
+        return submitted ? "complete" : "sso";
+      }
+      if (manualCode) continue;
+      if (!started && isIdpSender({ url: tab.url }) && typeof page.result === "string" &&
+          /^CC-04-(B|C|D[1-7]|G)$/.test(page.result)) {
+        if (page.result === "CC-04-G") return checkFailure(page.result);
+        if (!renderDeadline) renderDeadline = Math.min(deadline, Date.now() + 3000);
+        if (Date.now() < renderDeadline) continue;
+        if (!page.result.startsWith("CC-04-D")) return checkFailure(page.result);
+        manualCode = page.result;
+        deadline = Date.now() + 120000;
+        await activateCheckTab();
+        port.postMessage({ phase: "manual", code: manualCode });
+        continue;
+      }
+      if (page.result === "rejected") return submitted && !waiting ? "rejected" : checkFailure("CC-07");
+      if ((page.result === "login" || page.result === "login-detached") && !started && isIdpSender({ url: tab.url })) {
+        const detached = page.result === "login-detached";
+        await requireAuthenticationInfoPermission();
+        if (cancelled()) return "cancelled";
+        let prepared;
+        try {
+          [prepared] = await chrome.scripting.executeScript({
+            target, func: prepareCheck, args: [AUTH_ORIGIN, values.id, values.password, token, detached],
+          });
+        } catch {
+          return checkFailure("CC-04-M");
+        }
+        if (prepared?.error) return checkFailure("CC-04-K");
+        const code = prepared?.result;
+        if (code !== true) {
+          if (typeof code !== "string" || !/^CC-04-([A-N]|D8)$/.test(code)) return checkFailure("CC-04-L");
+          if (["CC-04-B", "CC-04-C"].includes(code)) {
+            if (!renderDeadline) renderDeadline = Math.min(deadline, Date.now() + 3000);
+            if (Date.now() < renderDeadline) continue;
+          }
+          return checkFailure(code);
+        }
+        if (cancelled()) return "cancelled";
+        started = true;
+        deadline = Date.now() + 25000;
+        submissionDeadline = Date.now() + 5000;
+        // Pin the action to the prepared document where supported.
+        const actionTarget = prepared.documentId && !IS_FIREFOX_CONSENT_ENV
+          ? { tabId, documentIds: [prepared.documentId] } : target;
+        const [action] = await chrome.scripting.executeScript({
+          target: actionTarget, world: "MAIN", func: submitIdp, args: [AUTH_ORIGIN, detached ? "detached" : "check"],
+        }).catch(() => []);
+        if (action?.result?.started === false) return checkFailure("CC-05");
+        // Detached forms submit via LoginSubmit -> cmdForm.submit(), which does not
+        // fire DOM submit/formdata events in all browsers.
+        if (detached) submitted = true;
+      }
+      if (page.result === "mfa" && !waiting) {
+        if (!submitted) return checkFailure("CC-07");
+        waiting = true;
+        deadline = Date.now() + 120000;
+        await activateCheckTab();
+        port.postMessage("mfa");
+      }
+    }
+    if (cancelled()) return "cancelled";
+    if (manualCode) return checkFailure(manualCode, "timeout");
+    return checkFailure(waiting ? "CC-10" : submitted ? "CC-09" : "CC-08", "timeout");
+  } finally {
+    chrome.runtime.onMessage.removeListener(observe);
+    const removed = await chrome.tabs.remove(tabId).then(() => true, () => false);
+    if (activatedTab && Number.isInteger(originTabId)) {
+      await chrome.tabs.update(originTabId, { active: true }).catch(() => {});
+    }
+    if (manualCode && stopRequested() && !removed) throw new Error("確認タブを閉じられませんでした。");
+    if (removed || !await tabExists(tabId)) await chrome.storage.session.remove(key).catch(() => {});
+  }
+}
+
+chrome.runtime.onConnect?.addListener(port => {
+  if (port.name !== "credential-check") return;
+  if (!isExtensionPageSender(port.sender)) return port.disconnect();
+  let closed = false;
+  port.onDisconnect.addListener(() => { closed = true; });
+  const start = async values => {
+    port.onMessage.removeListener(start);
+    if (checkingCredentials || koanLoginTask || cleLoginTask) return port.postMessage("busy");
+    if (typeof values?.id !== "string" || !values.id.trim() ||
+        typeof values.password !== "string" || !values.password) return port.postMessage(checkFailure("CC-01"));
+    checkingCredentials = true;
+    let stop = false;
+    const stopManual = message => { if (message === "stop-manual") stop = true; };
+    port.onMessage.addListener(stopManual);
+    let result;
+    try {
+      result = await checkCredentials(port, values, () => closed, () => stop);
+    } catch (error) {
+      result = error?.permissionRequired ? "permission" : checkFailure("CC-01");
+    } finally {
+      port.onMessage.removeListener(stopManual);
+      checkingCredentials = false;
+    }
+    if (!closed) port.postMessage(result);
+  };
+  port.onMessage.addListener(start);
+});
+
 async function authResponse(message, sender) {
   if (!["auth-mfa-pending-save", "auth-mfa-confirm-save", "auth-save", "auth-delete", "auth-delete-mfa"].includes(message.type)) {
     return handleAuthResponse(message, sender);
@@ -1268,12 +2010,27 @@ async function handleAuthResponse(message, sender) {
     requireExtensionPageSender(sender);
   }
 
+  if (["auth-credentials", "auth-submit-idp", "auth-totp", "auth-auto-login-state"].includes(message.type) &&
+      Number.isInteger(sender.tab?.id) && chrome.storage?.session) {
+    const key = checkTabKey(sender.tab.id);
+    if ((await chrome.storage.session.get(key))[key]) return { ok: true };
+  }
+
   if (message.type === "auth-check-login") {
     const [koanProbe, cleTab] = await Promise.all([
-      probeKoanLogin(),
-      findReadyCleTab(),
+      message.koan === false ? null : probeKoanLogin(),
+      message.cle === false ? null : findReadyCleTab(),
     ]);
-    return { ok: true, koanLoggedIn: koanProbe.ok, cleLoggedIn: Boolean(cleTab?.id) };
+    const koanTab = koanProbe?.ok && message.requireKoanTab === true ? await ensureKoanTab(false) : null;
+    return {
+      ok: true,
+      koanLoggedIn: koanProbe?.ok === true,
+      cleLoggedIn: Boolean(cleTab),
+      ...(koanProbe?.ok && message.includePortalHtml !== false
+        ? { portalHtml: koanProbe.text, portalUrl: koanProbe.url } : {}),
+      ...(cleTab ? { cleTabId: cleTab.id } : {}),
+      ...(koanTab ? { koanTabId: koanTab.id } : {}),
+    };
   }
 
   if (message.type === "auth-claim-startup-refresh") {
@@ -1302,7 +2059,9 @@ async function handleAuthResponse(message, sender) {
     return { ok: true, ...await claim };
   }
 
-  const record = await readAuthRecord();
+  const record = ["auth-mfa-reconnect", "auth-mfa-totp", "auth-totp-check", "auth-totp-unused", "auth-report-failure",
+    "auth-mfa-pending-save", "auth-credentials", "auth-submit-idp", "auth-submit-cle"].includes(message.type)
+    ? await readAuthRecord() : null;
   if (message.type === "auth-mfa-reconnect") return reconnectAfterMfa(record, sender);
 
   if (["auth-mfa-totp", "auth-totp-check", "auth-totp-unused"].includes(message.type)) {
@@ -1322,7 +2081,7 @@ async function handleAuthResponse(message, sender) {
     }
     return { ok: true };
   }
-  if (message.type === "auth-settings") return { ok: true, ...await readAuthSettings(record) };
+  if (message.type === "auth-settings") return { ok: true, ...await readAuthSettings() };
 
   if (message.type === "auth-mfa-pending-save") {
     if (!isMfaRegistrationSender(sender) || !Number.isInteger(sender.tab?.id)) {
@@ -1422,30 +2181,21 @@ async function handleAuthResponse(message, sender) {
     if (execution?.result !== true) {
       throw new Error("MFA登録の完了画面を確認できませんでした。");
     }
-    const current = record || await readAuthRecord();
+    const { secret, temporaryCancelCode } = await decryptPendingMfa(savedPendingMfa);
+    const current = await readAuthRecord();
     const previous = current?.payload ? await decryptCredentials(current) : {};
-    const key = await crypto.subtle.generateKey(
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"],
-    );
-    const payload = await encryptCredentials({
+    const hasSavedCredentials = Boolean(previous.id && previous.password);
+    await saveCredentials({
       id: previous.id || "",
       password: previous.password || "",
-      totpSecret: savedPendingMfa.secret,
-      temporaryCancelCode: savedPendingMfa.temporaryCancelCode,
+      totpSecret: secret,
+      temporaryCancelCode,
       mfaConsent: true,
-    }, key);
-    const hasSavedCredentials = Boolean(previous.id && previous.password);
-    const updated = {
+    }, {
       enabled: hasSavedCredentials ? Boolean(current?.enabled) : true,
       autoSubmit: true,
       mfaEnabled: true,
-      key,
-      payload,
-    };
-    await requestState.inheritTotp(`registration:${savedPendingMfa.transactionId}`, await authGeneration(updated), await authGeneration(current));
-    await writeAuthRecord(updated);
+    }, false, async updated => requestState.inheritTotp(`registration:${savedPendingMfa.transactionId}`, await authGeneration(updated), await authGeneration(current)));
     await clearPendingMfa();
     await writeMfaAutoFlow(sender.tab.id, {
       status: "saved",
@@ -1455,6 +2205,7 @@ async function handleAuthResponse(message, sender) {
   }
 
   if (message.type === "auth-get-secrets") {
+    const record = await readAuthRecord();
     if (!record?.payload) {
       return { ok: true, configured: false };
     }
@@ -1481,10 +2232,10 @@ async function handleAuthResponse(message, sender) {
     await requireAuthenticationInfoPermission();
     const tabId = requestedTabId || sender.tab?.id;
     if (tabId) {
-      await addAutoCollectTabId(tabId);
+      await setAutoCollectTabId(tabId, true);
       await beginMfaAutoFlow(tabId);
     }
-    return { ok: true };
+    return { ok: true, isAutoCollect: Boolean(tabId) };
   }
 
   if (message.type === "auth-mfa-cancel-auto-tab") {
@@ -1531,92 +2282,21 @@ async function handleAuthResponse(message, sender) {
     return { ok: false, error: "タブが特定できませんでした。" };
   }
 
-  if (message.type === "auth-delete") {
-    const record = await readAuthRecord();
-    if (record?.payload) {
-      try {
-        const credentials = await decryptCredentials(record);
-        if (credentials.totpSecret) {
-          const key = await crypto.subtle.generateKey(
-            { name: "AES-GCM", length: 256 },
-            false,
-            ["encrypt", "decrypt"],
-          );
-          const payload = await encryptCredentials({
-            id: "",
-            password: "",
-            totpSecret: credentials.totpSecret,
-            temporaryCancelCode: credentials.temporaryCancelCode || "",
-            mfaConsent: credentials.mfaConsent,
-          }, key);
-          await writeAuthRecord({
-            enabled: false,
-            autoSubmit: true,
-            mfaEnabled: false,
-            key,
-            payload,
-          });
-        } else {
-          await clearAuthRecord();
-        }
-      } catch {
-        await clearAuthRecord();
-      }
-    } else {
-      await clearAuthRecord();
-    }
-    return { ok: true, ...await readAuthSettings(await readAuthRecord()) };
-  }
-
-  if (message.type === "auth-delete-mfa") {
-    const record = await readAuthRecord();
-    if (record?.payload) {
-      try {
-        const credentials = await decryptCredentials(record);
-        if (credentials.id && credentials.password) {
-          const key = await crypto.subtle.generateKey(
-            { name: "AES-GCM", length: 256 },
-            false,
-            ["encrypt", "decrypt"],
-          );
-          const payload = await encryptCredentials({
-            id: credentials.id,
-            password: credentials.password,
-            totpSecret: "",
-            temporaryCancelCode: "",
-            mfaConsent: false,
-          }, key);
-          await writeAuthRecord({
-            enabled: record.enabled,
-            autoSubmit: record.autoSubmit,
-            mfaEnabled: false,
-            key,
-            payload,
-          });
-        } else {
-          await clearAuthRecord();
-        }
-      } catch {
-        await clearAuthRecord();
-      }
-    } else {
-      await clearAuthRecord();
-    }
-    return { ok: true, ...await readAuthSettings(await readAuthRecord()) };
+  if (message.type === "auth-delete" || message.type === "auth-delete-mfa") {
+    return { ok: true, ...await deleteSavedAuth(message.type === "auth-delete-mfa") };
   }
 
   if (message.type === "auth-save") {
     const values = message.values || {};
+    const record = await readAuthRecord();
+    if (values.createOnly === true && record) throw new Error(existingAuthMessage);
     if (!values.enabled) {
-      if (record?.payload) {
-        await writeAuthRecord({
-          ...record,
-          enabled: false,
-          autoSubmit: true,
-        });
-        return { ok: true, ...await readAuthSettings(await readAuthRecord()) };
-      }
-      return { ok: true, configured: false, enabled: false, autoSubmit: true, mfaEnabled: false, idHint: "" };
+      if (!record?.payload) return { ok: true, ...authSettings(null) };
+      const summary = await authSummary(record);
+      const { configured, idHint, ...savedFields } = record;
+      const next = { ...savedFields, ...summary, enabled: false, autoSubmit: true };
+      await writeAuthRecord(next);
+      return { ok: true, ...authSettings(next, summary) };
     }
     // permissionなしでも無効化できるよう、新規有効化またはsecret更新時だけ許可を要求する。
     const enablingAutoLogin = record?.enabled !== true;
@@ -1643,42 +2323,37 @@ async function handleAuthResponse(message, sender) {
       throw new Error("TOTP シークレットを入力してください。");
     }
     if (totpSecret) decodeBase32(totpSecret);
-    const key = await crypto.subtle.generateKey(
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"],
-    );
-    const payload = await encryptCredentials({
+    const settings = await saveCredentials({
       id: nextId,
       password: nextPassword,
       totpSecret,
       temporaryCancelCode: previous.temporaryCancelCode || "",
       mfaConsent,
-    }, key);
-    await writeAuthRecord({
+    }, {
       enabled: true,
       autoSubmit: true,
       mfaEnabled: Boolean(values.mfaEnabled && totpSecret && mfaConsent),
-      key,
-      payload,
-    });
-    return { ok: true, ...await readAuthSettings(await readAuthRecord()) };
+    }, values.createOnly === true);
+    return { ok: true, ...settings };
   }
 
   if (message.type === "auth-ensure-koan") {
-    return ensureKoanLogin(record, sender, Boolean(message.requireTab));
+    const result = await ensureKoanLogin(sender, Boolean(message.requireTab));
+    if (message.includePortalHtml !== false) return result;
+    const { portalHtml, ...settings } = result;
+    return settings;
   }
 
   if (message.type === "auth-ensure-cle") {
-    return ensureCleLogin(record, sender);
+    return ensureCleLogin(sender);
   }
 
   if (message.type === "auth-refresh-cle") {
-    return ensureCleLogin(record, sender, true);
+    return ensureCleLogin(sender, true);
   }
 
   if (message.type === "auth-open-url") {
-    return openAuthenticatedUrl(message.url, record, sender);
+    return openAuthenticatedUrl(message.url, sender);
   }
 
   if (message.type === "auth-auto-login-state") {
@@ -1688,11 +2363,11 @@ async function handleAuthResponse(message, sender) {
     await requireAuthenticationInfoPermission();
     await requestState.check("koan");
     await requestState.check("cle");
-    const settings = await readAuthSettings(record);
+    const settings = await readAuthSettings();
     return {
       ok: true,
       enabled: Boolean(settings.enabled && settings.configured),
-      autoSubmit: record?.autoSubmit !== false,
+      autoSubmit: settings.autoSubmit,
     };
   }
 
@@ -1762,6 +2437,7 @@ async function handleAuthResponse(message, sender) {
       throw new Error("MFA認証画面以外には認証コードを渡しません。");
     }
     await requireAuthenticationInfoPermission();
+    const record = await readAuthRecord();
     if (!record?.enabled) return { ok: true };
     if (!record.mfaEnabled) {
       if (sender.tab?.id) {
@@ -1777,6 +2453,11 @@ async function handleAuthResponse(message, sender) {
     return issueTotp({ secret: credentials.totpSecret, generation: await authGeneration(record), registration: false }, message, sender);
   }
 }
+
+const fetchTargets = new Map([
+  ["koan-fetch", { label: "KOAN", origin: KOAN_ORIGIN, methods: ["GET", "POST"] }],
+  ["cle-fetch", { label: "CLE", origin: CLE_ORIGIN, methods: ["GET"] }],
+]);
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "request-wait") {
@@ -1826,32 +2507,58 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }));
       if (!prepared.length) return { ok: true, started: 0, failed: [] };
       // Hide the download bubble while the batch runs so it doesn't pop up
-      // once per file; restored after every started download settles.
-      const canToggleUi = typeof chrome.downloads.setUiOptions === "function";
-      if (canToggleUi) {
-        await chrome.downloads.setUiOptions({ enabled: false }).catch(() => {});
-      }
-      const downloadIds = [];
+      // once per file. Restore it when downloads settle or the deadline expires.
+      let trackUi = CAN_TRACK_DOWNLOAD_UI;
+      let started = 0;
       const failed = [];
+      if (trackUi) {
+        launchingDownloadBatches += 1;
+        await updateDownloadUi(async () => {
+          const alreadyTracking = Boolean(batchDownloadState);
+          const expiresAt = Date.now() + BATCH_DOWNLOAD_TTL_MS;
+          batchDownloadState ??= { ids: new Set(), expiresAt };
+          batchDownloadState.expiresAt = expiresAt;
+          scheduleBatchDownloadExpiry();
+          // Persist the marker before hiding UI so worker interruption is recoverable.
+          await persistBatchDownloads();
+          if (!alreadyTracking) await chrome.downloads.setUiOptions({ enabled: false });
+        }).catch(() => { trackUi = false; });
+      }
       try {
         for (const file of prepared) {
+          let downloadId;
           try {
-            downloadIds.push(await startCleDownload(file.url, file.fileName));
+            downloadId = await startCleDownload(file.url, file.fileName);
+            started += 1;
           } catch (error) {
             failed.push({
               fileName: file.fileName,
               error: error instanceof Error ? error.message : String(error),
             });
+            continue;
+          }
+          if (trackUi) {
+            await updateDownloadUi(async () => {
+              if (earlyCompletedDownloads.delete(downloadId) || !batchDownloadState) return;
+              batchDownloadState.ids.add(downloadId);
+              try {
+                await persistBatchDownloads();
+              } catch {
+                await restoreDownloadUi();
+              }
+            }).catch(() => {});
           }
         }
       } finally {
-        if (canToggleUi) {
-          waitForDownloadsToSettle(downloadIds).finally(() => {
-            chrome.downloads.setUiOptions({ enabled: true }).catch(() => {});
-          });
+        if (CAN_TRACK_DOWNLOAD_UI) {
+          await updateDownloadUi(async () => {
+            launchingDownloadBatches -= 1;
+            if (!launchingDownloadBatches) earlyCompletedDownloads.clear();
+            await updateBatchDownloadState();
+          }).catch(() => {});
         }
       }
-      return { ok: true, started: downloadIds.length, failed };
+      return { ok: true, started, failed };
     })()
       .then(sendResponse)
       .catch((error) => sendResponse({
@@ -1864,16 +2571,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "cle-visible-files") {
     (async () => {
       requireExtensionPageSender(sender);
-      const tabs = await chrome.tabs.query({ url: `${CLE_ORIGIN}/*` });
-      const candidates = message.tabId
-        ? [
-            ...tabs.filter((tab) => tab.id === message.tabId),
-            ...tabs.filter((tab) => tab.id !== message.tabId),
-          ]
-        : tabs;
+      const candidates = await queryServiceTabs(CLE_ORIGIN);
+      const preferredIndex = candidates.findIndex((tab) => tab.id === message.tabId);
+      if (preferredIndex > 0) candidates.unshift(candidates.splice(preferredIndex, 1)[0]);
       const files = [];
       for (const tab of candidates) {
-        if (!tab.id || tab.discarded) continue;
         files.push(...await extractCleDocumentFiles(tab.id).catch(() => []));
       }
       return { ok: true, files };
@@ -1903,12 +2605,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       )].slice(0, 200);
       if (!urls.length) return { ok: true, heads: [] };
 
-      const tabs = await chrome.tabs.query({ url: `${CLE_ORIGIN}/*` });
-      const tab = message.tabId
-        ? tabs.find((candidate) => candidate.id === message.tabId)
-        : tabs
-            .filter((candidate) => !candidate.discarded)
-            .sort((left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0))[0];
+      const tab = await getServiceTab(message.tabId, CLE_ORIGIN) || await findCleTab();
       if (!tab?.id) {
         throw new Error("CLEをログイン済みのタブで開いてから取得してください。");
       }
@@ -1925,12 +2622,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const controller = new AbortController();
               const timeout = setTimeout(() => controller.abort(), 10000);
               try {
-                const response = await fetch(url, {
+                const options = {
                   method: "GET",
                   credentials: "include",
                   redirect: "follow",
                   signal: controller.signal,
-                });
+                };
+                let response = await fetch(url, { ...options, headers: { Range: "bytes=0-0" } });
+                if (response.status === 416) {
+                  await response.body?.cancel().catch(() => {});
+                  response = await fetch(url, options);
+                }
                 const contentDisposition = response.headers.get("content-disposition") || "";
                 const contentType = response.headers.get("content-type") || "";
                 const retryAfter = response.headers.get("retry-after") || "";
@@ -1988,10 +2690,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return { ok: true, files: [] };
       }
 
-      const sourceTabs = await chrome.tabs.query({ url: `${CLE_ORIGIN}/*` });
-      const sourceTab = message.tabId
-        ? sourceTabs.find((candidate) => candidate.id === message.tabId)
-        : sourceTabs.find((candidate) => !candidate.discarded);
+      const sourceTab = await getServiceTab(message.tabId, CLE_ORIGIN) || await findCleTab();
       if (!sourceTab?.id) throw new Error("CLEタブが見つかりません。");
 
       const scanTab = await chrome.tabs.create({
@@ -2027,19 +2726,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  const targets = {
-    "koan-fetch": {
-      label: "KOAN",
-      origin: "https://koan.osaka-u.ac.jp",
-      methods: ["GET", "POST"],
-    },
-    "cle-fetch": {
-      label: "CLE",
-      origin: "https://www.cle.osaka-u.ac.jp",
-      methods: ["GET", "HEAD"],
-    },
-  };
-  const target = targets[message?.type];
+  const target = fetchTargets.get(message?.type);
   if (!target) return;
 
   (async () => {
@@ -2055,18 +2742,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const service = target.label.toLowerCase();
     await requestState.check(service);
 
-    const tabs = await chrome.tabs.query({
-      url: `${target.origin}/*`,
-    });
-    const usableTabs = tabs.filter((candidate) => !candidate.discarded && !candidate.frozen);
+    let tab = await getServiceTab(message.tabId, target.origin);
     // A closed/frozen pinned tab must not permanently strand a read-only Web Flow.
-    let tab = usableTabs.find((candidate) => candidate.id === message.tabId)
-      || usableTabs
-          .sort((left, right) => {
-            if (left.status !== right.status) return left.status === "complete" ? -1 : 1;
-            if (left.active !== right.active) return left.active ? -1 : 1;
-            return (right.lastAccessed || 0) - (left.lastAccessed || 0);
-          })[0];
+    if (!tab) {
+      const tabs = await queryServiceTabs(target.origin);
+      tab = tabs.sort((left, right) =>
+        Number(right.status === "complete") - Number(left.status === "complete") ||
+        Number(Boolean(right.active)) - Number(Boolean(left.active)) ||
+        recentTabFirst(left, right))[0];
+    }
     if (!tab?.id && target.label === "KOAN") {
       tab = await chrome.tabs.create({ url: KOAN_PORTAL_URL, active: false });
       try {
@@ -2119,7 +2803,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               controller.abort();
               throw new Error(`${label}の応答ストリームを利用できません。`);
             }
-            const chunks = [];
+            const decoder = new TextDecoder();
             let totalBytes = 0;
             try {
               while (true) {
@@ -2134,18 +2818,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   controller.abort();
                   throw new Error(`${label}の応答が大きすぎるため、取得を中止しました。`);
                 }
-                chunks.push(chunk);
+                text += decoder.decode(chunk, { stream: true });
               }
+              text += decoder.decode();
             } finally {
               reader.releaseLock?.();
             }
-            const bytes = new Uint8Array(totalBytes);
-            let offset = 0;
-            for (const chunk of chunks) {
-              bytes.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
-            text = new TextDecoder().decode(bytes);
           }
           return {
             ok: response.ok,

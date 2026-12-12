@@ -12,10 +12,18 @@ type DataCollectionPermissions = {
   data_collection?: string[];
 };
 
+let consentEnvironmentUrl: string | undefined;
+let firefoxDataConsent = false;
+
 export function isFirefoxDataConsentEnv(): boolean {
   if (typeof chrome === "undefined" || typeof chrome.runtime?.getURL !== "function") return false;
   try {
-    return new URL(chrome.runtime.getURL("")).protocol === "moz-extension:";
+    const rawUrl = chrome.runtime.getURL("");
+    if (rawUrl !== consentEnvironmentUrl) {
+      firefoxDataConsent = new URL(rawUrl).protocol === "moz-extension:";
+      consentEnvironmentUrl = rawUrl;
+    }
+    return firefoxDataConsent;
   } catch {
     return false;
   }
@@ -89,6 +97,7 @@ export function loadAuthSettings() {
 }
 
 export function saveAuthSettings(values: {
+  createOnly?: boolean;
   enabled: boolean;
   id: string;
   password: string;
@@ -107,10 +116,11 @@ export function deleteMfaSettings() {
   return sendAuthMessage({ type: "auth-delete-mfa" });
 }
 
-export function ensureKoanLogin(options?: { requireTab?: boolean }) {
+export function ensureKoanLogin(options?: { requireTab?: boolean; includePortalHtml?: boolean }) {
   return sendAuthMessage({
     type: "auth-ensure-koan",
     requireTab: Boolean(options?.requireTab),
+    ...(options?.includePortalHtml === false ? { includePortalHtml: false } : {}),
   });
 }
 
@@ -174,19 +184,32 @@ export async function getSavedMfaSecrets(): Promise<MfaSecrets> {
   return response;
 }
 
-export async function checkLoginStatus(): Promise<{ koanLoggedIn: boolean; cleLoggedIn: boolean }> {
+type LoginStatus = {
+  koanLoggedIn: boolean;
+  cleLoggedIn: boolean;
+  portalHtml?: string;
+  portalUrl?: string;
+  cleTabId?: number;
+  koanTabId?: number;
+};
+
+export async function checkLoginStatus(options?: {
+  koan?: boolean;
+  cle?: boolean;
+  includePortalHtml?: boolean;
+  requireKoanTab?: boolean;
+}): Promise<LoginStatus> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     throw requestFailure("network");
   }
-  const response = await sendAuthMessage({ type: "auth-check-login" }) as unknown as {
-      ok: boolean;
-      koanLoggedIn: boolean;
-      cleLoggedIn: boolean;
-      error?: string;
-      kind?: FailureResponse["kind"];
-      status?: number;
-      retryAt?: number;
-    };
+  const response = await sendAuthMessage({ ...options, type: "auth-check-login" }) as unknown as LoginStatus;
   if (typeof response.koanLoggedIn !== "boolean" || typeof response.cleLoggedIn !== "boolean") throw requestFailure("structure");
-  return { koanLoggedIn: response.koanLoggedIn, cleLoggedIn: response.cleLoggedIn };
+  const { koanLoggedIn, cleLoggedIn, portalHtml, portalUrl, cleTabId, koanTabId } = response;
+  return {
+    koanLoggedIn,
+    cleLoggedIn,
+    ...(portalHtml === undefined ? {} : { portalHtml, portalUrl }),
+    ...(cleTabId === undefined ? {} : { cleTabId }),
+    ...(koanTabId === undefined ? {} : { koanTabId }),
+  };
 }

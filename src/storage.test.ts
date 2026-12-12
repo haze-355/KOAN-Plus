@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLE_CACHE_KEY,
   CLE_MATERIALS_CACHE_KEY,
+  GRADES_CACHE_KEY,
   KOAN_CACHE_KEY,
   ONBOARDING_KEY,
   THEME_KEY,
@@ -13,10 +14,14 @@ import {
   getStorageUsage,
   listManagedStorageKeys,
   loadCache,
+  loadGradesCache,
   saveCache,
+  saveGradesCache,
   saveOnboardingRecord,
   saveOnboardingRecordResult,
 } from "./storage";
+import { groupCredits } from "./grades";
+import type { GradeData } from "./koan";
 
 function stubLocalStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));
@@ -54,6 +59,47 @@ afterEach(() => {
 });
 
 describe("safe cache persistence", () => {
+  it("stores grade courses once, returns the exact raw write and restores groups", () => {
+    const fake = stubLocalStorage();
+    const courses = [{ course: "合成科目", minorCategory: "架空区分", majorCategory: "合成区分", credits: 2, year: "2026", term: "秋", grade: "A", pass: "合" }];
+    const data: GradeData = {
+      creditsTotal: 2, cumulativeGpa: "", termGpas: [], history: [],
+      updatedAt: "2026-09-05T00:00:00.000Z", courses, groups: groupCredits(courses),
+    };
+    const write = saveGradesCache(data);
+    const raw = fake.values.get(GRADES_CACHE_KEY)!;
+    expect(write).toMatchObject({ ok: true, serialized: raw });
+    expect(JSON.parse(raw)).not.toHaveProperty("groups");
+    expect(loadGradesCache()).toEqual(data);
+
+    const legacy = { ...data, courses: [] };
+    fake.values.set(GRADES_CACHE_KEY, JSON.stringify(legacy));
+    expect(loadGradesCache()).toEqual(legacy);
+    expect(saveGradesCache(legacy).ok).toBe(true);
+    expect(loadGradesCache()).toEqual(legacy);
+
+    fake.values.set(GRADES_CACHE_KEY, JSON.stringify({ ...data, courses: [null], groups: null }));
+    expect(loadGradesCache()).toBeNull();
+  });
+
+  it("counts UTF-8 bytes like TextEncoder, including malformed surrogate pairs", () => {
+    const values = ["ASCII", "日本語", "😀🐙", "\ud83dA\udc00", "\ud800\ud83d\ude00", ""];
+    stubLocalStorage(Object.fromEntries(values.map((value, i) => [`utf8-${i}`, value])));
+    const encoder = new TextEncoder();
+    expect(getStorageUsage().entries.sort((a, b) => a.key.localeCompare(b.key)).map((entry) => entry.utf8Bytes))
+      .toEqual(values.map((value) => encoder.encode(value).byteLength));
+    for (const value of values) {
+      expect(saveCache(value)).toMatchObject({ ok: true, bytes: encoder.encode(JSON.stringify(value)).byteLength });
+    }
+  });
+
+  it("skips an identical write even when the storage quota is exhausted", () => {
+    const fake = stubLocalStorage({ [KOAN_CACHE_KEY]: '{"same":true}' });
+    fake.failWrites(Object.assign(new Error("quota"), { name: "QuotaExceededError" }));
+    expect(saveCache({ same: true })).toEqual({ ok: true, key: KOAN_CACHE_KEY, bytes: 13, serialized: '{"same":true}' });
+    expect(getStorageDiagnostics()).toEqual([]);
+  });
+
   it("returns null and records a diagnostic for malformed JSON", () => {
     stubLocalStorage({ [KOAN_CACHE_KEY]: "{broken" });
 

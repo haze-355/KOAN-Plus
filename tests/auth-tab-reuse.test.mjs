@@ -1,7 +1,6 @@
+import { memoryArea as policyArea } from "./helpers/background.mjs";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { webcrypto } from "node:crypto";
-import { memoryArea } from "./helpers/background.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const source = readFileSync("public/background.js", "utf8");
@@ -22,6 +21,12 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   const stored = {};
   const tabs = new Map();
   const ready = { koan: false, cle: false };
+  const updatedListeners = new Set();
+  const removedListeners = new Set();
+  const tabEvent = (listeners) => ({
+    addListener: (listener) => listeners.add(listener),
+    removeListener: (listener) => listeners.delete(listener),
+  });
   let nextId = 1;
   const get = vi.fn(async id => {
     if (!tabs.has(id)) throw new Error("synthetic closed tab");
@@ -39,17 +44,20 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     tabs.set(id, tab);
     return { ...tab };
   });
-  const remove = vi.fn(async id => { tabs.delete(id); });
+  const remove = vi.fn(async id => {
+    tabs.delete(id);
+    for (const listener of removedListeners) listener(id);
+  });
   const query = vi.fn(async ({ url }) => [...tabs.values()].filter(tab =>
     (Array.isArray(url) ? url : [url]).some(pattern => tab.url.startsWith(pattern.replace(/\*$/, ""))),
   ).map(tab => ({ ...tab })));
-  const storage = { local: memoryArea({}), session: {
-    get: async key => key ? { [key]: stored[key] } : { ...stored },
-    set: async values => Object.assign(stored, values),
-    remove: async key => {
+  const storage = { session: {
+    get: async key => key ? Object.fromEntries([key].flat().map(item => [item, stored[item]])) : { ...stored },
+    set: vi.fn(async values => Object.assign(stored, values)),
+    remove: vi.fn(async key => {
       if (sessionRemoveFails) throw new Error("synthetic session storage failure");
       for (const item of Array.isArray(key) ? key : [key]) delete stored[item];
-    },
+    }),
   } };
   const fetch = vi.fn(async () => ({
     ok: true,
@@ -59,36 +67,59 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   const chrome = {
     action: { onClicked: { addListener() {} } },
     runtime: { id: "synthetic", getURL: path => `chrome-extension://synthetic/${path}`, onMessage: { addListener() {} } },
-    tabs: { get, create, update, remove, query, onRemoved: { addListener() {} } },
+    tabs: { get, create, update, remove, query, onUpdated: tabEvent(updatedListeners), onRemoved: tabEvent(removedListeners) },
     windows: { update: vi.fn(async () => {}) },
-    storage: sessionAvailable ? storage : { local: storage.local },
+    storage: sessionAvailable ? storage : {},
     scripting: { executeScript: vi.fn(async ({ target }) => [{ result: {
       ok: Boolean(ready.cle && tabs.get(target.tabId)?.url.startsWith(origins.cle)),
-      status: ready.cle ? 200 : 401,
       contentType: "application/json",
     } }]) },
   };
   let context;
   const restart = () => {
-    context = vm.createContext({ URL, TextEncoder, TextDecoder, Date, crypto: webcrypto, AbortController, setTimeout, clearTimeout, fetch, chrome });
+    updatedListeners.clear();
+    removedListeners.clear();
+    context = vm.createContext({ URL, TextEncoder, TextDecoder, Date, AbortController, setTimeout, clearTimeout, fetch, chrome });
+    context.chrome.storage ??= {};
+    context.chrome.storage.local ??= policyArea();
     vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
     vm.runInContext(source, context);
+    context.readAuthRecord = async () => record;
   };
   restart();
   return {
-    tabs, stored, create, update, remove, fetch, restart,
+    tabs, stored, create, update, remove, fetch, query, restart, storage,
+    checkLogin: (options) => context.authResponse({ type: "auth-check-login", ...options }, {
+      id: "synthetic", url: "chrome-extension://synthetic/index.html",
+    }),
     login: (service, options = {}) => service === "koan"
-      ? context.ensureKoanLogin(record, sender, options.requireTab || false)
-      : context.ensureCleLogin(record, sender, options.force || false),
+      ? context.ensureKoanLogin(sender, options.requireTab || false)
+      : context.ensureCleLogin(sender, options.force || false),
     finish(service) {
       ready[service] = true;
       for (const tab of tabs.values()) {
-        if (tab.service === service) tab.url = `${origins[service]}/${service === "koan" ? "campusweb/campusportal.do?page=main" : "ultra"}`;
+        if (tab.service !== service) continue;
+        tab.url = `${origins[service]}/${service === "koan" ? "campusweb/campusportal.do?page=main" : "ultra"}`;
+        for (const listener of updatedListeners) listener(tab.id, { status: "complete" }, { ...tab });
       }
     },
     expire(service) { ready[service] = false; },
   };
 }
+
+it("checks grades in a ready KOAN tab without probing CLE or returning portal HTML", async () => {
+  const h = harness();
+  h.tabs.set(1, { id: 1, url: origins.koan, status: "complete", service: "koan" });
+  h.tabs.set(2, { id: 2, url: origins.cle, status: "complete", service: "cle" });
+  h.finish("koan");
+  h.finish("cle");
+
+  const result = await h.checkLogin({ koan: true, cle: false, includePortalHtml: false, requireKoanTab: true });
+  expect(result).toEqual({ ok: true, koanLoggedIn: true, cleLoggedIn: false, koanTabId: 1 });
+  expect(h.query.mock.calls).toEqual([[{ url: `${origins.koan}/*` }]]);
+  expect(h.fetch).toHaveBeenCalledTimes(1);
+  expect(h.create).not.toHaveBeenCalled();
+});
 
 async function timeOut(h, service) {
   const attempt = h.login(service).catch(error => error);
@@ -211,4 +242,25 @@ describe("pending authentication tab reuse", () => {
     await timeOut(h, "koan");
     expect(h.create).toHaveBeenCalledTimes(2);
   });
+});
+
+it("cleans up matching persisted tab ownership after restart and avoids writes on unrelated closes", async () => {
+  vi.useFakeTimers();
+  const h = harness();
+  await timeOut(h, "cle");
+  h.stored.authAutoCollectTabIds = [1, 2];
+  h.stored["authMfaAutoFlow:1"] = { status: "pending", startedAt: Date.now() };
+  h.restart();
+  h.storage.session.set.mockClear();
+  h.storage.session.remove.mockClear();
+  await h.remove(99);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.storage.session.set).not.toHaveBeenCalled();
+  expect(h.storage.session.remove).not.toHaveBeenCalled();
+
+  await h.remove(1);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.stored["authLoginTab:cle"]).toBeUndefined();
+  expect(h.stored.authAutoCollectTabIds).toEqual([2]);
+  expect(h.stored["authMfaAutoFlow:1"].status).toBe("cancelled");
 });

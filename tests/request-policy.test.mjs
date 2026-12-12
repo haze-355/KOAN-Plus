@@ -56,7 +56,7 @@ describe("durable waits and authentication submission", () => {
   it.each([403, 404, 429, 503])("does not open a login tab after CLE probe HTTP %i", async status => {
     const h = backgroundHarness({ tabs: [{ id: 1, url: "https://www.cle.osaka-u.ac.jp/ultra" }],
       execute: async () => [{ result: { ok: false, status, text: '<input name="USER_PASSWORD">' } }] });
-    await expect(h.context.ensureCleLogin(null, {})).rejects.toMatchObject({ status });
+    await expect(h.context.ensureCleLogin({})).rejects.toMatchObject({ status });
     expect(h.chrome.tabs.create).not.toHaveBeenCalled();
   });
   it("uses a confirmed CLE tab even when another tab cannot be probed", async () => {
@@ -69,12 +69,12 @@ describe("durable waits and authentication submission", () => {
   });
   it.each([403, 404, 429, 503])("does not open a login tab after portal HTTP %i", async status => {
     const h = backgroundHarness({ fetch: async () => ({ status, ok: false, url: portal, text: async () => "" }) });
-    await expect(h.context.ensureKoanLogin(null, {})).rejects.toMatchObject({ status });
+    await expect(h.context.ensureKoanLogin({})).rejects.toMatchObject({ status });
     expect(h.chrome.tabs.create).not.toHaveBeenCalled();
   });
   it("does not turn a portal network failure into an unauthenticated result", async () => {
     const h = backgroundHarness();
-    await expect(h.context.ensureKoanLogin(null, {})).rejects.toMatchObject({ kind: "network" });
+    await expect(h.context.ensureKoanLogin({})).rejects.toMatchObject({ kind: "network" });
     expect(h.chrome.tabs.create).not.toHaveBeenCalled();
   });
   it("preserves a server wait through worker restart and blocks forced login and tab requests", async () => {
@@ -84,7 +84,7 @@ describe("durable waits and authentication submission", () => {
     expect(response).toMatchObject({ ok: false, kind: "limited", status: 429 });
     h = backgroundHarness({ saved });
     expect(await h.message({ type: "koan-fetch", request: { url: portal } })).toMatchObject({ ok: false, retryAt: response.retryAt });
-    await expect(h.context.ensureKoanLogin(null, {})).rejects.toMatchObject({ kind: "limited" });
+    await expect(h.context.ensureKoanLogin({})).rejects.toMatchObject({ kind: "limited" });
     expect(h.executeScript).not.toHaveBeenCalled(); expect(h.fetch).not.toHaveBeenCalled();
   });
   it.each(["koan", "cle"])("persists %s response headers without waiting for an error body", async service => {
@@ -94,6 +94,7 @@ describe("durable waits and authentication submission", () => {
       fetch: async () => ({ ok: false, status: 503, url, headers: { get: key => key === "retry-after" ? "10800" : "" }, text }),
       execute: async ({ func, args }) => [{ result: await func(...args) }],
     });
+    h.context.location = new URL(url);
     if (service === "koan") {
       expect(await h.message({ type: "koan-fetch", request: { url } })).toMatchObject({ kind: "maintenance", status: 503 });
     } else {

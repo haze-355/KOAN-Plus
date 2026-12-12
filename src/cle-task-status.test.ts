@@ -164,7 +164,7 @@ describe("task status cache rechecks", () => {
     });
     const { previous, sendMessage } = stubStatusRefresh(previousTask, {}, { results: [{ status: "Completed", score: 18 }] }, failed);
     const result = await refreshCle(previous, undefined, undefined, false, { bypassBackoff: true });
-    expect(result.tasks).toEqual([previousTask]);
+    expect(result.tasks).toMatchObject([{ ...previousTask, statusFailureCount: 1 }]);
     expect(result.taskStatusPendingCount).toBe(1);
     expect(sendMessage).toHaveBeenCalledTimes(2);
   });
@@ -195,7 +195,7 @@ describe("task status cache rechecks", () => {
     const legacy = task({ status, score: 18, statusUpdatedAt: NOW });
     const { previous, values, sendMessage } = stubStatusRefresh(legacy, {}, {});
     values.set(CLE_CACHE_KEY, JSON.stringify(previous));
-    const loaded = loadCleCache<CleData>()!;
+    const loaded = loadCleCache()!;
     expect(loaded.tasks[0]).toEqual(legacy);
     expect(loaded.tasks[0].statusSource).toBeUndefined();
     expect(cleTaskDisplayStatus(loaded.tasks[0])).toBe(status);

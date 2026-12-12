@@ -1,21 +1,13 @@
 const DAY_MS = 24 * 60 * 60 * 1000;
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
-
-export const RECENT_ACTIVITY_WINDOW_MS = 7 * DAY_MS;
+const activityDateFormatter = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric",
+  day: "numeric",
+  timeZone: "Asia/Tokyo",
+});
 
 const jstDayNumber = (timestamp: number) =>
   Math.floor((timestamp + JST_OFFSET_MS) / DAY_MS);
-
-export function isRecentActivity(
-  value: string,
-  now = Date.now(),
-  windowMs = RECENT_ACTIVITY_WINDOW_MS,
-) {
-  const timestamp = new Date(value).getTime();
-  if (!Number.isFinite(timestamp)) return false;
-  const age = now - timestamp;
-  return age >= 0 && age < windowMs;
-}
 
 export function activityDateLabel(value: string, now = Date.now()) {
   const timestamp = new Date(value).getTime();
@@ -26,9 +18,5 @@ export function activityDateLabel(value: string, now = Date.now()) {
   if (days === 1) return "昨日";
   if (days >= 2 && days < 7) return `${days}日前`;
 
-  return new Intl.DateTimeFormat("ja-JP", {
-    month: "numeric",
-    day: "numeric",
-    timeZone: "Asia/Tokyo",
-  }).format(new Date(timestamp));
+  return activityDateFormatter.format(timestamp);
 }

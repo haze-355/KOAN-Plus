@@ -1,10 +1,13 @@
-import { Component, StrictMode, useState, type ErrorInfo, type ReactNode } from "react";
+import { Startup } from "./AppBrand";
+import { Component, lazy, StrictMode, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import Onboarding from "./Onboarding";
 import { loadOnboardingRecord, saveOnboardingRecordResult } from "./storage";
 import { loadTheme } from "./ThemeToggle";
 import "./styles.css";
+import "./desktop.css";
+
+const Onboarding = lazy(() => import("./Onboarding"));
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Root element not found.");
@@ -12,21 +15,25 @@ document.documentElement.setAttribute("data-theme", loadTheme());
 
 function Root() {
   const [onboardingComplete, setOnboardingComplete] = useState(() => Boolean(loadOnboardingRecord()));
+  const [unverifiedStart, setUnverifiedStart] = useState(false);
   const [openSettings, setOpenSettings] = useState(false);
 
   if (!onboardingComplete) {
     return (
-      <Onboarding onComplete={(shouldOpenSettings) => {
-        const saved = saveOnboardingRecordResult();
-        if (!saved.ok) return false;
-        setOpenSettings(shouldOpenSettings);
-        setOnboardingComplete(true);
-        return true;
-      }} />
+      <Suspense fallback={<Startup />}>
+        <Onboarding onComplete={(shouldOpenSettings, unverified) => {
+          const saved = saveOnboardingRecordResult();
+          if (!saved.ok) return false;
+          setUnverifiedStart(unverified);
+          setOpenSettings(shouldOpenSettings);
+          setOnboardingComplete(true);
+          return true;
+        }} />
+      </Suspense>
     );
   }
 
-  return <App initialView={openSettings ? "settings" : "dashboard"} />;
+  return <App unverifiedStart={unverifiedStart} initialView={openSettings ? "settings" : "dashboard"} />;
 }
 
 type ErrorBoundaryProps = { children: ReactNode };

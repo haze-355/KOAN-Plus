@@ -167,6 +167,7 @@
       });
       return;
     }
+    return;
   }
 
   const idInput = document.getElementById("USER_ID");
@@ -187,7 +188,7 @@
 
   const pageText = `${document.title} ${document.body.textContent || ""}`;
   const registrationPage = location.origin === "https://auth-mfa.auth.osaka-u.ac.jp"
-    && new URL(location.href).pathname === "/AttributeRegistSite/MfaInfoServlet";
+    && (location.pathname || new URL(location.href).pathname) === "/AttributeRegistSite/MfaInfoServlet";
   if (!registrationPage && /認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) {
     const otpInput = findOtpInput();
     if (otpInput instanceof HTMLInputElement && !otpInput.value) {
@@ -226,7 +227,8 @@
       history.replaceState(null, document.title, location.pathname + location.search);
     }
 
-    autoCollectRegistration.then(() => {
+    autoCollectRegistration.then((registration) => {
+      if (registration?.ok && registration.isAutoCollect === true) return registration;
       if (autoCollectPermissionBlocked) return null;
       return chrome.runtime.sendMessage({ type: "auth-mfa-check-auto-tab" });
     }).then((response) => {
@@ -238,8 +240,9 @@
       const isAutoCollect = response?.isAutoCollect === true ||
         (!isFirefoxDataConsentEnv() && sessionStorage.getItem("koan-plus-mfa-auto-collect") === "true");
 
-      const isSuccessPage = document.body.innerText.includes("MFA登録\t：\t登録済") ||
-        document.body.innerText.includes("MFA登録 ： 登録済");
+      const bodyText = document.body.innerText;
+      const isSuccessPage = bodyText.includes("MFA登録\t：\t登録済") ||
+        bodyText.includes("MFA登録 ： 登録済");
       const pendingTransactionId = sessionStorage.getItem(MFA_PENDING_TRANSACTION_KEY);
 
       if (isSuccessPage && pendingTransactionId) {
@@ -260,7 +263,7 @@
 
       const viewIdInput = document.querySelector('input[name="viewId"]');
       const isDisplayPage = (viewIdInput instanceof HTMLInputElement && viewIdInput.value === "MfaInfoDisplay.jsp") ||
-        document.body.innerText.includes("MFA情報表示");
+        bodyText.includes("MFA情報表示");
 
       if (isDisplayPage && isAutoCollect) {
         const proceedBtn = [...document.querySelectorAll('input[type="button"], input[type="submit"], button')].find((btn) =>
@@ -273,7 +276,7 @@
       }
 
       const isRegisterPage = (viewIdInput instanceof HTMLInputElement && viewIdInput.value === "MfaInfoRegister.jsp") ||
-        document.body.innerText.includes("手動入力コード");
+        bodyText.includes("手動入力コード");
 
       if (isRegisterPage && !window.__koanPlusMfaRegisterStarted) {
         window.__koanPlusMfaRegisterStarted = true;

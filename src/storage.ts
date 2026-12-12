@@ -1,3 +1,8 @@
+import { compactCleCache, restoreCleAnnouncements } from "./cle-cache";
+import type { CleData } from "./cle";
+import { hydrateGradeGroups, serializeGradeData } from "./grades";
+import type { GradeData } from "./koan";
+
 // The class-change date parser changed to trust KOAN's table headers. Do not
 // reuse cached records produced by the previous date reconstruction logic.
 export const KOAN_CACHE_KEY = "koan-plus-cache-v3";
@@ -97,7 +102,7 @@ export type StorageDiagnostic = {
 };
 
 export type StorageWriteResult =
-  | { ok: true; key: string; bytes: number }
+  | { ok: true; key: string; bytes: number; serialized: string }
   | { ok: false; key: string; error: StorageDiagnostic; bytes?: number };
 
 export type StorageClearResult = {
@@ -197,13 +202,25 @@ function getStorage(): Storage | null {
 }
 
 function utf8Bytes(value: string) {
-  try {
-    return new TextEncoder().encode(value).byteLength;
-  } catch {
-    // TextEncoder is available in supported browsers. The fallback keeps the
-    // diagnostic API usable in constrained test/runtime environments.
-    return value.length * 2;
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else {
+      const next = value.charCodeAt(index + 1);
+      if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        // TextEncoder replaces an unpaired surrogate with U+FFFD (three bytes).
+        bytes += 3;
+      }
+    }
   }
+  return bytes;
 }
 
 function readRaw(key: string): string | null {
@@ -217,8 +234,7 @@ function readRaw(key: string): string | null {
   }
 }
 
-function readJson<T>(key: string): T | null {
-  const value = readRaw(key);
+function readJson<T>(key: string, value = readRaw(key)): T | null {
   if (value === null) return null;
   try {
     return JSON.parse(value) as T;
@@ -264,9 +280,10 @@ function writeJson<T>(key: string, value: T): StorageWriteResult {
   } catch (error) {
     recordDiagnostic(key, "read", error);
   }
+  if (serialized === previous) return { ok: true, key, bytes, serialized };
   try {
     storage.setItem(key, serialized);
-    return { ok: true, key, bytes };
+    return { ok: true, key, bytes, serialized };
   } catch (error) {
     const kind: StorageErrorKind = isQuotaError(error) ? "quota" : "write";
     const diagnostic = recordDiagnostic(key, kind, error, bytes);
@@ -468,8 +485,8 @@ export function saveOnboardingRecord(): OnboardingRecord | null {
   return writeJson(ONBOARDING_KEY, record).ok ? record : null;
 }
 
-export function loadCache<T>(): T | null {
-  return readJson<T>(KOAN_CACHE_KEY);
+export function loadCache<T>(raw?: string | null): T | null {
+  return readJson<T>(KOAN_CACHE_KEY, raw);
 }
 
 export function loadOwnerSalt(): string | null {
@@ -493,20 +510,22 @@ export function saveCache<T>(cache: T): StorageWriteResult {
   return writeJson(KOAN_CACHE_KEY, cache);
 }
 
-export function loadGradesCache<T>(): T | null {
-  return readJson<T>(GRADES_CACHE_KEY);
+export function loadGradesCache(raw?: string | null): unknown {
+  return hydrateGradeGroups(readJson<unknown>(GRADES_CACHE_KEY, raw));
 }
 
-export function saveGradesCache<T>(cache: T): StorageWriteResult {
-  return writeJson(GRADES_CACHE_KEY, cache);
+export function saveGradesCache(cache: GradeData): StorageWriteResult {
+  return writeJson(GRADES_CACHE_KEY, serializeGradeData(cache));
 }
 
-export function loadCleCache<T>(): T | null {
-  return readJson<T>(CLE_CACHE_KEY);
+export function loadCleCache(raw?: string | null): CleData | null {
+  const cache = readJson<CleData>(CLE_CACHE_KEY, raw);
+  if (!cache || typeof cache !== "object" || Array.isArray(cache)) return null;
+  return restoreCleAnnouncements(cache);
 }
 
-export function saveCleCache<T>(cache: T): StorageWriteResult {
-  return writeJson(CLE_CACHE_KEY, cache);
+export function saveCleCache(cache: CleData): StorageWriteResult {
+  return writeJson(CLE_CACHE_KEY, compactCleCache(cache));
 }
 
 export function loadCleMaterialsCache<T>(): T | null {

@@ -2,6 +2,7 @@ import { MANUAL_REFRESH_TTL_MS } from "./sync";
 import { httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
 import { loadCache, saveCache, loadGradesCache } from "./storage";
 import { applyCacheOwnership, documentCacheOwner, ownerView, type CacheOwnership } from "./cache-owner";
+import { groupCredits } from "./grades";
 
 const BASE_URL = "https://koan.osaka-u.ac.jp/campusweb/";
 export const PORTAL_URL = `${BASE_URL}campusportal.do?page=main`;
@@ -45,7 +46,10 @@ const GRADES_LEASE_KEY = "koan-plus-grades-lease-v1";
 const GRADES_ATTEMPT_KEY = "koan-plus-grades-attempt-v1";
 const NOTICE_URL_TTL_MS = 6 * 60 * 60 * 1000;
 const NOTICE_URL_FAILURE_TTL_MS = 10 * 60 * 1000;
+const NOTICE_URL_CACHE_MAX_ITEMS = 200;
+const NOTICE_URL_CACHE_MAX_SIBLINGS = 175;
 const NOTICE_RESOLVE_ATTEMPT_TTL_MS = 10 * 1000;
+const KOAN_LOGIN_REQUIRED = "KOANにログインしてから更新してください。";
 
 // Keep a large soft limit so ordinary users never lose old notices merely
 // because a new semester started. The hard limit is still small enough to
@@ -211,7 +215,22 @@ const pause = (milliseconds: number) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 const htmlRequests = new Map<string, Promise<{ doc: Document; url: string }>>();
 const noticeResolveRequests = new Map<string, Promise<string | null>>();
+let htmlParser: DOMParser | undefined;
+let htmlParserConstructor: typeof DOMParser | undefined;
 
+function parseHtml(html: string) {
+  if (!htmlParser || htmlParserConstructor !== DOMParser) {
+    htmlParserConstructor = DOMParser;
+    htmlParser = new DOMParser();
+  }
+  return htmlParser.parseFromString(html, "text/html");
+}
+
+function isValidKoanDate(year: number, month: number, day: number) {
+  if (year < 1000 || year > 9999) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
 
 function parseDateKey(value: string) {
   const [year, month, day] = value.split("-").map(Number);
@@ -232,8 +251,8 @@ function formatDateKey(date: Date) {
   ].join("-");
 }
 
-function requireKoanUrl(url: string) {
-  const parsed = new URL(url);
+function requireKoanUrl(url: string | URL) {
+  const parsed = typeof url === "string" ? new URL(url) : url;
   if (parsed.protocol !== "https:" || parsed.origin !== "https://koan.osaka-u.ac.jp") {
     throw new Error("KOAN以外への通信は許可されていません。");
   }
@@ -266,7 +285,7 @@ async function fetchHtml(url: string, options?: RequestInit) {
       if (htmlError) throw htmlError;
       requireKoanUrl(response.url);
       return {
-        doc: new DOMParser().parseFromString(text, "text/html"),
+        doc: parseHtml(text),
         url: response.url,
       };
     } catch (error) {
@@ -635,24 +654,34 @@ async function fetchHtmlFromKoanTab(
   }
   requireKoanUrl(result.response.url);
   return {
-    doc: new DOMParser().parseFromString(result.response.text, "text/html"),
+    doc: parseHtml(result.response.text),
     url: result.response.url,
     tabId: result.tabId,
   };
 }
 
-function findTable(doc: Document, headers: string[]) {
-  return [...doc.querySelectorAll("table")]
-    .filter((table) => {
-      const text = [...table.querySelectorAll("th")].map((cell) =>
-        normalize(cell.textContent),
-      );
-      return headers.every((header) => text.includes(header));
-    })
-    .sort(
-      (left, right) =>
-        left.querySelectorAll("th").length - right.querySelectorAll("th").length,
-    )[0];
+function indexTables(doc: Document) {
+  let creditsTotalHeading: Element | undefined;
+  const tables = Array.from(doc.querySelectorAll("table"), (table) => {
+    const cells = table.querySelectorAll("th");
+    const headers = new Set<string>();
+    for (const cell of cells) {
+      const header = normalize(cell.textContent);
+      if (header === "修得単位数") creditsTotalHeading ??= cell;
+      headers.add(header);
+    }
+    return { table, headers, headerCount: cells.length };
+  });
+  return { tables, creditsTotalHeading };
+}
+
+function findTable(tables: ReturnType<typeof indexTables>["tables"], headers: string[]) {
+  let best: (typeof tables)[number] | undefined;
+  for (const candidate of tables) {
+    if ((!best || candidate.headerCount < best.headerCount) &&
+        headers.every((header) => candidate.headers.has(header))) best = candidate;
+  }
+  return best?.table;
 }
 
 function directRows(table: Element | undefined) {
@@ -672,9 +701,24 @@ function parseNumber(value: string) {
 }
 
 function requireLogin(doc: Document) {
-  if (!doc.getElementById("portal-body")) {
-    throw new Error("KOANにログインしてから更新してください。");
+  if (!doc.getElementById("portal-body")) throw new Error(KOAN_LOGIN_REQUIRED);
+}
+
+function hasPortalBodyMarkup(html: string) {
+  // Skip comments, raw text elements and quoted attributes. Let the DOM parser
+  // decide when the marker is in an unusual or ambiguous HTML context.
+  const tags = /<!--[\s\S]*?(?:-->|$)|<!doctype\b[^>]*>|<(script|style|title|textarea)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<(\/?[a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>|</gi;
+  for (const [token, , tag, attributes] of html.matchAll(tags)) {
+    if (token === "<" || /^(?:script|style|title|textarea|template|noscript|iframe|noembed|noframes|xmp|plaintext|select|frameset|svg|math)\b/i.test(tag || "")) return false;
+    if (!tag || !/^(?:body|div|main|section)$/i.test(tag)) continue;
+    const names = /\s+([^\s=\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    for (const [, name, double, single, bare] of attributes.matchAll(names)) {
+      if (name.toLowerCase() !== "id") continue;
+      if ((double ?? single ?? bare) === "portal-body") return true;
+      break;
+    }
   }
+  return false;
 }
 
 function requireElement(doc: Document, selector: string, label: string) {
@@ -710,7 +754,8 @@ function parseSchedule(doc: Document): ScheduleItem[] {
 function calendarDate(cell: Element) {
   const onclick = cell.querySelector(".cal-head-img a")?.getAttribute("onclick") || "";
   const match = onclick.match(/addSchedule\((\d{4})(\d{2})(\d{2})\)/);
-  return match ? `${match[1]}-${match[2]}-${match[3]}` : "";
+  return match && isValidKoanDate(Number(match[1]), Number(match[2]), Number(match[3]))
+    ? `${match[1]}-${match[2]}-${match[3]}` : "";
 }
 
 function parseWeeklySchedule(doc: Document): ScheduleItem[] {
@@ -807,12 +852,13 @@ function mergeCurrentSchedule(
   if (includeFuture || !currentPages.length) return fetched;
   const range = calendarRange(currentPages[0]);
   if (!range) return fetched.length ? fetched : previousSchedule;
+  const horizon = addDays(new Date(), SCHEDULE_RANGE_WEEKS * 7).getTime();
   return mergeSchedule([
     ...fetched,
     ...previousSchedule.filter((item) =>
       !item.date || item.date < range.start || item.date > range.end),
   ]).filter((item) =>
-    !item.date || new Date(item.date).getTime() <= addDays(new Date(), SCHEDULE_RANGE_WEEKS * 7).getTime(),
+    !item.date || new Date(item.date).getTime() <= horizon,
   );
 }
 
@@ -955,38 +1001,41 @@ function parseCellCourse(cell: Element) {
   return detail || text;
 }
 
-function changeWeekStart(doc: Document, responseUrl: string) {
-  const links = [...doc.querySelectorAll<HTMLAnchorElement>("a[href]")];
-  const nextWeek = links.find((link) => normalize(link.textContent) === "週>>");
-  const previousWeek = links.find((link) => normalize(link.textContent) === "<<週");
-  const reference = nextWeek || previousWeek;
-  let navigationWeekStart: Date | null = null;
-  if (reference) {
-    const day = new URL(reference.getAttribute("href") || "", responseUrl)
-      .searchParams.get("day");
-    const match = day?.match(/^(\d{4})(\d{2})(\d{2})$/);
-    if (match) {
-      const referenceDate = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-      navigationWeekStart = addDays(referenceDate, nextWeek ? -7 : 7);
-    }
+function changeNavigation(doc: Document, responseUrl: string) {
+  let nextWeek: HTMLAnchorElement | undefined;
+  let previousWeek: HTMLAnchorElement | undefined;
+  for (const link of doc.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+    const label = normalize(link.textContent);
+    if (label === "週>>") nextWeek ??= link;
+    if (label === "<<週") previousWeek ??= link;
+    if (nextWeek && previousWeek) break;
   }
-
-  const headerDate = [...doc.querySelectorAll("table.kyuko-kyukohoko tr:first-child th")]
-    .map((item) => parseChangeHeaderDate(item.textContent || "", navigationWeekStart || new Date()))
-    .find((value) => /^\d{4}-\d{2}-\d{2}$/.test(value));
-  return headerDate ? parseDateKey(headerDate) : navigationWeekStart;
+  const nextUrl = nextWeek && new URL(nextWeek.getAttribute("href") || "", responseUrl);
+  const referenceUrl = nextUrl ?? (previousWeek && new URL(previousWeek.getAttribute("href") || "", responseUrl));
+  const match = referenceUrl?.searchParams.get("day")?.match(/^(\d{4})(\d{2})(\d{2})$/);
+  const year = Number(match?.[1]);
+  const month = Number(match?.[2]);
+  const day = Number(match?.[3]);
+  const weekStart = isValidKoanDate(year, month, day)
+    ? addDays(new Date(year, month - 1, day), nextWeek ? -7 : 7)
+    : null;
+  return { nextUrl, weekStart };
 }
 
 function nearestDateForMonthDay(month: number, day: number, anchorDate: Date) {
-  const candidates = [-1, 0, 1].map((yearOffset) =>
-    new Date(anchorDate.getFullYear() + yearOffset, month - 1, day),
-  );
-  return candidates.reduce((nearest, candidate) =>
-    Math.abs(candidate.getTime() - anchorDate.getTime()) <
-      Math.abs(nearest.getTime() - anchorDate.getTime())
-      ? candidate
-      : nearest,
-  );
+  const anchorYear = anchorDate.getFullYear();
+  const anchorTime = anchorDate.getTime();
+  let nearest: Date | undefined;
+  let shortestDistance = Infinity;
+  for (let year = anchorYear - 1; year <= anchorYear + 1; year += 1) {
+    if (!isValidKoanDate(year, month, day)) continue;
+    const candidate = new Date(year, month - 1, day);
+    const distance = Math.abs(candidate.getTime() - anchorTime);
+    if (distance >= shortestDistance) continue;
+    shortestDistance = distance;
+    nearest = candidate;
+  }
+  return nearest ? formatDateKey(nearest) : "";
 }
 
 export function parseChangeHeaderDate(value: string, anchorDate = new Date()) {
@@ -995,67 +1044,66 @@ export function parseChangeHeaderDate(value: string, anchorDate = new Date()) {
     /(?:^|[^\d])(\d{4})\s*(?:年|[./-])\s*(\d{1,2})\s*(?:月|[./-])\s*(\d{1,2})/,
   );
   if (fullDate) {
-    return formatDateKey(new Date(
-      Number(fullDate[1]),
-      Number(fullDate[2]) - 1,
-      Number(fullDate[3]),
-    ));
+    const [, year, month, day] = fullDate;
+    return isValidKoanDate(Number(year), Number(month), Number(day))
+      ? `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}` : "";
   }
 
   const monthDay = text.match(/(?:^|[^\d])(\d{1,2})\s*(?:\/|月)\s*(\d{1,2})\s*日?/);
   if (!monthDay) return text;
-  return formatDateKey(nearestDateForMonthDay(
+  return nearestDateForMonthDay(
     Number(monthDay[1]),
     Number(monthDay[2]),
     anchorDate,
-  ));
+  );
 }
+
+const changeTypeByClass = {
+  "kyuko-kyoshitsu": "教室変更",
+  "kyuko-kyuko": "休講",
+  "kyuko-hoko": "補講",
+  "kyuko-jishu": "試験",
+};
+const changeTypes = Object.entries(changeTypeByClass);
 
 function parseChanges(
   doc: Document,
-  weekStart: Date | null = null,
-): ChangeItem[] {
+  navigationWeekStart: Date | null,
+) {
   const timetable = doc.querySelector("table.kyuko-kyukohoko");
   if (!timetable) {
-    throw new Error("休講・補講の表を確認できませんでした。以前のデータを保持します。");
+    throw new Error("休講・補講の画面構造を確認できませんでした。以前のデータを保持します。");
   }
+  const fallbackAnchor = navigationWeekStart ?? new Date();
+  let headerWeekStart: Date | undefined;
   const dates = [...timetable.querySelectorAll("tr:first-child th")]
     .map((item) => normalize(item.textContent))
-    .filter(Boolean);
-  const typeByClass: Record<string, string> = {
-    "kyuko-kyoshitsu": "教室変更",
-    "kyuko-kyuko": "休講",
-    "kyuko-hoko": "補講",
-    "kyuko-jishu": "試験",
-  };
+    .filter(Boolean)
+    .map((label) => {
+      const date = parseChangeHeaderDate(label, headerWeekStart ?? fallbackAnchor);
+      if (!headerWeekStart && /^\d{4}-\d{2}-\d{2}$/.test(date)) headerWeekStart = parseDateKey(date);
+      return date;
+    });
   const changes: ChangeItem[] = [];
   const rows = [...timetable.querySelectorAll(":scope > tbody > tr")].slice(1, -1);
   for (const row of rows) {
     const period = normalize(row.querySelector("th")?.textContent);
     const cells = [...row.querySelectorAll(":scope > td")];
     cells.forEach((cell, index) => {
-      const className = Object.keys(typeByClass).find((name) =>
-        cell.classList.contains(name),
-      );
-      if (!className) return;
+      const type = changeTypes.find(([className]) => cell.classList.contains(className))?.[1];
+      if (!type) return;
       changes.push({
-        date: dates[index]
-          ? parseChangeHeaderDate(dates[index], weekStart || new Date())
-          : "",
+        date: dates[index] || "",
         period,
-        type: typeByClass[className],
+        type,
         course: parseCellCourse(cell),
       });
     });
   }
-  if (changes.length) return changes;
-  return [
-    ["教室変更", "kyuko-kyoshitsu"],
-    ["休講", "kyuko-kyuko"],
-    ["補講", "kyuko-hoko"],
-    ["試験", "kyuko-jishu"],
-  ]
-    .map(([type, className]) => ({
+  const weekStart = headerWeekStart ?? navigationWeekStart;
+  if (changes.length) return { changes, weekStart };
+  const summary = changeTypes
+    .map(([className, type]) => ({
       type,
       count: Math.max(0, doc.querySelectorAll(`.${className}`).length - 1),
     }))
@@ -1066,6 +1114,7 @@ function parseChanges(
       period: "",
       course: `${item.count}件あります。詳細はKOANで確認してください。`,
     }));
+  return { changes: summary, weekStart };
 }
 
 function mergeChanges(items: ChangeItem[]) {
@@ -1113,40 +1162,34 @@ function mergeCurrentChanges(
 }
 
 async function fetchChangesRange(includeFuture: boolean) {
-  const pages: Array<{ doc: Document; url: string; weekStart: Date | null }> = [];
+  const changes: ChangeItem[] = [];
+  let currentWeekStart: Date | null = null;
   let page = await fetchHtml(CHANGES_URL);
   for (
     let index = 0;
     index < (includeFuture ? CHANGES_RANGE_WEEKS : 1);
     index += 1
   ) {
-    const weekStart = changeWeekStart(page.doc, page.url);
-    requireElement(page.doc, "table.kyuko-kyukohoko", "休講・補講");
-    pages.push({ ...page, weekStart });
+    const navigation = changeNavigation(page.doc, page.url);
+    const parsed = parseChanges(page.doc, navigation.weekStart);
+    changes.push(...parsed.changes);
+    if (index === 0) currentWeekStart = parsed.weekStart;
     if (!includeFuture || index === CHANGES_RANGE_WEEKS - 1) break;
-    const nextWeek = [...page.doc.querySelectorAll<HTMLAnchorElement>("a[href]")]
-      .find((link) => normalize(link.textContent) === "週>>");
-    if (!nextWeek) {
+    if (!navigation.nextUrl) {
       throw new Error("休講・補講を8週間先まで取得できませんでした。以前のデータを保持します。");
     }
-    page = await fetchHtml(
-      new URL(nextWeek.getAttribute("href") || "", page.url).href,
-    );
+    page = await fetchHtml(navigation.nextUrl.href);
   }
   return {
-    changes: mergeChanges(
-      pages.flatMap(({ doc, weekStart }) => parseChanges(doc, weekStart)),
-    ),
-    currentWeekStart: pages[0]?.weekStart || null,
+    changes: mergeChanges(changes),
+    currentWeekStart,
   };
 }
 
-function koanDateTime(value: string) {
-  const match = value.match(
-    /(\d{4})年(\d{1,2})月(\d{1,2})日(?:(\d{1,2})時(?:(\d{1,2})分)?)?/,
-  );
+function koanDateTime(match: RegExpMatchArray | undefined) {
   if (!match) return null;
   const [, year, month, day, hour = "0", minute = "0"] = match;
+  if (!isValidKoanDate(Number(year), Number(month), Number(day))) return null;
   return new Date(Date.UTC(
     Number(year),
     Number(month) - 1,
@@ -1163,8 +1206,8 @@ export function parseKoanSurveyPeriod(value: string) {
     ),
   ];
   return {
-    startAt: matches[0] ? koanDateTime(matches[0][0]) : null,
-    endAt: matches[1] ? koanDateTime(matches[1][0]) : null,
+    startAt: koanDateTime(matches[0]),
+    endAt: koanDateTime(matches[1]),
   };
 }
 
@@ -1179,20 +1222,20 @@ function koanCellText(cell: Element) {
 
 function parseSurveys(doc: Document): KoanSurvey[] {
   const surveys: KoanSurvey[] = [];
+  let foundTable = false;
   for (const table of doc.querySelectorAll("table")) {
-    if (!isSurveyTable(table)) continue;
     const rows = [
       ...table.querySelectorAll(
         ":scope > thead > tr, :scope > tbody > tr",
       ),
     ];
-    const headerIndex = rows.findIndex(
-      (row) => row.querySelectorAll(":scope > th").length > 0,
-    );
+    let headerCells: NodeListOf<Element> | undefined;
+    const headerIndex = rows.findIndex((row) => {
+      headerCells = row.querySelectorAll(":scope > th");
+      return headerCells.length > 0;
+    });
     if (headerIndex < 0) continue;
-    const headers = [
-      ...rows[headerIndex].querySelectorAll(":scope > th"),
-    ].map((cell) => normalize(cell.textContent));
+    const headers = Array.from(headerCells ?? [], (cell) => normalize(cell.textContent));
     const titleIndex = headers.indexOf("タイトル");
     const periodIndex = headers.indexOf("実施期間");
     const statusIndex = headers.indexOf("状態");
@@ -1207,6 +1250,7 @@ function parseSurveys(doc: Document): KoanSurvey[] {
     ) {
       continue;
     }
+    foundTable = true;
     const courseIndex = headers.indexOf("開講科目名");
     const slotIndex = headers.indexOf("曜日・時限");
     for (const row of rows.slice(headerIndex + 1)) {
@@ -1229,27 +1273,14 @@ function parseSurveys(doc: Document): KoanSurvey[] {
       });
     }
   }
+  if (!foundTable) {
+    throw new Error("アンケートの画面構造を確認できませんでした。以前のデータを保持します。");
+  }
   return surveys.sort((left, right) =>
     Number(left.completed) - Number(right.completed) ||
     (left.endAt || "9999").localeCompare(right.endAt || "9999") ||
     left.title.localeCompare(right.title, "ja"),
   );
-}
-
-function isSurveyTable(table: Element) {
-  const headers = [...table.querySelectorAll("th")].map((cell) => normalize(cell.textContent));
-  return (
-    headers.includes("タイトル") &&
-    headers.includes("実施期間") &&
-    headers.includes("状態") &&
-    headers.some((header) => header.replace(/\s/g, "") === "入力状況")
-  );
-}
-
-function requireSurveyRoot(doc: Document) {
-  if (![...doc.querySelectorAll("table")].some(isSurveyTable)) {
-    throw new Error("アンケートの画面構造を確認できませんでした。以前のデータを保持します。");
-  }
 }
 
 function compactBoardText(value: unknown) {
@@ -1262,77 +1293,90 @@ function boardHeaderTokens(unread: boolean) {
     : ["ジャンル", "表題", "重要度", "掲示期間"];
 }
 
-function boardHeaderRowIndex(table: Element, unread: boolean) {
-  const required = boardHeaderTokens(unread);
-  return [...table.querySelectorAll("tr")].findIndex((row) => {
-    // KOAN has used both one concatenated header cell and one <th> per
-    // column. Inspect the row as a whole so either representation remains a
-    // valid, specifically identified bulletin table.
-    const text = compactBoardText(row.textContent);
-    return required.every((token) => text.includes(token));
-  });
-}
-
-function boardColumnIndex(table: Element, unread: boolean, token: string, fallback: number) {
-  const headerIndex = boardHeaderRowIndex(table, unread);
-  if (headerIndex < 0) return fallback;
-  const row = [...table.querySelectorAll("tr")][headerIndex];
-  const cells = [...row.querySelectorAll(":scope > th, :scope > td")];
-  const index = cells.findIndex((cell) => compactBoardText(cell.textContent) === token);
-  return index >= 0 ? index : fallback;
-}
-
 function findBoardTable(doc: Document, unread: boolean) {
-  return [...doc.querySelectorAll("table")].find((table) =>
-    boardHeaderRowIndex(table, unread) >= 0,
-  );
+  const required = boardHeaderTokens(unread);
+  for (const table of doc.querySelectorAll("table")) {
+    const rows = table.querySelectorAll("tr");
+    for (const [index, row] of rows.entries()) {
+      // KOAN has also used one concatenated header cell. Keep the positional
+      // fallbacks for columns without a standalone label.
+      const text = compactBoardText(row.textContent);
+      if (!required.every((token) => text.includes(token))) continue;
+      const columns = new Map<string, number>();
+      row.querySelectorAll(":scope > th, :scope > td").forEach((cell, column) => {
+        const label = compactBoardText(cell.textContent);
+        if (!columns.has(label)) columns.set(label, column);
+      });
+      return { rows, headerIndex: index, columns };
+    }
+  }
 }
 
 export function parseNotices(doc: Document, responseUrl: string, unread = false): Notice[] {
-  const table = findBoardTable(doc, unread);
+  return parseBoardNotices(findBoardTable(doc, unread), responseUrl, unread);
+}
+
+function parseBoardNotices(
+  table: ReturnType<typeof findBoardTable>,
+  responseUrl: string,
+  unread: boolean,
+): Notice[] {
   if (!table) return [];
-  const headerIndex = boardHeaderRowIndex(table, unread);
-  const titleIndex = boardColumnIndex(table, unread, "表題", unread ? 0 : 1);
-  const genreIndex = boardColumnIndex(table, unread, "ジャンル", unread ? 3 : 0);
-  const priorityIndex = boardColumnIndex(table, unread, "重要度", unread ? 1 : 2);
-  const departmentIndex = boardColumnIndex(table, unread, "所属", 4);
-  const authorIndex = boardColumnIndex(table, unread, "氏名", 5);
-  const periodIndex = boardColumnIndex(table, unread, "掲示期間", unread ? 6 : 4);
-  return [...table.querySelectorAll("tr")]
-    .slice(headerIndex + 1)
-    .map((row) => {
-      const cells = [...row.querySelectorAll("td")];
-      const link = cells[titleIndex]?.querySelector("a");
-      if (!link) return null;
-      let href: string;
-      try {
-        href = new URL(link.getAttribute("href") || "", responseUrl).href;
-        requireKoanUrl(href);
-      } catch {
-        return null;
-      }
-      return {
-        title: normalize(link.textContent),
-        href,
-        genre: normalize(cells[genreIndex]?.textContent) || "掲示",
-        priority: normalize(cells[priorityIndex]?.textContent),
-        unread,
-        department: unread ? normalize(cells[departmentIndex]?.textContent) : "",
-        author: unread ? normalize(cells[authorIndex]?.textContent) : "",
-        period: normalize(cells[periodIndex]?.textContent),
-        live: true,
-      };
-    })
-    .filter((notice): notice is Notice => Boolean(notice));
+  const { rows, headerIndex, columns } = table;
+  const titleIndex = columns.get("表題") ?? (unread ? 0 : 1);
+  const genreIndex = columns.get("ジャンル") ?? (unread ? 3 : 0);
+  const priorityIndex = columns.get("重要度") ?? (unread ? 1 : 2);
+  const departmentIndex = columns.get("所属") ?? 4;
+  const authorIndex = columns.get("氏名") ?? 5;
+  const periodIndex = columns.get("掲示期間") ?? (unread ? 6 : 4);
+  const notices: Notice[] = [];
+  for (let index = headerIndex + 1; index < rows.length; index += 1) {
+    const cells = rows[index].querySelectorAll("td");
+    const link = cells[titleIndex]?.querySelector("a");
+    if (!link) continue;
+    const rawHref = link.getAttribute("href") || "";
+    const trimmedHref = rawHref.trim();
+    if (!trimmedHref || trimmedHref.startsWith("#")) continue;
+    let href: string;
+    try {
+      const resolved = new URL(rawHref, responseUrl);
+      requireKoanUrl(resolved);
+      href = resolved.href;
+    } catch {
+      continue;
+    }
+    notices.push({
+      title: normalize(link.textContent),
+      href,
+      genre: normalize(cells[genreIndex]?.textContent) || "掲示",
+      priority: normalize(cells[priorityIndex]?.textContent),
+      unread,
+      department: unread ? normalize(cells[departmentIndex]?.textContent) : "",
+      author: unread ? normalize(cells[authorIndex]?.textContent) : "",
+      period: normalize(cells[periodIndex]?.textContent),
+      live: true,
+    });
+  }
+  return notices;
+}
+
+function boardLinks(doc: Document) {
+  const links = new Map<string, HTMLAnchorElement>();
+  for (const link of doc.querySelectorAll<HTMLAnchorElement>("a")) {
+    const label = normalize(link.textContent);
+    if (!links.has(label)) links.set(label, link);
+  }
+  return links;
 }
 
 function requireBoardRoot(doc: Document) {
-  const genreCount = GENRES.filter((genre) =>
-    [...doc.querySelectorAll("a")].some((item) => normalize(item.textContent) === genre)
-  ).length;
-  if (!findBoardTable(doc, true) && genreCount < Math.ceil(GENRES.length / 2)) {
+  const links = boardLinks(doc);
+  const table = findBoardTable(doc, true);
+  const genreCount = GENRES.filter((genre) => links.has(genre)).length;
+  if (!table && genreCount < Math.ceil(GENRES.length / 2)) {
     throw new Error("掲示板の画面構造を確認できませんでした。以前のデータを保持します。");
   }
+  return { links, table };
 }
 
 function isEmptyNoticePage(doc: Document) {
@@ -1340,7 +1384,28 @@ function isEmptyNoticePage(doc: Document) {
   return /(?:該当|掲示|検索結果).*(?:ありません|0件)/.test(text);
 }
 
+function boardNavigationUrl(link: HTMLAnchorElement, responseUrl: string) {
+  const url = new URL(link.getAttribute("href") || "", responseUrl);
+  const params = url.searchParams;
+  if (params.getAll("seqNo").some(Boolean) ||
+      [...params.getAll("_eventId"), ...params.getAll("event")]
+        .some((event) => /^(?:displayMidoku|detail)$/i.test(event))) {
+    throw new Error("掲示一覧の移動リンクを確認できませんでした。");
+  }
+  return url.href;
+}
+
 export function noticeKey(notice: Notice) {
+  // This grammar makes literal lookup equivalent to URLSearchParams.get().
+  // Encoded, unusual or incomplete URLs use the original WHATWG URL path.
+  const simple = /^https:\/\/koan\.osaka-u\.ac\.jp\/[\w./-]+\?([\w.~-]+=[\w.~-]*(?:&[\w.~-]+=[\w.~-]*)*)$/.exec(notice.href);
+  if (simple) {
+    const query = simple[1];
+    const type = /(?:^|&)keijitype=([^&]*)/.exec(query)?.[1];
+    const genre = /(?:^|&)genrecd=([^&]*)/.exec(query)?.[1];
+    const seq = /(?:^|&)seqNo=([^&]*)/.exec(query)?.[1];
+    if (type && genre && seq) return `${type}:${genre}:${seq}`;
+  }
   const url = new URL(notice.href);
   const parts = [
     url.searchParams.get("keijitype"),
@@ -1393,46 +1458,74 @@ export function retainNotices(notices: Notice[]): NoticeRetentionResult {
     return { notices, warnings: [], dropped: 0 };
   }
 
-  const warnings = [
-    `掲示キャッシュが${NOTICE_CACHE_WARNING_THRESHOLD}件を超えています（現在${notices.length}件）。`,
-  ];
+  const warnings = noticeRetentionWarnings(notices.length);
   if (notices.length <= NOTICE_CACHE_MAX_ITEMS) {
     return { notices, warnings, dropped: 0 };
   }
 
   const ranked = notices
-    .map((notice, index) => ({ notice, index }))
+    .map((notice, index) => ({ notice, index, priority: noticeRetentionPriority(notice) }))
     .sort((left, right) =>
-      noticeRetentionPriority(right.notice) - noticeRetentionPriority(left.notice) ||
-      right.index - left.index,
+      right.priority - left.priority || right.index - left.index,
     );
   const kept = ranked
     .slice(0, NOTICE_CACHE_MAX_ITEMS)
     .sort((left, right) => left.index - right.index)
     .map(({ notice }) => notice);
   const dropped = notices.length - kept.length;
-  warnings.push(
-    `掲示キャッシュが上限${NOTICE_CACHE_MAX_ITEMS}件に達したため、古い既読掲示を${dropped}件整理しました。`,
-  );
   return { notices: kept, warnings, dropped };
+}
+
+function noticeRetentionWarnings(count: number) {
+  const warnings: string[] = [];
+  if (count > NOTICE_CACHE_WARNING_THRESHOLD) {
+    warnings.push(`掲示キャッシュが${NOTICE_CACHE_WARNING_THRESHOLD}件を超えています（現在${count}件）。`);
+  }
+  if (count > NOTICE_CACHE_MAX_ITEMS) {
+    warnings.push(
+      `掲示キャッシュが上限${NOTICE_CACHE_MAX_ITEMS}件に達したため、古い既読掲示を${count - NOTICE_CACHE_MAX_ITEMS}件整理しました。`,
+    );
+  }
+  return warnings;
+}
+
+function mergeNotice(index: Map<string, Notice>, key: string, notice: Notice) {
+  const previous = index.get(key);
+  index.set(key, {
+    ...previous,
+    ...notice,
+    unread: Boolean(previous?.unread || notice.unread),
+    department: notice.department || previous?.department || "",
+    author: notice.author || previous?.author || "",
+    live: Boolean(previous?.live || notice.live),
+  });
 }
 
 export function mergeNotices(notices: Notice[], warningSink?: string[], retain = true, keyOf = noticeKey) {
   const merged = new Map<string, Notice>();
-  for (const notice of notices) {
-    const key = keyOf(notice);
-    const previous = merged.get(key);
-    merged.set(key, {
-      ...previous,
-      ...notice,
-      unread: Boolean(previous?.unread || notice.unread),
-      department: notice.department || previous?.department || "",
-      author: notice.author || previous?.author || "",
-      live: Boolean(previous?.live || notice.live),
-    });
-  }
+  for (const notice of notices) mergeNotice(merged, keyOf(notice), notice);
   if (!retain) return [...merged.values()];
   const retained = retainNotices([...merged.values()]);
+  warningSink?.push(...retained.warnings);
+  return retained.notices;
+}
+
+function mergeLightNotices(
+  previous: Notice[],
+  unread: Notice[] | null,
+  warningSink?: string[],
+) {
+  const index = new Map<string, Notice>();
+  for (const notice of previous) {
+    mergeNotice(index, noticeKey(notice), unread
+      ? { ...notice, isNew: false, live: false, unread: false }
+      : notice);
+  }
+  for (const notice of unread ?? []) {
+    const key = noticeKey(notice);
+    mergeNotice(index, key, { ...notice, isNew: index.get(key)?.isNew ?? true });
+  }
+  const retained = retainNotices([...index.values()]);
   warningSink?.push(...retained.warnings);
   return retained.notices;
 }
@@ -1509,14 +1602,13 @@ export async function refreshLight(
       );
     const coursesFresh = !force &&
       isFresh(koanPartUpdatedAt(previous, "coursesUpdatedAt"), COURSES_REFRESH_TTL_MS);
-    const portal = options?.portalHtml
-      ? {
-        doc: new DOMParser().parseFromString(options.portalHtml, "text/html"),
-        url: options.portalUrl || PORTAL_URL,
-      }
-      : await fetchHtml(PORTAL_URL);
-    requireLogin(portal.doc);
-    const owner = await documentCacheOwner(portal.doc);
+    const portalHtml = options?.portalHtml || "";
+    let portalDoc: Document | undefined;
+    if (!hasPortalBodyMarkup(portalHtml) || /current-user-id|loginUserId|ログインID/i.test(portalHtml)) {
+      portalDoc = portalHtml ? parseHtml(portalHtml) : (await fetchHtml(PORTAL_URL)).doc;
+      requireLogin(portalDoc);
+    }
+    const owner = portalDoc ? await documentCacheOwner(portalDoc) : null;
     if (!owner && storedPrevious.ownerHash) warnings.push("利用者を確認できないため、以前のデータを保持しました。");
     if (owner) previous = visibleKoanData(storedPrevious, owner);
     markDone("ポータル");
@@ -1619,10 +1711,10 @@ export async function refreshLight(
           return result;
         })
         : fetchHtml(SURVEYS_URL).then((result) => {
-          requireSurveyRoot(result.doc);
+          const surveys = parseSurveys(result.doc);
           completedResources.add("surveys");
           markDone("アンケート");
-          return { surveys: parseSurveys(result.doc), updatedAt: now };
+          return { surveys, updatedAt: now };
         }).catch((error) => {
           keepCached("アンケート", error);
           return {
@@ -1632,33 +1724,28 @@ export async function refreshLight(
         }),
       noticesFresh
         ? Promise.resolve({
-          board: null,
+          unread: null,
           updatedAt: koanPartUpdatedAt(previous, "noticesUpdatedAt"),
         }).then((result) => {
           markDone("新着掲示キャッシュ");
           return result;
         })
         : fetchHtml(BOARD_URL).then((board) => {
-          requireBoardRoot(board.doc);
+          const { table } = requireBoardRoot(board.doc);
+          // KOAN omits the unread table when the verified board has no unread notices.
+          const unread = parseBoardNotices(table, board.url, true);
           partialResources.add("notices");
           markDone("新着掲示");
-          return { board, updatedAt: now };
+          return { unread, updatedAt: now };
         }).catch((error) => {
           keepCached("新着掲示", error);
           return {
-            board: null,
+            unread: null,
             updatedAt: koanPartUpdatedAt(previous, "noticesUpdatedAt"),
           };
         }),
     ]);
     onProgress?.("取得結果を整理中");
-    const oldKeys = new Set(previous.notices.map(noticeKey));
-    const unread = boardResult.board
-      ? parseNotices(boardResult.board.doc, boardResult.board.url, true).map((notice) => ({
-        ...notice,
-        isNew: !oldKeys.has(noticeKey(notice)),
-      }))
-      : [];
     const schedule = scheduleResult.pages.length
       ? mergeCurrentSchedule(
         scheduleResult.pages,
@@ -1666,21 +1753,6 @@ export async function refreshLight(
         !futureScheduleFresh,
       )
       : previous.schedule;
-    const notices = mergeNotices(
-      boardResult.board
-        ? [
-          ...previous.notices.map((notice) => ({
-            ...notice,
-            isNew: false,
-            live: false,
-            unread: false,
-          })),
-          ...unread,
-        ]
-        : previous.notices,
-      warnings,
-      previous.snapshotComplete !== false,
-    );
     const lightUpdatedAt = latestTimestamp([
       scheduleResult.updatedAt,
       scheduleResult.futureUpdatedAt,
@@ -1690,12 +1762,17 @@ export async function refreshLight(
       surveysResult.updatedAt,
       boardResult.updatedAt,
     ]);
+    if (!schedule.length && !portalDoc) {
+      portalDoc = parseHtml(portalHtml);
+      requireLogin(portalDoc);
+    }
     const result = {
-      schedule: schedule.length ? schedule : parseSchedule(portal.doc),
+      schedule: portalDoc && !schedule.length ? parseSchedule(portalDoc) : schedule,
       courses: coursesResult.courses,
       changes: changesResult.changes,
       surveys: surveysResult.surveys,
-      notices,
+      notices: mergeLightNotices(previous.notices, boardResult.unread, warnings),
+      warnings,
       lightUpdatedAt,
       scheduleUpdatedAt: scheduleResult.updatedAt,
       futureScheduleUpdatedAt: scheduleResult.futureUpdatedAt,
@@ -1704,14 +1781,14 @@ export async function refreshLight(
       futureChangesUpdatedAt: changesResult.futureUpdatedAt,
       surveysUpdatedAt: surveysResult.updatedAt,
       noticesUpdatedAt: boardResult.updatedAt,
-      warnings,
     };
     safeStorageRemove(LIGHT_FAILURE_KEY);
     const owned = applyCacheOwnership(storedPrevious, { ...previous, ...result }, owner,
       [...completedResources], KOAN_OWNER_RESOURCES, [...partialResources]);
+    if (!owner && !storedPrevious.ownerHash) return { ...result, freshNotices: boardResult.unread };
     return { ...result, ...Object.fromEntries(Object.keys(result).map(key => [key, owned[key as keyof KoanData]])),
       ownerHash: owned.ownerHash, resourceOwners: owned.resourceOwners, pendingResources: owned.pendingResources, retainedResources: owned.retainedResources,
-      freshNotices: boardResult.board ? unread : null } as typeof result & CacheOwnership & { freshNotices: Notice[] | null };
+      freshNotices: boardResult.unread } as typeof result & CacheOwnership & { freshNotices: Notice[] | null };
   } catch (error) {
     recordFailure(LIGHT_FAILURE_KEY);
     throw error;
@@ -1730,7 +1807,7 @@ export function mergeKoanLightUpdate(current: KoanData, update: Partial<KoanData
   // freshly read rows, never its inherited cache, to avoid resurrecting removals.
   const owner = update.ownerHash || current.ownerHash;
   const viewed = visibleKoanData(current, owner);
-  const notices = mergeNotices([...(freshNotices ? viewed.notices.map(notice => ({ ...notice, isNew: false, live: false, unread: false })) : viewed.notices),
+  const notices = mergeNotices([...(freshNotices ? viewed.notices.map(notice => ({ ...notice, isNew: false, unread: false })) : viewed.notices),
     ...(freshNotices || [])], undefined, viewed.snapshotComplete !== false);
   const oldOwner = current.resourceOwners?.notices || current.ownerHash;
   next.resourceOwners = { ...next.resourceOwners, ...(oldOwner ? { notices: oldOwner } : {}) };
@@ -1799,7 +1876,7 @@ function boardNavigation(href: string, base: string) {
 }
 
 async function fetchGenre(
-  root: { doc: Document; url: string },
+  root: { doc: Document; url: string; links: ReturnType<typeof boardLinks> },
   genre: string,
   deadline: number,
   knownKeys: Set<string>,
@@ -1880,12 +1957,12 @@ async function fetchGenre(
     visited.add(url);
     const response = await fetchHtml(url);
     const table = findBoardTable(response.doc, false);
-    const rows = table ? [...table.querySelectorAll("tr")].slice(boardHeaderRowIndex(table, false) + 1) : [];
+    const rows = table ? [...table.rows].slice(table.headerIndex + 1) : [];
     const expectedRows = rows.filter(row => row.querySelectorAll("td").length >= 4 && normalize(row.textContent)).length;
     const empty = expectedRows === 0 && isEmptyNoticePage(response.doc);
     const listForm = response.doc.querySelector?.("#keijiReferForm, #keijiDeleteGakuseiForm");
-    if (!table && !(empty && listForm)) throw new Error("掲示一覧を確認できませんでした。");
-    const items = parseNotices(response.doc, response.url);
+    if (!table && !(empty && (listForm || /^掲示はありません[。.]?$/.test(normalize(response.doc.body?.textContent))))) throw new Error("掲示一覧を確認できませんでした。");
+    const items = parseBoardNotices(table, response.url, false);
     const anchors = [...response.doc.querySelectorAll("a")];
     const next = anchors.find(link => normalize(link.textContent) === "次へ >>");
     if (!items.length && (next || table && !empty && rows.some(row => normalize(row.textContent)))) {
@@ -1960,7 +2037,7 @@ async function fetchGenre(
     return page;
   };
   try {
-    const link = [...root.doc.querySelectorAll("a")].find(item => normalize(item.textContent) === genre);
+    const link = root.links.get(genre);
     if (!link) throw new Error(genre + "の掲示リンクを確認できませんでした。");
     const head = await read(boardNavigation(link.getAttribute("href") || "", root.url), 1, resumed);
     if (!complete && cursor && head.next) {
@@ -1991,12 +2068,12 @@ export async function refreshSnapshot(
   requireNoActiveLease(NOTICE_RESOLVE_LEASE_KEY, "掲示を検索中です。完了後に同期してください。");
   const release = acquireLease(SNAPSHOT_LEASE_KEY, SNAPSHOT_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の画面で掲示を同期中です。");
   const storedPrevious = previous;
-  let root: { doc: Document; url: string };
+  let root: { doc: Document; url: string; links: ReturnType<typeof boardLinks> };
   let owner: string | null;
   const deadline = Date.now() + SNAPSHOT_MAX_DURATION_MS;
   try {
-    root = await fetchHtml(BOARD_URL);
-    requireBoardRoot(root.doc);
+    const page = await fetchHtml(BOARD_URL);
+    root = { ...page, ...requireBoardRoot(page.doc) };
     owner = await documentCacheOwner(root.doc);
     previous = visibleKoanData(storedPrevious, owner || storedPrevious.ownerHash);
   } catch (error) {
@@ -2011,6 +2088,7 @@ export async function refreshSnapshot(
   const snapshotGenreSyncAt = { ...(previous.snapshotGenreSyncAt || {}) };
   const snapshotGenreVersions = { ...(previous.snapshotGenreVersions || {}) };
   const confirmed = new Map<string, Set<string>>();
+  const initialKeys = new Set(previous.notices.map(snapshotNoticeKey));
   let collected: Notice[] = [];
   const warnings: string[] = [];
   let snapshot: SnapshotUpdate = {
@@ -2028,7 +2106,7 @@ export async function refreshSnapshot(
     const base = validSaved ? saved : previous;
     const current = visibleKoanData(base, owner || base.ownerHash);
     const retained = [...current.notices, ...collected].filter(notice =>
-      !confirmed.has(notice.genre) || confirmed.get(notice.genre)!.has(snapshotNoticeKey(notice)));
+      !initialKeys.has(snapshotNoticeKey(notice)) || !confirmed.has(notice.genre) || confirmed.get(notice.genre)!.has(snapshotNoticeKey(notice)));
     const completeScan = snapshot.snapshotComplete && GENRES.every(genre =>
       snapshotGenres[genre].state === "ready" && snapshotGenres[genre].coverage === "all");
     snapshot = { ...snapshot, notices: mergeNotices(retained, warnings, Boolean(completeScan), snapshotNoticeKey),
@@ -2087,7 +2165,6 @@ export async function refreshSnapshot(
       }
       failed ||= Boolean(result.failed);
       if (result.stop) break;
-      await pause(BOARD_REQUEST_GAP_MS);
       if (Date.now() >= deadline && index < GENRES.length - 1) {
         complete = false;
         warnings.push("制限時間に達したため次回へ継続します");
@@ -2097,6 +2174,7 @@ export async function refreshSnapshot(
     snapshot = { ...snapshot, snapshotComplete: complete, snapshotState: complete ? "ready" : failed ? "failed" : "partial",
       snapshotUpdatedAt: complete ? new Date().toISOString() : previous.snapshotUpdatedAt,
       snapshotVersion: complete ? NOTICE_SNAPSHOT_VERSION : previous.snapshotVersion };
+    if (complete) warnings.push(...noticeRetentionWarnings(snapshot.notices.length));
     if (!publish()) complete = false;
     if (complete) safeStorageSet(SNAPSHOT_COMPLETED_KEY, String(Date.now()));
     if (failed || snapshot.snapshotState === "failed") recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
@@ -2158,137 +2236,171 @@ export function cleanupNoticeResolveAttempts(now = Date.now()) {
   return keysToRemove.length;
 }
 
-function cacheNoticeUrl(key: string, url: string | null) {
-  const cache = readNoticeUrlCache();
-  const now = Date.now();
-  for (const [cachedKey, entry] of Object.entries(cache)) {
-    const expiresAt = Number(entry?.expiresAt);
-    if (!entry || !Number.isFinite(expiresAt) || expiresAt <= now) delete cache[cachedKey];
+function validatedNoticeUrl(url: unknown) {
+  if (typeof url !== "string" || !url) return null;
+  try {
+    requireKoanUrl(url);
+    return url;
+  } catch {
+    return null;
   }
-  cache[key] = {
-    url,
-    expiresAt: now + (url ? NOTICE_URL_TTL_MS : NOTICE_URL_FAILURE_TTL_MS),
-  };
-  safeStorageSet(NOTICE_URL_CACHE_KEY, JSON.stringify(cache));
+}
+
+function cacheNoticeUrls(target: string, updates: ReadonlyMap<string, string | null>) {
+  const now = Date.now();
+  const protectedEntries = new Map<string, NoticeUrlCacheEntry>();
+  const otherEntries = new Map<string, NoticeUrlCacheEntry>();
+  for (const [key, entry] of Object.entries(readNoticeUrlCache())) {
+    const expiresAt = Number(entry?.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
+    if (entry.url === null) {
+      protectedEntries.set(key, { url: null, expiresAt });
+    } else if (validatedNoticeUrl(entry.url)) {
+      otherEntries.set(key, { url: entry.url, expiresAt });
+    }
+  }
+  const fresh = new Map<string, NoticeUrlCacheEntry>();
+  for (const [key, url] of updates) {
+    if (url !== null && !validatedNoticeUrl(url)) continue;
+    fresh.set(key, { url, expiresAt: now + (url ? NOTICE_URL_TTL_MS : NOTICE_URL_FAILURE_TTL_MS) });
+  }
+  const requested = fresh.get(target);
+  fresh.delete(target);
+  for (const [key, entry] of [...fresh].slice(-NOTICE_URL_CACHE_MAX_SIBLINGS)) {
+    // New evidence can replace a negative entry in its reserved slot.
+    const entries = protectedEntries.has(key) ? protectedEntries : otherEntries;
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+  if (requested) {
+    otherEntries.delete(target);
+    protectedEntries.delete(target);
+    protectedEntries.set(target, requested);
+  }
+  // If negatives alone fill the cache, the requested entry takes the oldest slot.
+  const priority = [...protectedEntries].slice(-NOTICE_URL_CACHE_MAX_ITEMS);
+  const remaining = NOTICE_URL_CACHE_MAX_ITEMS - priority.length;
+  const recent = [...otherEntries].slice(Math.max(0, otherEntries.size - remaining));
+  safeStorageSet(NOTICE_URL_CACHE_KEY, JSON.stringify(Object.fromEntries([...recent, ...priority])));
+}
+
+function collectNoticeUrls(notices: Notice[], urls: Map<string, string | null>) {
+  for (const candidate of notices) {
+    const key = noticeKey(candidate);
+    if (!urls.has(key)) urls.set(key, candidate.href);
+  }
 }
 
 async function findNoticeUrl(
   notice: Notice,
-  snapshotNotices: Notice[],
+  target: string,
 ): Promise<string | null> {
   requireRetryAvailable(NOTICE_RESOLVE_FAILURE_KEY, "掲示の検索");
   requireNoActiveLease(SNAPSHOT_LEASE_KEY, "掲示同期中です。完了後に掲示を開いてください。");
   const release = acquireLease(NOTICE_RESOLVE_LEASE_KEY, NOTICE_RESOLVE_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の掲示を検索中です。");
+  const urls = new Map<string, string | null>();
   try {
     const deadline = Date.now() + NOTICE_RESOLVE_MAX_DURATION_MS;
-    const target = noticeKey(notice);
-    cleanupNoticeResolveAttempts();
     safeStorageSet(`${NOTICE_RESOLVE_ATTEMPT_PREFIX}${target}`, String(Date.now()));
-    const snapshotMatch = snapshotNotices.find(
-      (candidate) => noticeKey(candidate) === target && candidate.live && candidate.href,
-    );
-    if (snapshotMatch) {
-      safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
-      return snapshotMatch.href;
-    }
-
+    const timeout = "掲示の検索は1分で中断しました。掲示板から直接開いてください。";
+    requireTimeBudget(deadline, timeout);
     const root = await fetchHtml(BOARD_URL);
-    const unreadMatch = parseNotices(root.doc, root.url, true).find(
-      (candidate) => noticeKey(candidate) === target,
-    );
-    if (unreadMatch) {
-      safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
-      return unreadMatch.href;
-    }
-
-    const genreLink = [...root.doc.querySelectorAll("a")].find(
-      (item) => normalize(item.textContent) === notice.genre,
-    );
-    if (!genreLink) {
-      safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
-      return null;
-    }
-
-    let page = await fetchHtml(
-      new URL(genreLink.getAttribute("href") || "", root.url).href,
-    );
+    const { links, table } = requireBoardRoot(root.doc);
+    collectNoticeUrls(parseBoardNotices(table, root.url, true), urls);
+    const genreLink = urls.has(target) ? undefined : links.get(notice.genre);
+    let nextUrl = genreLink && boardNavigationUrl(genreLink, root.url);
     const visited = new Set<string>();
-    for (let index = 0; index < MAX_BOARD_PAGES_PER_GENRE; index += 1) {
-      const match = parseNotices(page.doc, page.url).find(
-        (candidate) => noticeKey(candidate) === target,
-      );
-      if (match) {
-        safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
-        return match.href;
-      }
-      const next = [...page.doc.querySelectorAll("a")].find(
-        (item) => normalize(item.textContent) === "次へ >>",
-      );
-      if (!next || index === MAX_BOARD_PAGES_PER_GENRE - 1) break;
-      const nextUrl = new URL(next.getAttribute("href") || "", page.url).href;
+    for (let index = 0; nextUrl && index < MAX_BOARD_PAGES_PER_GENRE; index += 1) {
       if (visited.has(nextUrl)) break;
       visited.add(nextUrl);
       await pause(BOARD_REQUEST_GAP_MS);
-      requireTimeBudget(deadline, "掲示の検索は1分で中断しました。掲示板から直接開いてください。");
-      page = await fetchHtml(nextUrl);
+      requireTimeBudget(deadline, timeout);
+      const page = await fetchHtml(nextUrl);
+      const board = findBoardTable(page.doc, false);
+      if (!board && !isEmptyNoticePage(page.doc)) {
+        throw new Error("掲示一覧を確認できませんでした。");
+      }
+      collectNoticeUrls(parseBoardNotices(board, page.url, false), urls);
+      if (urls.has(target) || index === MAX_BOARD_PAGES_PER_GENRE - 1) break;
+      const next = Array.from(page.doc.querySelectorAll<HTMLAnchorElement>("a")).find(
+        (item) => normalize(item.textContent) === "次へ >>",
+      );
+      nextUrl = next && boardNavigationUrl(next, page.url);
     }
+    const url = urls.get(target) ?? null;
+    urls.set(target, url);
     safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
-    return null;
+    return url;
   } catch (error) {
     recordFailure(NOTICE_RESOLVE_FAILURE_KEY);
     throw error;
   } finally {
+    if (urls.size) cacheNoticeUrls(target, urls);
     release();
+  }
+}
+
+function getLiveNoticeUrl(notice: Notice, snapshotNotices: Notice[], key: string) {
+  const live = notice.live && notice.href ? notice : snapshotNotices.find(candidate =>
+    candidate.live && candidate.href && noticeKey(candidate) === key);
+  return validatedNoticeUrl(live?.href);
+}
+
+function getCachedNoticeUrl(key: string) {
+  const entry = readNoticeUrlCache()[key];
+  if (entry && Number.isFinite(Number(entry.expiresAt)) && entry.expiresAt > Date.now()) {
+    return entry.url === null ? null : validatedNoticeUrl(entry.url) ?? undefined;
   }
 }
 
 /** Already resolved links never wait for authentication, a crawl, or its lease. */
 export function getKnownNoticeUrl(notice: Notice, snapshotNotices: Notice[] = []): string | null {
   const key = noticeKey(notice);
-  const live = notice.live && notice.href ? notice : snapshotNotices.find(candidate =>
-    candidate.live && candidate.href && noticeKey(candidate) === key);
-  const cached = live ? undefined : readNoticeUrlCache()[key];
-  const url = live?.href || (cached && cached.expiresAt > Date.now() ? cached.url : null);
-  if (!url) return null;
-  try { requireKoanUrl(url); return url; }
-  catch { return null; }
+  return getLiveNoticeUrl(notice, snapshotNotices, key) ?? getCachedNoticeUrl(key) ?? null;
+}
+
+/** Build the visible destinations with a single read of the local URL cache. */
+export function getKnownNoticeUrls(notices: Notice[], snapshotNotices = notices) {
+  const urls = new Map<string, string>();
+  if (!notices.length) return urls;
+  const live = new Map<string, string>();
+  for (const notice of snapshotNotices) {
+    if (!notice.live || !notice.href) continue;
+    const key = noticeKey(notice);
+    if (!live.has(key)) live.set(key, notice.href);
+  }
+  const cache = readNoticeUrlCache();
+  const now = Date.now();
+  for (const notice of notices) {
+    const key = noticeKey(notice);
+    const cached = cache[key];
+    const url = validatedNoticeUrl((notice.live && notice.href) || live.get(key))
+      ?? (cached && Number.isFinite(Number(cached.expiresAt)) && cached.expiresAt > now
+        ? validatedNoticeUrl(cached.url) : null);
+    if (url && url !== BOARD_URL) urls.set(key, url);
+  }
+  return urls;
 }
 
 export async function resolveNoticeUrl(
   notice: Notice,
   snapshotNotices: Notice[] = [],
 ): Promise<string | null> {
-  const knownUrl = getKnownNoticeUrl(notice, snapshotNotices);
-  if (knownUrl) return knownUrl;
-  cleanupNoticeResolveAttempts();
   const key = noticeKey(notice);
-  const cached = readNoticeUrlCache()[key];
-  if (cached && cached.expiresAt > Date.now() && cached.url === null) {
-    // A failed lookup is a real, short-lived negative cache entry. Treating it
-    // as a miss makes repeated clicks scan the same board pages indefinitely.
-    return null;
-  }
-  if (cached && cached.expiresAt > Date.now() && typeof cached.url === "string") {
-    try {
-      requireKoanUrl(cached.url);
-      return cached.url;
-    } catch {
-      // Ignore stale or malformed entries written by an older version.
-    }
-  }
+  const liveUrl = getLiveNoticeUrl(notice, snapshotNotices, key);
+  if (liveUrl) return liveUrl;
+  const cachedUrl = getCachedNoticeUrl(key);
+  // An unexpired null entry is a negative hit and avoids a repeat crawl.
+  if (cachedUrl !== undefined) return cachedUrl;
   const existing = noticeResolveRequests.get(key);
   if (existing) return existing;
+  cleanupNoticeResolveAttempts();
   requireCooldown(
     `${NOTICE_RESOLVE_ATTEMPT_PREFIX}${key}`,
     NOTICE_RESOLVE_ATTEMPT_TTL_MS,
     "この掲示を開く操作は10秒後に再試行できます。",
   );
-  const request = findNoticeUrl(notice, snapshotNotices)
-    .then((url) => {
-      if (url) requireKoanUrl(url);
-      cacheNoticeUrl(key, url);
-      return url;
-    });
+  const request = findNoticeUrl(notice, key);
   noticeResolveRequests.set(key, request);
   try {
     return await request;
@@ -2331,8 +2443,7 @@ async function submitFullRangeFlow(url: string, tabId?: number) {
   );
 }
 
-function parseGradeHistory(doc: Document): GradeHistoryItem[] {
-  const table = findTable(doc, ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]);
+function parseGradeHistory(table: Element): GradeHistoryItem[] {
   return directRows(table)
     .map(cells)
     .filter((row) => row.length >= 9)
@@ -2346,8 +2457,7 @@ function parseGradeHistory(doc: Document): GradeHistoryItem[] {
     }));
 }
 
-function parseCreditCourses(doc: Document): CreditCourse[] {
-  const table = findTable(doc, ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]);
+function parseCreditCourses(table: Element): CreditCourse[] {
   return directRows(table)
     .map(cells)
     .filter((row) => row.length >= 11)
@@ -2367,45 +2477,20 @@ function isEarnedCredit(course: CreditCourse) {
   return course.credits > 0 && /^(合|認|認定)$/.test(course.pass);
 }
 
-function parseCreditsTotal(doc: Document) {
-  const heading = [...doc.querySelectorAll("th")].find(
-    (cell) => normalize(cell.textContent) === "修得単位数",
-  );
-  if (!heading) return null;
-  const value = normalize(heading.nextElementSibling?.textContent);
+function parseCreditsTotal(heading: Element | undefined) {
+  const value = normalize(heading?.nextElementSibling?.textContent);
   return value ? parseNumber(value) : null;
 }
 
-function parseTermGpas(doc: Document): TermGpa[] {
-  const table = findTable(doc, ["年度", "学期", "ＧＰＡ", "計算日時"]);
+function parseTermGpas(table: Element | undefined): TermGpa[] {
   return directRows(table)
     .map(cells)
     .filter((row) => row.length >= 3)
     .map((row) => ({ year: row[0], term: row[1], gpa: row[2] }));
 }
 
-function parseCumulativeGpa(doc: Document) {
-  const table = [...doc.querySelectorAll("table")].find((candidate) => {
-    const headers = [...candidate.querySelectorAll("th")].map((cell) =>
-      normalize(cell.textContent),
-    );
-    return headers.includes("ＧＰＡ") && headers.includes("計算日時") && !headers.includes("年度");
-  });
+function parseCumulativeGpa(table: Element | undefined) {
   return table ? cells(directRows(table)[0] || table)[0] || "" : "";
-}
-
-function groupCredits(courses: CreditCourse[]): CreditGroup[] {
-  const groups = new Map<string, CreditCourse[]>();
-  for (const course of courses) {
-    groups.set(course.minorCategory, [...(groups.get(course.minorCategory) || []), course]);
-  }
-  return [...groups.entries()]
-    .map(([name, items]) => ({
-      name,
-      credits: items.reduce((sum, item) => sum + item.credits, 0),
-      courses: items,
-    }))
-    .sort((a, b) => b.credits - a.credits || a.name.localeCompare(b.name, "ja"));
 }
 
 export async function refreshGrades(
@@ -2416,32 +2501,39 @@ export async function refreshGrades(
   const release = acquireLease(GRADES_LEASE_KEY, 90 * 1000, "別の画面で成績を取得中です。");
   safeStorageSet(GRADES_ATTEMPT_KEY, String(Date.now()));
   try {
-  // KOAN stores these old Web Flow screens in a shared session. Keep them sequential.
-  onProgress?.("履修成績を取得中");
-  const gradeHistory = await submitFullRangeFlow(GRADE_HISTORY_URL, tabId);
-  if (!findTable(gradeHistory.doc, ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"])) {
-    throw new Error("履修成績の表を確認できませんでした。以前の成績データを保持します。");
-  }
-  onProgress?.("単位修得状況を取得中");
-  const creditStatus = await submitFullRangeFlow(CREDIT_STATUS_URL, gradeHistory.tabId);
-  if (!findTable(creditStatus.doc, ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"])) {
-    throw new Error("単位修得状況の表を確認できませんでした。以前の成績データを保持します。");
-  }
-  const courses = parseCreditCourses(creditStatus.doc).filter(isEarnedCredit);
-  const gradeOwner = await documentCacheOwner(gradeHistory.doc);
-  const creditOwner = await documentCacheOwner(creditStatus.doc);
-  if (gradeOwner && creditOwner && gradeOwner !== creditOwner) throw new Error("取得中にアカウントが変わったため、以前の成績を保持します。");
-  const next: GradeData = {
-    creditsTotal: parseCreditsTotal(creditStatus.doc),
-    cumulativeGpa: parseCumulativeGpa(creditStatus.doc),
-    termGpas: parseTermGpas(creditStatus.doc),
-    groups: groupCredits(courses),
-    courses,
-    history: parseGradeHistory(gradeHistory.doc),
-    updatedAt: new Date().toISOString(),
-  };
-  return applyCacheOwnership(loadGradesCache<GradeData>() || next, next, gradeOwner || creditOwner,
-    ["grades"], { grades: ["creditsTotal", "cumulativeGpa", "termGpas", "groups", "courses", "history", "updatedAt"] });
+    // KOAN stores these old Web Flow screens in a shared session. Keep them sequential.
+    onProgress?.("履修成績を取得中");
+    const gradeHistory = await submitFullRangeFlow(GRADE_HISTORY_URL, tabId);
+    const historyTable = findTable(indexTables(gradeHistory.doc).tables, ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]);
+    if (!historyTable) {
+      throw new Error("履修成績の表を確認できませんでした。以前の成績データを保持します。");
+    }
+    onProgress?.("単位修得状況を取得中");
+    const creditStatus = await submitFullRangeFlow(CREDIT_STATUS_URL, gradeHistory.tabId);
+    const { tables, creditsTotalHeading } = indexTables(creditStatus.doc);
+    const creditsTable = findTable(tables, ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]);
+    if (!creditsTable) {
+      throw new Error("単位修得状況の表を確認できませんでした。以前の成績データを保持します。");
+    }
+    const termTable = findTable(tables, ["年度", "学期", "ＧＰＡ", "計算日時"]);
+    const cumulativeTable = tables.find(({ headers }) =>
+      headers.has("ＧＰＡ") && headers.has("計算日時") && !headers.has("年度"),
+    )?.table;
+    const courses = parseCreditCourses(creditsTable).filter(isEarnedCredit);
+    const gradeOwner = await documentCacheOwner(gradeHistory.doc);
+    const creditOwner = await documentCacheOwner(creditStatus.doc);
+    if (gradeOwner && creditOwner && gradeOwner !== creditOwner) throw new Error("取得中にアカウントが変わったため、以前の成績を保持します。");
+    const next: GradeData = {
+      creditsTotal: parseCreditsTotal(creditsTotalHeading),
+      cumulativeGpa: parseCumulativeGpa(cumulativeTable),
+      termGpas: parseTermGpas(termTable),
+      groups: groupCredits(courses),
+      courses,
+      history: parseGradeHistory(historyTable),
+      updatedAt: new Date().toISOString(),
+    };
+    return applyCacheOwnership((loadGradesCache() as GradeData | null) || next, next, gradeOwner || creditOwner,
+      ["grades"], { grades: ["creditsTotal", "cumulativeGpa", "termGpas", "groups", "courses", "history", "updatedAt"] });
   } finally {
     release();
   }
