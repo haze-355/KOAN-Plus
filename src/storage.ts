@@ -1,3 +1,4 @@
+import type { FirstSeen } from "./task-list";
 import { compactCleCache, restoreCleAnnouncements } from "./cle-cache";
 import type { CleData } from "./cle";
 import { hydrateGradeGroups, serializeGradeData } from "./grades";
@@ -7,6 +8,7 @@ import type { GradeData } from "./koan";
 // reuse cached records produced by the previous date reconstruction logic.
 export const KOAN_CACHE_KEY = "koan-plus-cache-v3";
 export const GRADES_CACHE_KEY = "koan-plus-grades-v1";
+export const TASK_FIRST_SEEN_KEY = "koan-plus-task-first-seen-v1";
 export const CLE_CACHE_KEY = "koan-plus-cle-v2";
 export const CLE_MATERIALS_CACHE_KEY = "koan-plus-cle-materials-v14";
 export const ONBOARDING_KEY = "koan-plus-onboarding-v1";
@@ -58,6 +60,7 @@ const CACHE_KEYS = [
   KOAN_CACHE_KEY,
   GRADES_CACHE_KEY,
   CLE_CACHE_KEY,
+  TASK_FIRST_SEEN_KEY,
   CLE_MATERIALS_CACHE_KEY,
   ...LEGACY_STORAGE_KEYS,
 ] as const;
@@ -516,4 +519,13 @@ export function loadCleMaterialsCache<T>(): T | null {
 
 export function saveCleMaterialsCache<T>(cache: T): StorageWriteResult {
   return writeJson(CLE_MATERIALS_CACHE_KEY, cache);
+}
+
+export function loadTaskFirstSeen(): FirstSeen | null {
+  const value = readJson<FirstSeen>(TASK_FIRST_SEEN_KEY);
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+export function saveTaskFirstSeen(value: FirstSeen) {
+  return writeJson(TASK_FIRST_SEEN_KEY, value);
 }

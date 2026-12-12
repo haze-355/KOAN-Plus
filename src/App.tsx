@@ -70,6 +70,8 @@ import {
   recordStorageDiagnostic,
   KOAN_CACHE_KEY,
   CLE_CACHE_KEY,
+  loadTaskFirstSeen,
+  saveTaskFirstSeen,
   GRADES_CACHE_KEY,
   loadCache,
   loadCleCache,
@@ -105,7 +107,10 @@ import { needsMessageRecoveryUpgrade } from "./cle";
 import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, homeCommunicationFeed, type CommunicationItem } from "./communications";
-import { selectTasks, taskDeadline, taskStatus, type TaskFilter, type TaskOrder } from "./task-list";
+import {
+  taskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, selectTasks, taskDeadline, taskStatus,
+  type FirstSeen, type TaskFilter, type TaskOrder,
+} from "./task-list";
 import { searchTerms } from "./search";
 import {
   coordinateSync, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
@@ -513,6 +518,16 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const [progress, setProgress] = useState("");
   const [view, setView] = useState<AppView>(initialView);
   const referenceFilters = useRef<ReferenceFilters>({ query: "", genre: "", scope: "all" });
+  const [seen, setSeen] = useState<FirstSeen>({});
+  useEffect(() => {
+    const partial = !cleData.tasksUpdatedAt || Boolean(cleCollectionIssue(cleData, "tasks"));
+    if (partial && !cleData.tasks.length) return;
+    const previous = loadTaskFirstSeen();
+    const current = updateFirstSeen(cleData.tasks, previous, Date.now());
+    const next = partial ? { ...previous, ...current } : current;
+    saveTaskFirstSeen(next);
+    setSeen(next);
+  }, [cleData]);
   const taskFiltersRef = useRef(defaultTaskOptions);
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" && navigator.onLine === false,
@@ -550,6 +565,10 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     setSelectedCourseCode("");
     setView(next);
   }, [view]);
+  const showUndated = useCallback(() => {
+    taskFiltersRef.current = { ...defaultTaskOptions, filter: "undated" };
+    changeView("tasks");
+  }, [changeView]);
   const showNotices = useCallback(() => changeView("reference"), [changeView]);
   const showTasks = useCallback(() => changeView("tasks"), [changeView]);
   const closeAnnouncement = useCallback(() => setSelectedAnnouncement(null), []);
@@ -1372,7 +1391,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     cleData.tasksUpdatedAt ||
     cleData.taskStatusesUpdatedAt,
   );
-  const showCourseContext = view === "dashboard" || view === "courses";
+  const showCourseContext = view === "dashboard" || view === "courses" || view === "tasks";
   const courses = useMemo(() => showCourseContext ? buildCourseSummaries(data, cleData) : [],
     [data, cleData, showCourseContext]);
   const selectedCourse = courses.find((course) => course.code === selectedCourseCode);
@@ -1530,6 +1549,8 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             onRetry={update}
             onShowNotices={showNotices}
             onShowTasks={showTasks}
+            seen={seen}
+            onShowUndated={showUndated}
             data={data}
             onOpenNotice={markNoticeRead}
             onSelectCourse={selectCourse}
@@ -1545,7 +1566,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
           />
         ) : view === "tasks" ? (
           <TasksPage tasks={cleData.tasks} state={tasksState} onRetry={update}
-            filters={taskFiltersRef} />
+            filters={taskFiltersRef} seen={seen} courses={courses}
+            onSelectCourse={(code, trigger) => {
+              changeView("courses");
+              selectCourse(code, trigger);
+            }} />
         ) : view === "reference" ? (
           <ReferenceDesk
             filters={referenceFilters}
@@ -2891,7 +2916,9 @@ const taskDateFormat = new Intl.DateTimeFormat("ja-JP", {
 function TaskDue({ task, now }: { task: CleTask; now: number }) {
   const due = taskDeadline(task);
   if (due === null) return <span className="task-due">{task.dueAt ? "期限不明" : "期限なし"}</span>;
-  const timing = due < now ? "期限超過" : dateKey(new Date(due)) === dateKey(new Date(now)) ? "今日" : "";
+  // Submitted work needs no deadline warning.
+  const timing = taskGroup(task, now) === "done" ? ""
+    : due < now ? "期限超過" : dateKey(new Date(due)) === dateKey(new Date(now)) ? "今日" : "";
   return <time className={`task-due${timing ? " task-due-attention" : ""}`} dateTime={task.dueAt!}>
     {taskDateFormat.format(due)}
     {timing && <small>{timing}</small>}
@@ -3605,7 +3632,7 @@ function CollectionFeedback({ states, onRetry, hasContent = false }: { states: C
   );
 }
 
-function useVisibleClock() {
+function useVisibleClock(seen?: FirstSeen) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     let timer: number | undefined;
@@ -3622,13 +3649,13 @@ function useVisibleClock() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [seen]);
   return now;
 }
 
 const Dashboard = memo(function Dashboard({
   cleData, data, tasksState, surveyState, scheduleState, futureScheduleState, communicationStates, courses,
-  onRetry, onShowNotices, onShowTasks, onOpenNotice, onOpenAnnouncement, onSelectCourse,
+  onRetry, onShowNotices, onShowTasks, onShowUndated, seen, onOpenNotice, onOpenAnnouncement, onSelectCourse,
   selectedCode, detail,
 }: {
   cleData: CleData;
@@ -3642,13 +3669,15 @@ const Dashboard = memo(function Dashboard({
   onRetry: () => void;
   onShowNotices: () => void;
   onShowTasks: () => void;
+  onShowUndated: () => void;
+  seen: FirstSeen;
   onOpenNotice: (notice: Notice) => void;
   onOpenAnnouncement: (ann: CleAnnouncement) => void;
   onSelectCourse: SelectCourse;
   selectedCode?: string;
   detail: ReactNode;
 }) {
-  const now = useVisibleClock();
+  const now = useVisibleClock(seen);
   const today = dateKey(new Date(now));
   const [choice, setChoice] = useState<{ today: string; date: string }>();
   const scheduleTimestamp = Date.parse(data.scheduleUpdatedAt || data.lightUpdatedAt || "");
@@ -3699,8 +3728,10 @@ const Dashboard = memo(function Dashboard({
     () => homeCommunicationFeed(data.notices, cleData.announcements || [], cleData.messages),
     [data.notices, cleData.announcements, cleData.messages],
   );
+  const undated = useMemo(() => cleData.tasks.filter(task => taskGroup(task, now) === "undated"), [cleData.tasks, now]);
+  const fresh = undated.filter(task => isNewUndated(task, seen, now)).length;
   const previewTasks = useMemo(() => selectTasks(cleData.tasks.filter((task) =>
-    task.status !== "提出済み" && task.status !== "採点済み"), { now }).slice(0, 3), [cleData.tasks, now]);
+    taskGroup(task, now) !== "done"), { now }).slice(0, 3), [cleData.tasks, now]);
   const surveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
   return (
     <>
@@ -3758,6 +3789,9 @@ const Dashboard = memo(function Dashboard({
             </div>
             <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!previewTasks.length} />
             {previewTasks.map((task) => <CleTaskRow task={task} now={now} showCourse key={`${task.courseId}:${task.id}`} />)}
+            {undated.length > 0 && <button className="row-action undated-link" type="button" onClick={onShowUndated}>
+              期限なし {undated.length}件{fresh > 0 && `（新着${fresh}）`} ›
+            </button>}
             {!previewTasks.length && collectionReady(tasksState) && <EmptyState icon="check-circle" variant="dashboard"
               title={cleData.tasks.length ? "提出が必要な課題はありません" : "課題はありません"}
               description={cleData.tasks.length ? "提出済み・採点済みの課題は課題一覧で確認できます" : undefined} />}
@@ -3888,21 +3922,35 @@ function SearchField({ label, query, onChange }: {
 const taskOrders: ReadonlyArray<readonly [TaskOrder, string]> = [
   ["priority", "優先順"], ["earliest", "締切の早い順"], ["latest", "締切の遅い順"],
 ];
-const taskFilters: ReadonlyArray<readonly [TaskFilter, string]> = [
-  ["all", "すべて"], ["pending", "未提出"], ["done", "提出済み・採点済み"], ["unknown", "状態不明"],
-];
+const taskLabels = {
+  all: "すべて（未提出）", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", done: "提出済み・採点済み",
+};
 const defaultTaskOptions = { query: "", order: "priority" as TaskOrder, filter: "all" as TaskFilter };
 
-function TasksPage({ tasks, state, onRetry, filters }: {
+function shortDeadline(time: number, now: number) {
+  if (!Number.isFinite(time)) return "";
+  const date = new Date(time);
+  return dateKey(date) === dateKey(new Date(now)) ? "今日" : `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+function TasksPage({ tasks, state, onRetry, filters, seen, courses, onSelectCourse }: {
   tasks: CleTask[]; state: CollectionState; onRetry: () => void;
   filters: { current: typeof defaultTaskOptions };
+  seen: FirstSeen; courses: CourseSummary[]; onSelectCourse: SelectCourse;
 }) {
   const [options, setOptions] = useState(filters.current);
-  const now = useVisibleClock();
+  const now = useVisibleClock(seen);
   const { query, order, filter } = options;
   const filtered = searchTerms(query).length > 0 || filter !== "all";
   const deferredQuery = useDeferredValue(query);
-  const results = useMemo(() => selectTasks(tasks, { query: deferredQuery, order, filter, now }), [tasks, deferredQuery, order, filter, now]);
+  const { summary, courses: items, course, selected, results, sections } = useMemo(() =>
+    taskList(tasks, { query: deferredQuery, order, filter, now, seen }, courseDisplayName),
+    [tasks, deferredQuery, order, filter, now, seen]);
+  const courseId = course && typeof filter === "object" ? filter.courseId : undefined;
+  const detail = courseId && (courses.find(item => item.cleCourse?.courseId === courseId)
+    ?? courses.find(item => item.tasks.some(task => task.courseId === courseId)));
+  const columns = course ? 3 : 4;
+  const known = collectionReady(state) || tasks.length > 0;
   const noMatches = !results.length && filtered && (state.loaded || tasks.length > 0);
   const onOptionsChange = (next: typeof defaultTaskOptions) => {
     filters.current = next;
@@ -3930,46 +3978,80 @@ function TasksPage({ tasks, state, onRetry, filters }: {
               {taskOrders.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
           </label>
-          <label className="toolbar-select">提出状況
-            <select aria-label="提出状況" value={filter}
-              onChange={(event) => onOptionsChange({ ...options, filter: event.target.value as TaskFilter })}>
-              {taskFilters.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </label>
           {(collectionReady(state) || results.length > 0) && <output aria-live="polite">{results.length} 件</output>}
           <button type="button" className="text-action" onClick={reset}>条件をリセット</button>
         </div>
       </div>
-      <div className="task-table-scroll" ref={scroller} tabIndex={0} aria-label="課題一覧の表示領域">
-        <table className="desktop-task-table">
-          <caption className="sr-only">課題一覧</caption>
-          <colgroup><col /><col className="task-course-col" /><col className="task-due-col" />
-            <col className="task-state-col" /></colgroup>
-          <thead><tr><th scope="col">課題名</th><th scope="col">科目</th><th scope="col">締切</th>
-            <th scope="col">提出状況</th></tr></thead>
-          <tbody>
-            {(!collectionReady(state) && !(state.loaded && results.length > 0)) && <tr><td colSpan={4}>
-              <CollectionFeedback states={[state]} onRetry={onRetry} hasContent={!!results.length} />
-            </td></tr>}
-            {results.map((task) => {
-              const href = cleTaskUrl(task);
-              return <tr key={`${task.courseId}:${task.id}`}>
-                <th scope="row"><AuthenticatedLink className="task-title-link" href={href}>
-                  {task.title}<DestinationIcon label="CLEの科目別の成績・課題" />
-                </AuthenticatedLink></th>
-                <td>{courseDisplayName(task.courseName)}</td>
-                <td><TaskDue task={task} now={now} /></td>
-                <td><TaskStatus task={task} /></td>
-              </tr>;
+      <div className="group-panes">
+        <div className="group-list task-sidebar">
+          <section aria-labelledby="task-status-title">
+            <h2 id="task-status-title">状況</h2>
+            {(Object.keys(taskLabels) as (keyof typeof taskLabels)[]).map(key => {
+              const count = key === "all" ? summary.count : summary.groups[key].length;
+              const hint = key === "upcoming" ? shortDeadline(summary.next, now)
+                : key === "overdue" ? shortDeadline(summary.recent, now)
+                : key === "undated" && summary.fresh ? `● 新着${summary.fresh}` : "";
+              return <button key={key} type="button" className="row-action task-option"
+                aria-pressed={!course && selected === key} aria-controls="task-detail" data-empty={!count}
+                onClick={() => onOptionsChange({ ...options, filter: key })}>
+                <strong>{taskLabels[key]}</strong>
+                <small className={key === "undated" ? "fresh" : ""}>{hint}</small>
+                <b>{known ? count : "—"}</b>
+              </button>;
             })}
-          </tbody>
-        </table>
-        {!results.length && (noMatches || collectionReady(state)) && <EmptyState
-          icon={noMatches ? "search" : "check-circle"} headingLevel={2}
-          title={noMatches ? "条件に一致する課題はありません" : "課題はありません"}
-          description={noMatches && !collectionReady(state) ? "取得済みの課題を検索しました。" : undefined}
-          action={noMatches && <button className="desktop-outline-button" type="button" onClick={reset}>条件をリセット</button>}
-        />}
+          </section>
+          <h2 id="task-course-title">授業</h2>
+          <section className="task-courses" aria-labelledby="task-course-title">
+            {items.map(item => <button key={item.courseId} type="button" className="row-action task-option"
+              aria-pressed={courseId === item.courseId} aria-controls="task-detail" data-empty={!item.count}
+              onClick={() => onOptionsChange({ ...options, filter: { courseId: item.courseId } })}>
+              <span className="row-subject"><strong>{item.name}</strong>
+                <small>{item.fresh > 0 && <em aria-label="新着あり">● </em>}
+                  {shortDeadline(item.next, now) || (item.groups.overdue.length ? "超過" : "なし")}</small>
+              </span>
+              <b>{item.count}</b><span aria-hidden="true">›</span>
+            </button>)}
+          </section>
+        </div>
+        <div className="task-detail" id="task-detail">
+          <div className="pane-heading grade-detail-heading">
+            <div><h2>{course?.name ?? taskLabels[selected]}</h2><span>{!known ? "—件" : course ? `未提出 ${course.count}件${course.groups.done.length ? `・提出済み ${course.groups.done.length}件` : ""}` : `${results.length}件`}</span></div>
+            {detail && <button type="button" className="text-action"
+              onClick={event => onSelectCourse(detail.code, event.currentTarget)}>授業詳細を開く ›</button>}
+          </div>
+          <div className="task-table-scroll" ref={scroller} tabIndex={0} aria-label="課題一覧の表示領域">
+            <table className="desktop-task-table">
+              <caption className="sr-only">課題一覧</caption>
+              <colgroup><col />{!course && <col className="task-course-col" />}<col className="task-due-col" />
+                <col className="task-state-col" /></colgroup>
+              <thead><tr><th scope="col">課題名</th>{!course && <th scope="col">科目</th>}<th scope="col">締切</th>
+                <th scope="col">提出状況</th></tr></thead>
+              {(!collectionReady(state) && !(state.loaded && results.length > 0)) && <tbody><tr><td colSpan={columns}>
+                <CollectionFeedback states={[state]} onRetry={onRetry} hasContent={!!results.length} />
+              </td></tr></tbody>}
+              {sections.map(({ group, rows }) => <tbody key={group ?? "flat"}>
+                {group && <tr><th scope="rowgroup" colSpan={columns}>{taskLabels[group]} {rows.length}</th></tr>}
+                {rows.map((task) => {
+                  const href = cleTaskUrl(task);
+                  return <tr key={taskKey(task)} className={taskGroup(task, now) === "overdue" ? "overdue" : ""}>
+                    <th scope="row"><AuthenticatedLink className="task-title-link" href={href}>
+                      {isNewUndated(task, seen, now) && <span className="fresh" aria-label="新着">● </span>}{task.title}<DestinationIcon label="CLEの科目別の成績・課題" />
+                    </AuthenticatedLink></th>
+                    {!course && <td>{courseDisplayName(task.courseName)}</td>}
+                    <td><TaskDue task={task} now={now} /></td>
+                    <td><TaskStatus task={task} /></td>
+                  </tr>;
+                })}
+              </tbody>)}
+            </table>
+            {!results.length && (noMatches || collectionReady(state)) && <EmptyState
+              icon={noMatches ? "search" : "check-circle"} headingLevel={2}
+              title={noMatches ? "条件に一致する課題はありません" : tasks.length ? "提出が必要な課題はありません" : "課題はありません"}
+              description={noMatches && !collectionReady(state) ? "取得済みの課題を検索しました。" : undefined}
+              action={noMatches && <button className="desktop-outline-button" type="button" onClick={reset}>条件をリセット</button>}
+            />}
+          </div>
+        </div>
       </div>
     </section>
   );
@@ -4020,8 +4102,8 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
       </section>
       <PaneTabs prefix="grades" tabs={gradeTabs} selected={tab} onSelect={setTab} label="成績の表示" />
       <div role="tabpanel" id="grades-panel-categories" aria-labelledby="grades-tab-categories"
-        tabIndex={0} hidden={tab !== "categories"} className="grade-categories">
-        <section className="grade-group-list" aria-labelledby="grade-group-title">
+        tabIndex={0} hidden={tab !== "categories"} className="grade-categories group-panes">
+        <section className="grade-group-list group-list" aria-labelledby="grade-group-title">
           <h2 id="grade-group-title">科目小区分</h2>
           {!data.groups.length && <EmptyState icon="graduation-cap" title="表示できる科目区分はありません" variant="subtle" />}
           {data.groups.map((item) => (
