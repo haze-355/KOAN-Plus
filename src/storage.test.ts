@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  TASK_FIRST_SEEN_KEY,
+  loadTaskFirstSeen,
+  saveTaskFirstSeen,
   CLE_CACHE_KEY,
   CLE_MATERIALS_CACHE_KEY,
   GRADES_CACHE_KEY,
@@ -150,9 +153,19 @@ describe("safe cache persistence", () => {
 });
 
 describe("cache maintenance", () => {
+  it("keeps the new task baseline local to its owner", () => {
+    stubLocalStorage();
+    const tasks = { "course:task": 123 };
+    saveTaskFirstSeen(tasks, "owner-a");
+    expect(loadTaskFirstSeen("owner-a")).toEqual(tasks);
+    expect(loadTaskFirstSeen("owner-b")).toBeNull();
+    expect(loadTaskFirstSeen()).toBeNull();
+  });
+
   it("lists and clears legacy and dynamic notice-attempt keys", () => {
     const fake = stubLocalStorage({
       [KOAN_CACHE_KEY]: "{}",
+      [TASK_FIRST_SEEN_KEY]: "{}",
       "koan-plus-cache-v2": "{}",
       "koan-plus-notice-resolve-attempt-v1:/notice?id=1": "1",
       [THEME_KEY]: "dark",
@@ -172,6 +185,7 @@ describe("cache maintenance", () => {
 
     expect(result.ok).toBe(true);
     expect(fake.values.has(KOAN_CACHE_KEY)).toBe(false);
+    expect(fake.values.has(TASK_FIRST_SEEN_KEY)).toBe(false);
     expect(fake.values.has("koan-plus-cache-v2")).toBe(false);
     expect(fake.values.has("koan-plus-notice-resolve-attempt-v1:/notice?id=1")).toBe(false);
     expect(fake.values.get(THEME_KEY)).toBe("dark");
@@ -203,6 +217,7 @@ describe("cache maintenance", () => {
   it("exports current JSON caches without exporting preferences", () => {
     stubLocalStorage({
       [KOAN_CACHE_KEY]: JSON.stringify({ notices: [] }),
+      [TASK_FIRST_SEEN_KEY]: JSON.stringify({ ownerHash: "owner-a", tasks: { "course:task": null } }),
       [THEME_KEY]: "dark",
     });
 
@@ -214,6 +229,7 @@ describe("cache maintenance", () => {
         entries: Record<string, unknown>;
       };
       expect(payload.entries[KOAN_CACHE_KEY]).toEqual({ notices: [] });
+      expect(payload.entries[TASK_FIRST_SEEN_KEY]).toEqual({ tasks: { "course:task": null } });
       expect(payload.entries[THEME_KEY]).toBeUndefined();
       expect(result.bytes).toBeGreaterThan(0);
     }

@@ -3,7 +3,7 @@ import { demoNow, fixture as demo } from "../scripts/store-demo/fixture.mjs";
 import { BOARD_URL, noticeKey } from "../src/koan";
 import type { CleTask } from "../src/cle";
 import {
-  CLE_CACHE_KEY, CLE_MATERIALS_CACHE_KEY, GRADES_CACHE_KEY, KOAN_CACHE_KEY, PRIVACY_VERSION, TERMS_VERSION,
+  TASK_FIRST_SEEN_KEY, CLE_CACHE_KEY, CLE_MATERIALS_CACHE_KEY, GRADES_CACHE_KEY, KOAN_CACHE_KEY, PRIVACY_VERSION, TERMS_VERSION,
 } from "../src/storage";
 
 const intensive = "フィールド調査実習";
@@ -166,13 +166,13 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await taskSearch.fill("非該当");
     await expect(page.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
     await taskSearch.fill("データサイエンス 可視化");
-    await page.getByLabel("提出状況", { exact: true }).selectOption("unknown");
+    await page.getByRole("button", { name: /^期限切れ/ }).click();
     const unknown = page.getByRole("row", { name: /期限を過ぎた可視化レポート/ });
     await expect(unknown).toContainText("期限超過");
     await expect(unknown).toContainText("状態不明");
-    await expect(page.getByRole("row", { name: /可視化の演習ノート/ })).toHaveCount(0);
+    await expect(page.getByRole("row", { name: /可視化の演習ノート/ })).toHaveCount(1);
     await shot("04-tasks-filtered");
-    await page.getByLabel("提出状況", { exact: true }).selectOption("pending");
+    await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
     const titleRows = page.locator(".desktop-task-table tbody th");
     await page.getByLabel("並べ替え", { exact: true }).selectOption("earliest");
     await expect(titleRows.first()).toContainText("可視化の演習ノート");
@@ -180,9 +180,9 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await expect(titleRows.first()).toContainText("第2回レポート");
     await page.getByRole("button", { name: "検索語を消去" }).click();
     await expect(taskSearch).toBeFocused();
-    await expect(page.getByLabel("提出状況", { exact: true })).toHaveValue("pending");
+    await expect(page.getByRole("button", { name: /^すべて（未提出）/ })).toHaveAttribute("aria-pressed", "true");
     await page.getByRole("button", { name: "条件をリセット" }).click();
-    await expect(page.getByLabel("提出状況", { exact: true })).toHaveValue("all");
+    await expect(page.getByRole("button", { name: /^すべて（未提出）/ })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByLabel("並べ替え", { exact: true })).toHaveValue("priority");
     await expect(page.getByRole("row", { name: /締切を確認できない課題/ })).toContainText("期限不明");
 
@@ -400,7 +400,7 @@ test("both search tabs normalize width and retain independent filters when switc
   const taskSearch = page.getByRole("textbox", { name: /課題名・科目名/ });
   await taskSearch.fill("第２回　ﾃﾞｰﾀｻｲｴﾝｽ");
   await page.getByRole("combobox", { name: "並べ替え" }).selectOption("latest");
-  await page.getByRole("combobox", { name: "提出状況" }).selectOption("pending");
+  await page.getByRole("button", { name: /^期限前/ }).click();
   await expect(page.getByRole("link", { name: /第2回レポート/ })).toBeVisible();
   await nav(page, "掲示").click();
   const noticeSearch = page.getByRole("textbox", { name: "掲示を検索" });
@@ -411,7 +411,7 @@ test("both search tabs normalize width and retain independent filters when switc
   await nav(page, "課題").click();
   await expect(taskSearch).toHaveValue("第２回　ﾃﾞｰﾀｻｲｴﾝｽ");
   await expect(page.getByRole("combobox", { name: "並べ替え" })).toHaveValue("latest");
-  await expect(page.getByRole("combobox", { name: "提出状況" })).toHaveValue("pending");
+  await expect(page.getByRole("button", { name: /^期限前/ })).toHaveAttribute("aria-pressed", "true");
   await nav(page, "掲示").click();
   await expect(noticeSearch).toHaveValue("テスト　abc");
   await expect(page.locator(".notice-filter summary")).toContainText("1件適用中");
@@ -543,7 +543,7 @@ test("a narrow desktop keeps search, notice filters and GPA empty state reachabl
   await search.fill("線形代数");
   await search.press("Escape");
   await expect(search).toHaveValue("");
-  await expect(page.getByRole("combobox", { name: "提出状況" })).toBeInViewport();
+  await expect(page.getByRole("button", { name: /^期限前/ })).toBeInViewport();
   await nav(page, "掲示").click();
   await page.locator(".notice-filter summary").press("Enter");
   await expect(page.getByRole("combobox", { name: "ジャンル" })).toBeInViewport();
@@ -636,3 +636,62 @@ for (const [time, period, expected] of [
     await expect(page.locator(".home-week [aria-pressed=true]")).toHaveAccessibleName(new RegExp(expected));
   });
 }
+
+test("task panes follow search, switch exclusively and open the matching course", async ({ page }, testInfo) => {
+  await seed(page);
+  await nav(page, "課題").click();
+  const sidebar = page.locator(".task-sidebar");
+  const course = sidebar.getByRole("button", { name: /データサイエンス入門/ });
+  const headers = page.locator('th[scope="rowgroup"]');
+  await expect(headers).toHaveText(["期限前 12", "期限切れ 2", "期限なし 2"]);
+  await page.locator(".task-table-scroll").evaluate(el => el.scrollTop = 300);
+  await course.click();
+  await expect(page.locator(".task-table-scroll")).toHaveJSProperty("scrollTop", 0);
+  await expect(sidebar.locator('[aria-pressed="true"]')).toHaveCount(1);
+  await expect(page.getByRole("columnheader", { name: "科目" })).toHaveCount(0);
+  await expect(headers.last()).toHaveText("提出済み・採点済み 1");
+  const graded = page.getByRole("row", { name: /第1回レポート：身近なデータを探す/ });
+  await expect(graded.locator(".task-due")).toHaveText("10/2 23:59");
+  await expect(graded.locator(".task-due")).not.toHaveClass(/task-due-attention/);
+  await expect(graded.locator(".task-due")).not.toContainText("期限超過");
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("course.png") });
+  await page.getByLabel("並べ替え", { exact: true }).selectOption("latest");
+  await expect(headers).toHaveCount(0);
+  await page.getByRole("textbox", { name: /課題名・科目名/ }).fill("可視化の演習ノート");
+  await expect(course).toContainText("超過1");
+  await expect(sidebar.getByRole("button", { name: /^期限前/ })).toHaveText("期限前0");
+  await sidebar.getByRole("button", { name: /^期限前/ }).click();
+  await expect(page.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
+  await course.click();
+  await page.getByRole("button", { name: /授業詳細を開く/ }).click();
+  await expect(nav(page, "授業")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("heading", { name: "データサイエンス入門" })).toBeVisible();
+});
+
+test("home opens new undated tasks and narrow panes retain their own scroll", async ({ page }, testInfo) => {
+  await seed(page);
+  await expect(page.locator(".undated-link")).toHaveText("期限なし 2件 ›");
+  await page.evaluate(([key, seen]) => {
+    const next = JSON.parse(localStorage.getItem(key)!);
+    next.tasks.push({ ...next.tasks.find((t: CleTask) => t.id === "undated"), id: "fresh", title: "新規の演習" });
+    localStorage.setItem(key, JSON.stringify(next));
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+    if (!localStorage.getItem(seen)) throw new Error("missing baseline");
+  }, [CLE_CACHE_KEY, TASK_FIRST_SEEN_KEY]);
+  await page.getByRole("button", { name: "期限なし 3件（新着1） ›" }).click();
+  await expect(page.getByRole("button", { name: /^期限なし/, pressed: true })).toContainText("新着1");
+  await expect(page.locator(".task-title-link .fresh")).toHaveCount(1);
+  await expect(page.locator('th[scope="rowgroup"]')).toHaveCount(0);
+  await page.setViewportSize({ width: 520, height: 760 });
+  const status = page.locator("#task-status-title");
+  const top = (await status.boundingBox())!.y;
+  await page.locator(".task-courses").evaluate(el => el.scrollTop = 100);
+  await expect(page.locator(".task-courses")).toHaveJSProperty("scrollTop", 100);
+  expect((await status.boundingBox())!.y).toBe(top);
+  await page.locator(".task-courses").evaluate(el => el.scrollTop = 0);
+  await expect(page.getByRole("columnheader", { name: "提出状況" })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(520);
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-light.png") });
+  await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-dark.png") });
+});
