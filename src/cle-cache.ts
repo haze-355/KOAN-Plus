@@ -1,7 +1,9 @@
 import type { CleAnnouncement, CleData } from "./cle";
 
+const jaCollator = new Intl.Collator("ja");
+
 export function sortedAnnouncements(announcements: CleAnnouncement[]) {
-  return announcements.sort((left, right) => right.created.localeCompare(left.created));
+  return announcements.sort((left, right) => jaCollator.compare(right.created, left.created));
 }
 
 export function restoreCleAnnouncements(data: CleData): CleData {

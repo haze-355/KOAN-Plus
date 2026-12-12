@@ -88,6 +88,7 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   };
   restart();
   return {
+    get context() { return context; },
     tabs, stored, create, update, remove, fetch, query, restart, storage,
     checkLogin: (options) => context.authResponse({ type: "auth-check-login", ...options }, {
       id: "synthetic", url: "chrome-extension://synthetic/index.html",
@@ -106,6 +107,19 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     expire(service) { ready[service] = false; },
   };
 }
+
+it("passes only the sender after MFA so neither forced CLE login nor a required KOAN tab is requested", async () => {
+  const { context } = harness();
+  context.decryptCredentials = async () => ({ id: "synthetic", password: "fixture" });
+  context.authGeneration = async () => "synthetic-generation";
+  context.probeKoanLogin = async () => ({ ok: false });
+  context.findReadyCleTab = async () => null;
+  context.ensureKoanLogin = vi.fn();
+  context.ensureCleLogin = vi.fn();
+  await context.reconnectAfterMfa({ ...record, mfaEnabled: true }, sender);
+  expect(context.ensureCleLogin.mock.calls).toEqual([[sender]]);
+  expect(context.ensureKoanLogin.mock.calls).toEqual([[sender]]);
+});
 
 it("checks grades in a ready KOAN tab without probing CLE or returning portal HTML", async () => {
   const h = harness();
@@ -263,4 +277,59 @@ it("cleans up matching persisted tab ownership after restart and avoids writes o
   expect(h.stored["authLoginTab:cle"]).toBeUndefined();
   expect(h.stored.authAutoCollectTabIds).toEqual([2]);
   expect(h.stored["authMfaAutoFlow:1"].status).toBe("cancelled");
+});
+
+describe("grade tab cleanup", () => {
+  const release = (h, id = 1000) => h.context.authResponse(
+    { type: "auth-release-grade-tabs" },
+    { id: "synthetic", url: "chrome-extension://synthetic/index.html", tab: { id } },
+  );
+
+  it("closes a shared temporary portal only after both dashboards finish, even after restart", async () => {
+    const h = harness();
+    h.finish("koan");
+    await h.login("koan", { requireTab: true });
+    h.finish("koan");
+    await h.context.ensureKoanLogin({ tab: { id: 1001 } }, true);
+    h.restart();
+    await release(h);
+    expect(h.remove).not.toHaveBeenCalled();
+    await release(h, 1001);
+    expect(h.remove).toHaveBeenCalledWith(1);
+    expect(h.tabs.size).toBe(0);
+  });
+
+  it("releases the login portal if the dashboard closes during sync", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const login = h.login("koan", { requireTab: true });
+    await vi.advanceTimersByTimeAsync(0);
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await login).toMatchObject({ tabId: 1 });
+    await h.remove(1000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.remove).toHaveBeenCalledWith(1);
+  });
+
+  it("keeps a pre-existing portal", async () => {
+    const h = harness();
+    h.tabs.set(5, { id: 5, service: "koan", status: "complete", active: false });
+    h.finish("koan");
+    await h.login("koan", { requireTab: true });
+    await release(h);
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([{ active: true }, { pinned: true }, { url: origins.koan + "/other" }])(
+    "keeps a temporary tab taken over by the user %o", async changes => {
+      const h = harness();
+      h.finish("koan");
+      await h.login("koan", { requireTab: true });
+      h.finish("koan");
+      Object.assign(h.tabs.get(1), changes);
+      await release(h);
+      expect(h.remove).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -6,6 +6,7 @@ export type AuthSettings = {
   autoSubmit: boolean;
   mfaEnabled: boolean;
   idHint: string;
+  editGeneration?: string;
 };
 
 type DataCollectionPermissions = {
@@ -92,12 +93,18 @@ async function sendAuthMessage(message: unknown): Promise<AuthResponse> {
   return response;
 }
 
+export function readCredentialEdit() {
+  return sendAuthMessage({ type: "auth-settings", edit: true });
+}
+
 export function loadAuthSettings() {
   return sendAuthMessage({ type: "auth-settings" });
 }
 
 export function saveAuthSettings(values: {
   createOnly?: boolean;
+  editGeneration?: string;
+  mfaOnly?: boolean;
   enabled: boolean;
   id: string;
   password: string;
@@ -116,6 +123,10 @@ export function deleteMfaSettings() {
   return sendAuthMessage({ type: "auth-delete-mfa" });
 }
 
+export function releaseGradeTabs() {
+  return sendAuthMessage({ type: "auth-release-grade-tabs" });
+}
+
 export function ensureKoanLogin(options?: { requireTab?: boolean; includePortalHtml?: boolean }) {
   return sendAuthMessage({
     type: "auth-ensure-koan",
@@ -124,8 +135,15 @@ export function ensureKoanLogin(options?: { requireTab?: boolean; includePortalH
   });
 }
 
+let pendingCleLogin: Promise<AuthResponse> | undefined;
+
 export function ensureCleLogin() {
-  return sendAuthMessage({ type: "auth-ensure-cle" });
+  if (!pendingCleLogin) {
+    pendingCleLogin = sendAuthMessage({ type: "auth-ensure-cle" }).finally(() => {
+      pendingCleLogin = undefined;
+    });
+  }
+  return pendingCleLogin;
 }
 
 export function reconnectAfterMfa() {
@@ -144,6 +162,21 @@ export function academicLinkUrl(rawUrl: string): string | null {
         url.origin === "https://www.cle.osaka-u.ac.jp") return url.href;
   } catch { /* An invalid destination is not navigable. */ }
   return null;
+}
+
+// Only hint the origin. Fetching a destination could mark a message as read.
+export function prepareAcademicConnection(rawUrl: string) {
+  if (!["chrome-extension:", "moz-extension:"].includes(location.protocol)) return;
+  const href = academicLinkUrl(rawUrl);
+  if (!href) return;
+  const origin = new URL(href).origin;
+  if (document.head.querySelector(`link[rel="preconnect"][href="${origin}"]`)) return;
+  const hint = document.createElement("link");
+  hint.rel = "preconnect";
+  hint.setAttribute("href", origin);
+  document.head.append(hint);
+  // Allow a fresh hint after the browser's idle connection may have expired.
+  window.setTimeout(() => hint.remove(), 30_000);
 }
 
 export function openAuthenticatedUrl(url: string) {
@@ -212,4 +245,13 @@ export async function checkLoginStatus(options?: {
     ...(cleTabId === undefined ? {} : { cleTabId }),
     ...(koanTabId === undefined ? {} : { koanTabId }),
   };
+}
+
+export async function checkTransferAccount(account: string) {
+  const response = await sendAuthMessage({ type: "auth-check-transfer", account });
+  if (!("matches" in response) || response.matches !== true) throw new Error("個人IDを確認できませんでした。");
+}
+
+export function importTransfer(account: string, secret: string) {
+  return sendAuthMessage({ type: "auth-import-transfer", account, secret, consent: true });
 }

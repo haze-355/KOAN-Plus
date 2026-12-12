@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { communicationItems, homeCommunicationFeed } from "./communications";
+import { communicationItems, courseNoticeTargets, homeCommunicationFeed } from "./communications";
 import type { Notice } from "./koan";
 
 const notice: Notice = { title: "授業の連絡", href: "https://koan.osaka-u.ac.jp/notice?keijino=1", genre: "授業", priority: "", unread: false,
@@ -96,4 +96,37 @@ it("keeps unread KOAN notices first on the same day and messages in source order
   expect(items.flatMap((item) => item.kind === "notice" ? [item.notice.title] : []))
     .toEqual(["最初の未読", "次の未読", "既読"]);
   expect(items.flatMap((item) => item.kind === "message" ? [item.key] : [])).toEqual(["message:one", "message:two"]);
+});
+
+const monday = { koan: { title: "合成演習Ａ", day: "月", period: "2" } };
+const friday = { koan: { title: "合成演習Ａ", day: "", period: "月1,金2" } };
+const other = { koan: { title: "合成演習Ａ応用", day: "金", period: "2" } };
+const courseNotice = { ...notice, title: "演習", course: "合成演習A" };
+
+it("matches the normalized course column exactly even for a short shared title", () => {
+  expect(courseNoticeTargets(courseNotice, () => [monday, other])).toEqual([monday]);
+});
+
+it("requires a unique weekday and period match for duplicate names", () => {
+  const find = () => [monday, friday, other];
+  expect(courseNoticeTargets({ ...courseNotice, slot: "月曜日 第２時限" }, find)).toEqual([monday]);
+  expect(courseNoticeTargets({ ...courseNotice, slot: "金2" }, find)).toEqual([friday]);
+  expect(courseNoticeTargets({ ...courseNotice, slot: "水2" }, find)).toEqual([]);
+  expect(courseNoticeTargets(courseNotice, find)).toEqual([]);
+});
+
+it("keeps unmatched course notices in contacts without falling back to their title", () => {
+  const unmatched = { ...courseNotice, title: other.koan.title };
+  expect(courseNoticeTargets(unmatched, () => [other])).toEqual([]);
+  const board = { ...notice, genre: "全学" };
+  const { items } = homeCommunicationFeed([board, unmatched], [], [], new Set());
+  expect(items).toMatchObject([{ kind: "notice", notice: unmatched, unmatchedCourse: true }]);
+  const matched = homeCommunicationFeed([unmatched], [], [], new Set([unmatched]));
+  expect(matched.items[0]).not.toHaveProperty("unmatchedCourse");
+});
+
+it("uses the legacy title matcher for snapshots without course columns", () => {
+  const legacy = { ...notice, title: "合成演習Ａの休講" };
+  expect(courseNoticeTargets(legacy, value => value === legacy.title ? [monday, friday] : []))
+    .toEqual([monday, friday]);
 });

@@ -135,7 +135,36 @@
     });
   };
 
-  const pageFailure = globalThis.KoanPlusResponsePolicy?.pageFailure(document.documentElement?.outerHTML || "", location.href);
+  // Avoid serializing the CLE application shell. Keep the full policy as
+  // the final classifier for login forms, error pages and ambiguous markup.
+  const needsInspection = () => {
+    if (location.origin !== CLE_ORIGIN || !document.body || /login|error|maintenance/i.test(location.pathname)) return true;
+    if (document.querySelector('#loginsaml, input[type="password"], #password, input[name="password"], ' +
+      '#USER_PASSWORD, input[name="USER_PASSWORD"], #OTP_CODE, input[name="OTP_CODE"], ' +
+      '#totp-verification-input, input[name="totp-verification-input"], #secondaryAuthToken, input[name="secondaryAuthToken"]')) return true;
+    const candidate = /メンテナンス|システム保守|アクセス|閲覧権限|service|maintenance|denied|forbidden|認証|パスワード|invalid|locked|ロック/i;
+    if (candidate.test(document.title?.normalize("NFKC")) || document.querySelector('[role="alert"], .error, #error')) return true;
+    if (!document.createTreeWalker) return true;
+    for (const heading of document.querySelectorAll("h1, h2")) {
+      if (candidate.test(heading.textContent.normalize("NFKC"))) return true;
+    }
+    // For long documents the policy uses only headings. Count a bounded
+    // sample of non-whitespace text, excluding inert scripts and templates.
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let length = 0, sample = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.parentElement?.closest("script, style, template")) continue;
+      const text = node.data.slice(0, 2400).replace(/\s+/g, " ").trim();
+      length += text.length;
+      if (length >= 1200) return false;
+      if (node.data.length > 2400) return true; // Whitespace hid the rest of the sample.
+      if (text) sample += " " + text;
+    }
+    return candidate.test(sample.normalize("NFKC"));
+  };
+  const pageFailure = globalThis.KoanPlusResponsePolicy && needsInspection()
+    ? globalThis.KoanPlusResponsePolicy.pageFailure(document.documentElement?.outerHTML || "", location.href)
+    : null;
   if (pageFailure && pageFailure.kind !== "authentication") {
     chrome.runtime.sendMessage({ type: "auth-report-failure", kind: pageFailure.kind }).catch(() => {});
     return;

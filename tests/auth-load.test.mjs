@@ -27,7 +27,7 @@ function tabEvent() {
   };
 }
 
-function harness({ fetch = vi.fn(), executeScript = vi.fn() } = {}) {
+function harness({ fetch = vi.fn(), executeScript = vi.fn(), background = source } = {}) {
   const tabs = new Map();
   const onUpdated = tabEvent();
   const onRemoved = tabEvent();
@@ -56,7 +56,7 @@ function harness({ fetch = vi.fn(), executeScript = vi.fn() } = {}) {
   context.chrome.storage ??= {};
   context.chrome.storage.local ??= policyArea();
   vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
-  vm.runInContext(source, context);
+  vm.runInContext(background, context);
   const readRecord = vi.fn(async () => null);
   context.readAuthRecord = readRecord;
   return {
@@ -155,6 +155,17 @@ describe("authentication request sharing without a result cache", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("resolves the CLE readiness probe against the service even with a cross-origin document base", async () => {
+    const executeScript = vi.fn(async ({ args: [url] }) => {
+      const target = new URL(url, "https://synthetic-assets.invalid/ultra/");
+      expect(target.origin).toBe("https://www.cle.osaka-u.ac.jp");
+      expect(target.pathname).toBe("/learn/api/v1/messages/summary");
+      return [{ result: { ok: true, contentType: "application/json", text: '{"results":[]}' } }];
+    });
+    expect(await harness({ executeScript }).context.cleApiReady(3)).toBe(true);
+    expect(executeScript).toHaveBeenCalledOnce();
+  });
+
   it("shares CLE checks per tab and rechecks each completed or failed request", async () => {
     const pending = new Map();
     const executeScript = vi.fn(({ target }) => {
@@ -222,7 +233,7 @@ describe("event-driven login and lazy auth reads", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("tries usable CLE tabs one at a time in access order and stops at the first ready tab", async () => {
+  it("probes usable CLE tabs concurrently and returns before a slow tab finishes", async () => {
     vi.useFakeTimers();
     const request = deferred();
     const executeScript = vi.fn().mockReturnValueOnce(request.promise)
@@ -237,10 +248,11 @@ describe("event-driven login and lazy auth reads", () => {
 
     const result = context.ensureCleLogin(sender);
     await vi.advanceTimersByTimeAsync(0);
-    expect(executeScript.mock.calls.map(([details]) => details.target.tabId)).toEqual([4]);
-    request.resolve([{ result: { ok: false, status: 401, contentType: "text/html" } }]);
+    expect(executeScript.mock.calls.map(([details]) => details.target.tabId)).toEqual([4, 5, 3]);
     expect(await result).toMatchObject({ loginStarted: false, tabId: 5 });
-    expect(executeScript.mock.calls.map(([details]) => details.target.tabId)).toEqual([4, 5]);
+    request.resolve([{ result: { ok: false, status: 401, contentType: "text/html" } }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
     expect(readRecord).not.toHaveBeenCalled();
   });
 
@@ -263,4 +275,56 @@ describe("event-driven login and lazy auth reads", () => {
     expect(executeScript).toHaveBeenCalledTimes(1);
     expect(readRecord).not.toHaveBeenCalled();
   });
+});
+
+it("preserves CLE readiness decisions with a courseId-only projection", async () => {
+  const bodies = [
+    ['{"results":[]}', true],
+    ['{"results":[{"courseId":"synthetic","unused":"fixture"}]}', true],
+    ['{"results":null}', "structure"],
+    ['{}', "structure"],
+    ['{', "structure"],
+  ];
+  const statuses = [[200, true], [401, false], [403, "permission"], [404, "unavailable"],
+    [429, "limited"], [500, "network"], [503, "maintenance"]];
+  let cases = 0;
+  for (const [status, decision] of statuses) {
+    for (const [body, shape] of bodies) {
+      for (const contentType of ["application/json", "text/html"]) {
+        for (const retryAfter of ["", "60"]) {
+          const executeScript = vi.fn(async ({ args: [url, origin], func }) => {
+            const parsed = new URL(url);
+            const params = Object.fromEntries(parsed.searchParams);
+            const projected = params.fields === "courseId";
+            const execute = vm.runInNewContext('(' + func.toString() + ')', {
+              location: { origin }, AbortController, setTimeout, clearTimeout,
+              fetch: async () => ({
+                ok: status === 200, status, url,
+                headers: { get: key => key === "content-type" ? contentType : retryAfter },
+                text: async () => projected ? body.replace(',"unused":"fixture"', '') : body,
+              }),
+            });
+            return [{ result: await execute(url, origin) }];
+          });
+          const original = source.replace("&fields=courseId`;", "`;");
+          const control = harness({ executeScript, background: original });
+          const baseline = await control.context.cleApiReady(1).catch(error => error.kind);
+          expect(executeScript).toHaveBeenCalledOnce();
+          expect(new URL(executeScript.mock.calls[0][0].args[0]).search).toBe("?offset=0&limit=1");
+          executeScript.mockClear();
+          const { context } = harness({ executeScript });
+          const outcome = await context.cleApiReady(1).catch(error => error.kind);
+          const expected = status !== 200 ? decision : retryAfter ? "limited" :
+            contentType === "application/json" ? shape : "structure";
+          expect(baseline).toBe(expected);
+          expect(outcome).toBe(baseline);
+          expect(executeScript).toHaveBeenCalledOnce();
+          const url = new URL(executeScript.mock.calls[0][0].args[0]);
+          expect([...url.searchParams]).toEqual([["offset", "0"], ["limit", "1"], ["fields", "courseId"]]);
+          cases++;
+        }
+      }
+    }
+  }
+  expect(cases).toBe(140);
 });

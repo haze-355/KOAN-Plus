@@ -1,0 +1,5 @@
+[data-koan-plus-language] [data-koan-plus-language-part="omit"],
+[data-koan-plus-language="ja"] [data-koan-plus-language-part="en"],
+[data-koan-plus-language="en"] [data-koan-plus-language-part="ja"] {
+  display: none !important;
+}

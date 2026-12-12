@@ -33,6 +33,8 @@
     return kind ? failure(kind, status, wait) : null;
   }
   function pageFailure(html, url = "") {
+    // Preserve authentication redirects even when their body is JSON.
+    if (/^\s*[\[{]/.test(html) && (!url || /^https:\/\/(?:www\.cle|koan)\.osaka-u\.ac\.jp\//.test(url))) return null;
     let authOrigin = false;
     try { authOrigin = ["https://ou-idp.auth.osaka-u.ac.jp", "https://auth-mfa.auth.osaka-u.ac.jp"].includes(new URL(url).origin); } catch { /* Missing response URLs provide no authentication evidence. */ }
     if (!/^\s*</.test(html)) return authOrigin ? failure("authentication") : null;
@@ -58,6 +60,12 @@
     const waitKey = "koan-plus-server-waits-v1", submissionKey = "koan-plus-auth-send-wait-v1";
     const totpKey = "koan-plus-totp-windows-v1";
     let tail = Promise.resolve(), failedWrite = false;
+    let waits, revision = 0, pendingWaitWrites = 0;
+    globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+      if (area !== "local" || !(waitKey in changes)) return;
+      revision++;
+      waits = undefined;
+    });
     const run = work => {
       const next = tail.then(work);
       tail = next.catch(() => {});
@@ -93,8 +101,20 @@
       if (earliest < start + 4000) return start + 4000;
       return earliest >= start + 26_000 ? start + 34_000 : earliest;
     };
+    const readWaits = async () => {
+      if (failedWrite) throw failure("storage");
+      while (waits === undefined) {
+        const before = revision;
+        const saved = await load(waitKey);
+        // An onChanged notification may have overtaken the async read.
+        if (before === revision) waits = saved || { koan: 0, cle: 0 };
+      }
+      return waits;
+    };
+    const idle = service => !failedWrite && !pendingWaitWrites && waits !== undefined
+      && deadline(waits[service]) <= Date.now();
     const serverDeadline = async () => {
-      const saved = await load(waitKey);
+      const saved = await readWaits();
       return Math.max(deadline(saved?.koan), deadline(saved?.cle));
     };
     const matchingAttempt = (windows, generation, tabId, document, id) => {
@@ -166,17 +186,28 @@
         await save(totpKey, windows);
       }),
       pending: () => run(() => load(submissionKey)),
-      check: service => run(async () => {
-        const saved = await load(waitKey), until = deadline(saved?.[service]);
+      check: service => idle(service) ? Promise.resolve() : run(async () => {
+        const until = deadline((await readWaits())[service]);
         if (until > Date.now()) throw failure("limited", 0, until);
       }),
-      observe: (service, until) => run(async () => {
-        const saved = await load(waitKey);
-        const next = { koan: deadline(saved?.koan), cle: deadline(saved?.cle) };
-        if (deadline(until) <= next[service] || until <= Date.now()) return;
-        next[service] = until;
-        await save(waitKey, next);
-      }),
+      observe: (service, until) => {
+        const future = deadline(until) > Date.now();
+        if (!future && idle(service)) return Promise.resolve();
+        // Block fast checks synchronously, before this write reaches the queue.
+        if (future) pendingWaitWrites++;
+        return run(async () => {
+          try {
+            const saved = await readWaits();
+            if (!future || until <= saved[service] || until <= Date.now()) return;
+            const next = { ...saved, [service]: until };
+            const before = revision;
+            await save(waitKey, next);
+            if (before === revision) waits = next;
+          } finally {
+            if (future) pendingWaitWrites--;
+          }
+        });
+      },
       reserve: (generation, tabId, field, token) => run(async () => {
         const pending = await load(submissionKey);
         if (pending?.generation === generation && !(pending.field === "password" && field === "otp" && pending.tabId === tabId)) throw failure("submission");

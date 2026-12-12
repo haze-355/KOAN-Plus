@@ -42,3 +42,9 @@ Thumbs.db
 /*.jpeg
 /*.webp
 /scratch/
+
+/.agents/
+/*.csv
+/*.mp4
+/koan-plus-screenshots-*/
+/koan_plus_store_screenshots_*/

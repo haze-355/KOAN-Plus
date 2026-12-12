@@ -7,7 +7,7 @@ const source = readFileSync("public/background.js", "utf8");
 const url = "https://koan.osaka-u.ac.jp/campusweb/campussquare.do";
 const cleUrl = "https://www.cle.osaka-u.ac.jp/ultra/synthetic";
 const portalUrl = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main";
-const sender = { id: "synthetic", url: "chrome-extension://synthetic/index.html" };
+const sender = { tab: { id: 1000 }, id: "synthetic", url: "chrome-extension://synthetic/index.html" };
 
 function harness(tabs = [{ id: 1, status: "loading" }], execute, fetch = vi.fn()) {
   const candidates = tabs.map(tab => ({ url, ...tab }));
@@ -44,6 +44,12 @@ function harness(tabs = [{ id: 1, status: "loading" }], execute, fetch = vi.fn()
 }
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 describe("KOAN tab transport", () => {
+  it("rejects login HTML in the worker before forwarding a grade fallback response", async () => {
+    const { start } = harness(undefined, async () => [{ result: {
+      ok: true, status: 200, url, text: '<form><input type="password"></form>',
+    } }]);
+    expect(await start()).toMatchObject({ ok: false, kind: "authentication" });
+  });
   it("starts before document_idle and isolates fetch from the host page", async () => {
     const { chrome, start } = harness();
     expect(await start()).toMatchObject({ ok: true, tabId: 1 });
@@ -57,10 +63,13 @@ describe("KOAN tab transport", () => {
     expect(chrome.tabs.create).not.toHaveBeenCalled();
   });
   it("creates a background context when all tabs are unavailable", async () => {
-    const { chrome, ready, start } = harness([{ id: 1, discarded: true }]);
+    const { chrome, ready, start, request } = harness([{ id: 1, discarded: true }]);
     expect(await start()).toMatchObject({ ok: true, tabId: 3 });
     expect(chrome.tabs.create).toHaveBeenCalledWith({ url: portalUrl, active: false });
     expect(ready).toHaveBeenCalledWith(3, 7000);
+    chrome.tabs.get.mockResolvedValueOnce({ id: 3, url: portalUrl, active: false });
+    await request({ type: "auth-release-grade-tabs" });
+    expect(chrome.tabs.remove.mock.calls).toEqual([[3]]);
   });
   it("bounds a stalled renderer and never blindly resends a Web Flow POST", async () => {
     vi.useFakeTimers();

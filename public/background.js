@@ -15,16 +15,20 @@ const KOAN_ORIGIN = "https://koan.osaka-u.ac.jp";
 const KOAN_PORTAL_URL = `${KOAN_ORIGIN}/campusweb/campusportal.do?page=main`;
 const CLE_ORIGIN = "https://www.cle.osaka-u.ac.jp";
 const CLE_HOME_URL = `${CLE_ORIGIN}/ultra`;
-const CLE_PROBE_URL = `${CLE_ORIGIN}/learn/api/v1/messages/summary?offset=0&limit=1`;
+// Readiness only needs the results envelope. Keep message details out of the probe.
+const CLE_PROBE_URL = `${CLE_ORIGIN}/learn/api/v1/messages/summary?offset=0&limit=1&fields=courseId`;
 const MAX_CLE_RESPONSE_TEXT_LENGTH = 10 * 1024 * 1024;
 const MFA_REGISTRATION_PATH = "/AttributeRegistSite/MfaInfoServlet";
 const MFA_PENDING_TTL_MS = 10 * 60 * 1000;
 const MFA_AUTO_FLOW_TTL_MS = 2 * 60 * 1000;
 const EXTENSION_ONLY_AUTH_TYPES = new Set([
   "auth-check-login",
+  "auth-release-grade-tabs",
   "auth-claim-startup-refresh",
   "auth-claim-dashboard-refresh",
   "auth-settings",
+  "auth-check-transfer",
+  "auth-import-transfer",
   "auth-get-secrets",
   "auth-focus-pending-mfa",
   "auth-mfa-registration-result",
@@ -61,6 +65,7 @@ let dashboardRefreshClaimTask = Promise.resolve();
 let authUpdateTask = Promise.resolve();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  void releaseGradeTabs(tabId, true).catch(() => {});
   // Reload the session-backed set first. The worker may have restarted since
   // the tab was registered, so deleting from an empty in-memory Set would
   // otherwise erase registrations for every other tab.
@@ -176,62 +181,77 @@ function requireExtensionPageSender(sender) {
   }
 }
 
-async function openAuthDb() {
-  return new Promise((resolve, reject) => {
+let authDbPromise;
+
+function openAuthDb() {
+  if (authDbPromise) return authDbPromise;
+  const reset = () => {
+    if (authDbPromise === opening) authDbPromise = undefined;
+  };
+  const opening = new Promise((resolve, reject) => {
     const request = indexedDB.open(AUTH_DB_NAME, 1);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(AUTH_STORE_NAME)) {
         request.result.createObjectStore(AUTH_STORE_NAME);
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = reset;
+      db.onversionchange = db.onerror = () => {
+        reset();
+        db.close();
+      };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error);
   });
-}
-
-async function readAuthRecord() {
-  const db = await openAuthDb();
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(AUTH_STORE_NAME, "readonly");
-    const request = transaction.objectStore(AUTH_STORE_NAME).get(AUTH_RECORD_KEY);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-    transaction.oncomplete = () => db.close();
-  });
+  authDbPromise = opening;
+  opening.catch(reset);
+  return opening;
 }
 
 const existingAuthMessage = "保存済みの設定があります。画面を再読み込みしてください。";
 
-async function writeAuthRecord(record, createOnly = false) {
-  const db = await openAuthDb();
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(AUTH_STORE_NAME, "readwrite");
-    const store = transaction.objectStore(AUTH_STORE_NAME);
-    // Another onboarding tab may have saved after the initial settings read.
-    if (createOnly) store.add(record, AUTH_RECORD_KEY);
-    else store.put(record, AUTH_RECORD_KEY);
-    transaction.oncomplete = () => {
+async function authTransaction(mode, operation) {
+  const opening = openAuthDb();
+  const db = await opening;
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(AUTH_STORE_NAME, mode);
+      const request = operation(transaction.objectStore(AUTH_STORE_NAME));
+      transaction.onabort = transaction.onerror = event => {
+        const error = transaction.error || event?.target?.error || request?.error;
+        reject(error?.name === "ConstraintError" ? new Error(existingAuthMessage) : error);
+      };
+      if (mode === "readonly") {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      } else {
+        transaction.oncomplete = () => resolve();
+      }
+    });
+  } catch (error) {
+    if (authDbPromise === opening) {
+      authDbPromise = undefined;
       db.close();
-      resolve();
-    };
-    transaction.onabort = () => {
-      db.close();
-      reject(transaction.error?.name === "ConstraintError" ? new Error(existingAuthMessage) : transaction.error);
-    };
-  });
+    }
+    throw error;
+  }
 }
 
-async function clearAuthRecord() {
-  const db = await openAuthDb();
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(AUTH_STORE_NAME, "readwrite");
-    transaction.objectStore(AUTH_STORE_NAME).delete(AUTH_RECORD_KEY);
-    transaction.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    transaction.onerror = () => reject(transaction.error);
-  });
+function readAuthRecord() {
+  return authTransaction("readonly", store => store.get(AUTH_RECORD_KEY));
+}
+
+function writeAuthRecord(record, createOnly = false) {
+  // Another onboarding tab may have saved after the initial settings read.
+  return authTransaction("readwrite", store => createOnly
+    ? store.add(record, AUTH_RECORD_KEY) : store.put(record, AUTH_RECORD_KEY));
+}
+
+function clearAuthRecord() {
+  return authTransaction("readwrite", store => store.delete(AUTH_RECORD_KEY));
 }
 
 async function encryptCredentials(credentials, key) {
@@ -404,7 +424,7 @@ async function reconnectAfterMfa(record, sender) {
   for (const [ready, login] of [[Boolean(cle?.id), ensureCleLogin], [koan.ok, ensureKoanLogin]]) {
     if (ready) continue;
     if (await authGeneration(await readAuthRecord()) !== generation) return { ok: true };
-    await login(record, sender);
+    await login(sender);
   }
   return { ok: true };
 }
@@ -917,7 +937,7 @@ async function updateBatchDownloadState() {
     await restoreDownloadUi();
   } else {
     scheduleBatchDownloadExpiry();
-    await persistBatchDownloads();
+    if (!launchingDownloadBatches) await persistBatchDownloads().catch(restoreDownloadUi);
   }
 }
 
@@ -1099,16 +1119,74 @@ async function openCleDocument(tabId, courseId, contentId) {
   await waitForTabUrlIncludes(tabId, `/document/${contentId}`);
 }
 
-async function ensureKoanTab(active = false) {
-  let tab = await findKoanTab();
-  if (!tab?.id) {
-    tab = await chrome.tabs.create({ url: KOAN_PORTAL_URL, active });
-  } else if (active && !tab.active) {
-    tab = await chrome.tabs.update(tab.id, { active: true });
-  }
+// Only tabs created by this extension enter the registry. Keep borrowers
+// across MV3 worker restarts, including replacement tabs used on retry.
+const GRADE_TABS_KEY = "gradeTabBorrowers";
+let gradeTabs;
+let gradeTabTask = Promise.resolve();
+
+function editGradeTabs(edit) {
+  const task = gradeTabTask.then(async () => {
+    const session = chrome.storage?.session;
+    if (!gradeTabs) {
+      const saved = await session?.get(GRADE_TABS_KEY).catch(() => null);
+      gradeTabs = saved?.[GRADE_TABS_KEY] || {};
+    }
+    if (await edit(gradeTabs)) {
+      await session?.set({ [GRADE_TABS_KEY]: gradeTabs }).catch(() => {});
+    }
+  });
+  gradeTabTask = task.catch(() => {});
+  return task;
+}
+
+function borrowGradeTab(tabId, sender, created = false) {
+  const borrower = sender.tab?.id;
+  if (!Number.isInteger(borrower) || !Number.isInteger(tabId)) return;
+  return editGradeTabs(tabs => {
+    if (created) tabs[tabId] ??= [];
+    if (!tabs[tabId] || tabs[tabId].includes(borrower)) return false;
+    tabs[tabId].push(borrower);
+    return true;
+  });
+}
+
+function releaseGradeTabs(borrower, closed = false) {
+  return editGradeTabs(async tabs => {
+    let changed = false;
+    for (const [key, users] of Object.entries(tabs)) {
+      const id = Number(key);
+      if (closed && id === borrower) {
+        delete tabs[key];
+        changed = true;
+      } else if (users.includes(borrower)) {
+        changed = true;
+        tabs[key] = users.filter(user => user !== borrower);
+        if (tabs[key].length) continue;
+        delete tabs[key];
+        const tab = await chrome.tabs.get(id).catch(() => null);
+        // Leave a tab alone if the user started using it or navigated away.
+        if (tab && !tab.active && !tab.pinned && !tab.pendingUrl && tab.url === KOAN_PORTAL_URL) {
+          await chrome.tabs.remove(id).catch(() => {});
+        }
+      }
+    }
+    return changed;
+  });
+}
+
+async function ensureKoanTab(sender) {
+  const existing = await findKoanTab();
+  const tab = existing || await chrome.tabs.create({ url: KOAN_PORTAL_URL, active: false });
   if (!tab?.id) throw new Error("KOANタブを作成できませんでした。");
-  await waitForTabComplete(tab.id);
-  return tab;
+  await borrowGradeTab(tab.id, sender, !existing);
+  try {
+    await waitForTabComplete(tab.id);
+    return tab;
+  } catch (error) {
+    await releaseGradeTabs(sender.tab?.id);
+    throw error;
+  }
 }
 
 async function focusTab(tabId) {
@@ -1287,7 +1365,7 @@ async function ensureKoanLogin(sender, requireTab = false) {
   const initialProbe = await probeKoanLogin();
   if (initialProbe.ok) {
     if (!koanLoginTask) await rememberLoginTab("koan", null);
-    const tab = requireTab ? await ensureKoanTab(false) : null;
+    const tab = requireTab ? await ensureKoanTab(sender) : null;
     return {
       ok: true,
       loginStarted: false,
@@ -1298,8 +1376,9 @@ async function ensureKoanLogin(sender, requireTab = false) {
   }
   if (koanLoginTask) {
     const result = await koanLoginTask;
+    if (requireTab && result.tabId) await borrowGradeTab(result.tabId, sender);
     if (!requireTab || result.tabId) return result;
-    const tab = await ensureKoanTab(false);
+    const tab = await ensureKoanTab(sender);
     return { ...result, tabId: tab.id };
   }
   koanLoginTask = (async () => {
@@ -1326,8 +1405,11 @@ async function ensureKoanLogin(sender, requireTab = false) {
           await focusTab(flow.returnTabId);
         }
         const koanTab = await getServiceTab(tab.id, KOAN_ORIGIN);
-        if (koanTab) await waitForTabComplete(koanTab.id);
-        readyTabId = (koanTab || await ensureKoanTab(false)).id;
+        if (koanTab) {
+          await borrowGradeTab(koanTab.id, sender, true);
+          await waitForTabComplete(koanTab.id);
+        }
+        readyTabId = (koanTab || await ensureKoanTab(sender)).id;
       } else if (flow) {
         await returnToDashboard(tab.id);
       } else {
@@ -1424,17 +1506,16 @@ async function findCleTab() {
 
 async function findReadyCleTab() {
   const tabs = (await queryServiceTabs(CLE_ORIGIN)).sort(recentTabFirst);
-  let failure;
-  for (const tab of tabs) {
-    try {
+  try {
+    return await Promise.any(tabs.map(async tab => {
       if (await cleApiReady(tab.id)) return tab;
-    } catch (error) {
-      if (error.kind !== "network") throw error;
-      failure ??= error;
-    }
+      throw null; // An unauthenticated tab is neither ready nor a transport failure.
+    }));
+  } catch ({ errors }) {
+    const failure = errors.find(error => error && error.kind !== "network") || errors.find(Boolean);
+    if (failure) throw failure;
+    return null;
   }
-  if (failure) throw failure;
-  return null;
 }
 
 async function focusPendingMfaTab() {
@@ -1821,6 +1902,13 @@ const checkFailure = (code, phase = "unknown") => ({ phase, code });
 async function checkCredentials(port, values, cancelled, stopRequested = () => false) {
   await requireAuthenticationInfoPermission();
   if (cancelled()) return "cancelled";
+  if (values.savedGeneration) {
+    const record = await readAuthRecord();
+    if (values.onboarding || values.id || !record?.payload || values.savedGeneration !== await authGeneration(record)) return checkFailure("CC-01");
+    const { id } = await decryptCredentials(record);
+    if (!id || cancelled()) return "cancelled";
+    values = { ...values, id };
+  }
   const originTabId = port?.sender?.tab?.id;
   const token = crypto.randomUUID();
   const { id: tabId } = await chrome.tabs.create({ active: false, url: "about:blank" });
@@ -1843,6 +1931,14 @@ async function checkCredentials(port, values, cancelled, stopRequested = () => f
       submitted = true;
     }
   };
+  // Retain updates delivered during navigation or an in-flight inspection.
+  let changed = false, wake;
+  const onUpdated = (id, change) => {
+    if (id !== tabId || (change.status !== "complete" && !change.url)) return;
+    changed = true;
+    wake?.();
+  };
+  chrome.tabs.onUpdated?.addListener(onUpdated);
   chrome.runtime.onMessage.addListener(observe);
   try {
     await chrome.storage.session.set({ [key]: true });
@@ -1852,7 +1948,12 @@ async function checkCredentials(port, values, cancelled, stopRequested = () => f
     let inspectionErrors = 0;
     let renderDeadline = 0;
     while (!cancelled() && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 500));
+      if (!changed) await new Promise(resolve => {
+        const timer = setTimeout(resolve, 500);
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+      wake = undefined;
+      changed = false;
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab || cancelled()) return "cancelled";
       if (manualCode && stopRequested()) return "stopped";
@@ -1880,7 +1981,6 @@ async function checkCredentials(port, values, cancelled, stopRequested = () => f
       if (cancelled()) return "cancelled";
       if (!page || page.error) {
         const detail = inspectErr || String(page?.error?.message || page?.error || "no-result");
-        console.warn("[KOAN Plus] credential-check inspect failed:", detail);
         if (/Cannot access contents of url|Missing host permission/i.test(detail)) {
           return "permission";
         }
@@ -1958,6 +2058,7 @@ async function checkCredentials(port, values, cancelled, stopRequested = () => f
     if (manualCode) return checkFailure(manualCode, "timeout");
     return checkFailure(waiting ? "CC-10" : submitted ? "CC-09" : "CC-08", "timeout");
   } finally {
+    chrome.tabs.onUpdated?.removeListener(onUpdated);
     chrome.runtime.onMessage.removeListener(observe);
     const removed = await chrome.tabs.remove(tabId).then(() => true, () => false);
     if (activatedTab && Number.isInteger(originTabId)) {
@@ -1976,7 +2077,7 @@ chrome.runtime.onConnect?.addListener(port => {
   const start = async values => {
     port.onMessage.removeListener(start);
     if (checkingCredentials || koanLoginTask || cleLoginTask) return port.postMessage("busy");
-    if (typeof values?.id !== "string" || !values.id.trim() ||
+    if (typeof values?.id !== "string" || (!values.id.trim() && !values.savedGeneration) ||
         typeof values.password !== "string" || !values.password) return port.postMessage(checkFailure("CC-01"));
     checkingCredentials = true;
     let stop = false;
@@ -1997,7 +2098,7 @@ chrome.runtime.onConnect?.addListener(port => {
 });
 
 async function authResponse(message, sender) {
-  if (!["auth-mfa-pending-save", "auth-mfa-confirm-save", "auth-save", "auth-delete", "auth-delete-mfa"].includes(message.type)) {
+  if (!["auth-mfa-pending-save", "auth-mfa-confirm-save", "auth-import-transfer", "auth-save", "auth-delete", "auth-delete-mfa"].includes(message.type)) {
     return handleAuthResponse(message, sender);
   }
   const task = authUpdateTask.then(() => handleAuthResponse(message, sender));
@@ -2016,12 +2117,17 @@ async function handleAuthResponse(message, sender) {
     if ((await chrome.storage.session.get(key))[key]) return { ok: true };
   }
 
+  if (message.type === "auth-release-grade-tabs") {
+    await releaseGradeTabs(sender.tab?.id);
+    return { ok: true };
+  }
+
   if (message.type === "auth-check-login") {
     const [koanProbe, cleTab] = await Promise.all([
       message.koan === false ? null : probeKoanLogin(),
       message.cle === false ? null : findReadyCleTab(),
     ]);
-    const koanTab = koanProbe?.ok && message.requireKoanTab === true ? await ensureKoanTab(false) : null;
+    const koanTab = koanProbe?.ok && message.requireKoanTab === true ? await ensureKoanTab(sender) : null;
     return {
       ok: true,
       koanLoggedIn: koanProbe?.ok === true,
@@ -2080,6 +2186,30 @@ async function handleAuthResponse(message, sender) {
       await requestState.reject(await authGeneration(record), sender.tab.id, crypto.randomUUID());
     }
     return { ok: true };
+  }
+  if (message.type === "auth-check-transfer" || message.type === "auth-import-transfer") {
+    await requireAuthenticationInfoPermission();
+    const current = await readAuthRecord();
+    if (!current?.payload) throw new Error("先にログイン情報を保存してください。");
+    const credentials = await decryptCredentials(current);
+    if (!credentials.password || !credentials.id || credentials.id !== message.account) {
+      throw new Error("保存した個人IDと一致しません。ぽけはんのアカウントを確認してください。");
+    }
+    if (credentials.totpSecret) throw new Error("二段階認証はすでに登録されています。設定を確認してください。");
+    if (message.type === "auth-check-transfer") return { ok: true, matches: true };
+    if (message.consent !== true || typeof message.secret !== "string" || !/^[A-Z2-7]{16,512}$/.test(message.secret)) {
+      throw new Error("登録内容を確認できません。もう一度読み取ってください。");
+    }
+    decodeBase32(message.secret);
+    const next = await saveCredentials({
+      ...credentials, totpSecret: message.secret, temporaryCancelCode: "", mfaConsent: true,
+    }, { enabled: current.enabled, autoSubmit: true, mfaEnabled: true });
+    return { ok: true, ...next };
+  }
+  if (message.type === "auth-settings" && message.edit === true) {
+    const record = await readAuthRecord();
+    if (!record?.payload) throw new Error("保存情報が変更されました。再確認してください。");
+    return { ok: true, ...authSettings(record, await authSummary(record)), editGeneration: await authGeneration(record) };
   }
   if (message.type === "auth-settings") return { ok: true, ...await readAuthSettings() };
 
@@ -2290,7 +2420,14 @@ async function handleAuthResponse(message, sender) {
     const values = message.values || {};
     const record = await readAuthRecord();
     if (values.createOnly === true && record) throw new Error(existingAuthMessage);
-    if (!values.enabled) {
+    const editing = values.editGeneration !== undefined;
+    if (editing && (!record?.payload || !values.password || values.mfaOnly || values.totpSecret ||
+        values.editGeneration !== await authGeneration(record))) {
+      throw new Error("保存情報が変更されました。再確認してください。");
+    }
+    const mfaOnly = values.mfaOnly === true;
+    if (mfaOnly && (!record?.payload || values.id || values.password)) throw new Error("ログイン情報を確認してください。");
+    if (!values.enabled && !mfaOnly && !editing) {
       if (!record?.payload) return { ok: true, ...authSettings(null) };
       const summary = await authSummary(record);
       const { configured, idHint, ...savedFields } = record;
@@ -2299,7 +2436,7 @@ async function handleAuthResponse(message, sender) {
       return { ok: true, ...authSettings(next, summary) };
     }
     // permissionなしでも無効化できるよう、新規有効化またはsecret更新時だけ許可を要求する。
-    const enablingAutoLogin = record?.enabled !== true;
+    const enablingAutoLogin = !mfaOnly && record?.enabled !== true;
     const updatingSecrets = Boolean(values.id || values.password || values.totpSecret);
     const enablingMfa = values.mfaEnabled === true && record?.mfaEnabled !== true;
     if (enablingAutoLogin || updatingSecrets || enablingMfa) {
@@ -2330,9 +2467,9 @@ async function handleAuthResponse(message, sender) {
       temporaryCancelCode: previous.temporaryCancelCode || "",
       mfaConsent,
     }, {
-      enabled: true,
+      enabled: mfaOnly || editing ? record.enabled : true,
       autoSubmit: true,
-      mfaEnabled: Boolean(values.mfaEnabled && totpSecret && mfaConsent),
+      mfaEnabled: editing ? record.mfaEnabled : Boolean(values.mfaEnabled && totpSecret && mfaConsent),
     }, values.createOnly === true);
     return { ok: true, ...settings };
   }
@@ -2454,6 +2591,83 @@ async function handleAuthResponse(message, sender) {
   }
 }
 
+// Injected as a standalone function. Each request owns its deadline,
+// abort signal and byte budget, including concurrent CLE reads.
+async function fetchTabResponse(request, label, maxResponseTextLength, deadline) {
+  // Frozen tabs may execute only after the caller has already given up.
+  if (Date.now() >= deadline) throw new Error(`${label}の取得開始期限を過ぎました。`);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), Math.min(15000, deadline - Date.now()));
+  try {
+    const response = await fetch(request.url, {
+      credentials: "include",
+      redirect: "follow",
+      ...request.options,
+      signal: controller.signal,
+    });
+
+    const retryAfter = response.headers.get("retry-after") || "";
+    const waitUntil = /^\d+$/.test(retryAfter.trim()) ? Date.now() + Number(retryAfter) * 1000 : Date.parse(retryAfter);
+    if (!response.ok || waitUntil > Date.now()) {
+      controller.abort();
+      return { ok: response.ok, status: response.status, retryAfter, text: "", url: response.url };
+    }
+
+    const declaredLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > maxResponseTextLength) {
+      controller.abort();
+      throw new Error(`${label}の応答が大きすぎるため、取得を中止しました。`);
+    }
+
+    const chunks = [];
+    if (response.body) {
+      const reader = response.body.getReader?.();
+      if (!reader) {
+        controller.abort();
+        throw new Error(`${label}の応答ストリームを利用できません。`);
+      }
+      const decoder = new TextDecoder();
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const part = await reader.read();
+          if (part.done) break;
+          const chunk = part.value instanceof Uint8Array
+            ? part.value
+            : new Uint8Array(part.value || 0);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxResponseTextLength) {
+            await reader.cancel().catch(() => {});
+            controller.abort();
+            throw new Error(`${label}の応答が大きすぎるため、取得を中止しました。`);
+          }
+          chunks.push(decoder.decode(chunk, { stream: true }));
+        }
+        chunks.push(decoder.decode());
+      } finally {
+        reader.releaseLock?.();
+      }
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      text: chunks.join(""),
+      retryAfter,
+      contentDisposition: response.headers.get("content-disposition") || "",
+      contentType: response.headers.get("content-type") || "",
+      url: response.url,
+    };
+  } catch (error) {
+    throw new Error(
+      error?.name === "AbortError"
+        ? `${label}の応答が15秒以内に返りませんでした。${label}タブを再読み込みして再試行してください。`
+        : `${label}タブ内の取得に失敗しました: ${error?.message || String(error)}`,
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 const fetchTargets = new Map([
   ["koan-fetch", { label: "KOAN", origin: KOAN_ORIGIN, methods: ["GET", "POST"] }],
   ["cle-fetch", { label: "CLE", origin: CLE_ORIGIN, methods: ["GET"] }],
@@ -2464,8 +2678,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       requireExtensionPageSender(sender);
       if (!["koan", "cle"].includes(message.service)) throw responsePolicy.failure("structure");
-      await requestState.observe(message.service, message.retryAt);
-      if (!(message.retryAt > Date.now())) await requestState.check(message.service);
+      if (Number.isFinite(message.retryAt) && message.retryAt > Date.now()) {
+        await requestState.observe(message.service, message.retryAt);
+      } else await requestState.check(message.service);
       return { ok: true };
     })().then(sendResponse).catch(error => sendResponse({ ok: false, ...responsePolicy.serialize(error) }));
     return true;
@@ -2540,12 +2755,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (trackUi) {
             await updateDownloadUi(async () => {
               if (earlyCompletedDownloads.delete(downloadId) || !batchDownloadState) return;
+              // The finally block persists all IDs after launch.
               batchDownloadState.ids.add(downloadId);
-              try {
-                await persistBatchDownloads();
-              } catch {
-                await restoreDownloadUi();
-              }
             }).catch(() => {});
           }
         }
@@ -2659,7 +2870,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               }
             }
           };
-          await Promise.all(Array.from({ length: Math.min(3, targetUrls.length) }, worker));
+          await Promise.all(Array.from({ length: Math.min(6, targetUrls.length) }, worker));
           return heads;
         },
         args: [urls],
@@ -2753,12 +2964,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (!tab?.id && target.label === "KOAN") {
       tab = await chrome.tabs.create({ url: KOAN_PORTAL_URL, active: false });
+      await borrowGradeTab(tab.id, sender, true);
       try {
         await waitForTabComplete(tab.id, 7000);
       } catch (error) {
-        await chrome.tabs.remove(tab.id).catch(() => {});
+        await releaseGradeTabs(sender.tab?.id);
         throw error;
       }
+    } else if (target.label === "KOAN") {
+      await borrowGradeTab(tab.id, sender);
     }
     if (!tab?.id) {
       throw new Error(`${target.label}をログイン済みのタブで開いてから取得してください。`);
@@ -2770,80 +2984,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Waiting for document_idle can hang on a portal with long-lived frames.
       injectImmediately: true,
       world: target.label === "KOAN" ? "ISOLATED" : "MAIN",
-      func: async (request, label, maxResponseTextLength, deadline) => {
-        // Frozen tabs may execute only after the caller has already given up.
-        if (Date.now() >= deadline) throw new Error(`${label}の取得開始期限を過ぎました。`);
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), Math.min(15000, deadline - Date.now()));
-        try {
-          const response = await fetch(request.url, {
-            credentials: "include",
-            redirect: "follow",
-            ...request.options,
-            signal: controller.signal,
-          });
-
-          const retryAfter = response.headers.get("retry-after") || "";
-          const waitUntil = /^\d+$/.test(retryAfter.trim()) ? Date.now() + Number(retryAfter) * 1000 : Date.parse(retryAfter);
-          if (!response.ok || waitUntil > Date.now()) {
-            controller.abort();
-            return { ok: response.ok, status: response.status, retryAfter, text: "", url: response.url };
-          }
-
-          const declaredLength = Number(response.headers.get("content-length"));
-          if (Number.isFinite(declaredLength) && declaredLength > maxResponseTextLength) {
-            controller.abort();
-            throw new Error(`${label}の応答が大きすぎるため、取得を中止しました。`);
-          }
-
-          let text = "";
-          if (response.body) {
-            const reader = response.body.getReader?.();
-            if (!reader) {
-              controller.abort();
-              throw new Error(`${label}の応答ストリームを利用できません。`);
-            }
-            const decoder = new TextDecoder();
-            let totalBytes = 0;
-            try {
-              while (true) {
-                const part = await reader.read();
-                if (part.done) break;
-                const chunk = part.value instanceof Uint8Array
-                  ? part.value
-                  : new Uint8Array(part.value || 0);
-                totalBytes += chunk.byteLength;
-                if (totalBytes > maxResponseTextLength) {
-                  await reader.cancel().catch(() => {});
-                  controller.abort();
-                  throw new Error(`${label}の応答が大きすぎるため、取得を中止しました。`);
-                }
-                text += decoder.decode(chunk, { stream: true });
-              }
-              text += decoder.decode();
-            } finally {
-              reader.releaseLock?.();
-            }
-          }
-          return {
-            ok: response.ok,
-            status: response.status,
-            text,
-            retryAfter: response.headers.get("retry-after") || "",
-            contentDisposition: response.headers.get("content-disposition") || "",
-            contentType: response.headers.get("content-type") || "",
-            url: response.url,
-          };
-        } catch (error) {
-          throw new Error(
-            error?.name === "AbortError"
-              ? `${label}の応答が15秒以内に返りませんでした。${label}タブを再読み込みして再試行してください。`
-              : `${label}タブ内の取得に失敗しました: ${error?.message || String(error)}`,
-          );
-        } finally {
-          clearTimeout(timeout);
-        }
-      },
+      func: fetchTabResponse,
       args: [message.request, target.label, MAX_CLE_RESPONSE_TEXT_LENGTH, deadline],
     }), 21000, `${target.label}タブの取得が応答しませんでした。保存済みデータを保持し、再試行します。`);
     if (!execution.result) {

@@ -62,7 +62,8 @@ function specialCaseFixture() {
         { date: today, period: "3", title: "長い科目名による表示確認", room: "C304", kind: "course" },
         { date: today, period: "", title: "大学記念日（授業なし）", room: "", kind: "holiday" },
       ],
-      courses: [],
+      courses: [{ code: "123456", year: "2026", title: "基礎神経科学", day: "月", period: "1",
+        departmentCode: "", teacherAndRoom: "合成教員 / A101", syllabusUrl: "" }],
       changes: [
         { type: "休講", date: today, period: "1", course: "基礎神経科学" },
         { type: "教室変更", date: today, period: "2", course: "量子情報特論" },
@@ -95,7 +96,8 @@ function specialCaseFixture() {
       warnings: [],
     },
     cle: {
-      courses: [],
+      courses: [{ courseId: "course-1", timetableCode: "123456", displayId: "2026-01-123456-TEST",
+        name: "基礎神経科学", available: true }],
       tasks: [
         {
           id: "task-1",
@@ -233,7 +235,9 @@ test("desktop schedule rows contain room and change details without overlapping 
   await page.setViewportSize({ width: 1280, height: 720 });
   await seed(page, specialCaseFixture());
   await page.goto("/");
-  const bounds = await page.locator(".daily-row").filter({ has: page.locator(".row-subject small") }).evaluateAll((rows) => rows.slice(0, 2).map((row, i) => ({
+  const rows = page.locator(".daily-row").filter({ has: page.locator(".row-subject small") });
+  await expect(rows.nth(2)).toBeVisible();
+  const bounds = await rows.evaluateAll((rows) => rows.slice(0, 2).map((row, i) => ({
     bottom: row.getBoundingClientRect().bottom,
     contentBottom: row.querySelector("em")?.getBoundingClientRect().bottom ?? row.querySelector("small")!.getBoundingClientRect().bottom,
     nextTop: rows[i + 1].getBoundingClientRect().top,

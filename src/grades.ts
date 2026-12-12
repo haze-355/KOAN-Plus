@@ -1,5 +1,7 @@
 import type { CreditCourse, CreditGroup, GradeData, TermGpa } from "./koan";
 
+const jaCollator = new Intl.Collator("ja");
+
 export function groupCredits(courses: CreditCourse[]): CreditGroup[] {
   const groups = new Map<string, CreditGroup>();
   for (const course of courses) {
@@ -12,7 +14,7 @@ export function groupCredits(courses: CreditCourse[]): CreditGroup[] {
     group.credits += course.credits;
   }
   return [...groups.values()]
-    .sort((a, b) => b.credits - a.credits || a.name.localeCompare(b.name, "ja"));
+    .sort((a, b) => b.credits - a.credits || jaCollator.compare(a.name, b.name));
 }
 
 export function serializeGradeData(data: GradeData): Omit<GradeData, "groups"> & { groups?: CreditGroup[] } {
@@ -60,12 +62,12 @@ export type GpaTrendPoint = TermGpa & {
 
 function termPosition(label: string) {
   const term = typeof label === "string" ? label.normalize("NFKC") : "";
-  if (/前期|春.*夏/.test(term)) return { half: 0, priority: 3 };
-  if (/後期|秋.*冬/.test(term)) return { half: 1, priority: 3 };
-  if (/夏|2Q/i.test(term)) return { half: 0, priority: 2 };
-  if (/冬|4Q/i.test(term)) return { half: 1, priority: 2 };
-  if (/春|1Q/i.test(term)) return { half: 0, priority: 1 };
-  if (/秋|3Q/i.test(term)) return { half: 1, priority: 1 };
+  if (/前期|春.*夏|spring.*summer|first semester/i.test(term)) return { half: 0, priority: 3 };
+  if (/後期|秋.*冬|(?:fall|autumn).*winter|second semester/i.test(term)) return { half: 1, priority: 3 };
+  if (/夏|2Q|summer/i.test(term)) return { half: 0, priority: 2 };
+  if (/冬|4Q|winter/i.test(term)) return { half: 1, priority: 2 };
+  if (/春|1Q|spring/i.test(term)) return { half: 0, priority: 1 };
+  if (/秋|3Q|fall|autumn/i.test(term)) return { half: 1, priority: 1 };
   return null;
 }
 

@@ -62,6 +62,7 @@ it.each(["manifest.json", "public/manifest.json", "public/manifest.firefox.json"
       "https://auth-mfa.auth.osaka-u.ac.jp/*",
     ];
     const allowedScriptMatches = [
+      "https://koan.osaka-u.ac.jp/campusweb/campussquare.do*",
       "https://www.cle.osaka-u.ac.jp/*",
       "https://ou-idp.auth.osaka-u.ac.jp/idp/*",
       "https://auth-mfa.auth.osaka-u.ac.jp/*",

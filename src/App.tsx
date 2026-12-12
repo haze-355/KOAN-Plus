@@ -1,7 +1,26 @@
+import { fingerprint } from "./cle-crawl";
+import { courseSlots, courseTeacherRoom, changeMatchesDate, matchesScheduleChange, normalizeCourseTitle, periodNumber, sameSubject, weekdayForChange } from "./course-display";
+import { withoutInlineHandlers } from "./parser-html";
+import { Collapsible, DialogClosing, DialogPresence, loadingRef, useResultReveal, useSelectionIndicator } from "./motion";
+import { noticeRowMinHeight, useNoticeWindow } from "./useNoticeWindow";
+import { periodTimes, previewCounts } from "./home-layout";
+import { useNavigation } from "./useNavigation";
+import { isBoardGenre, isOpenSurvey } from "./koan-labels";
+import { useLocale, type Message } from "./i18n";
+import { buildCourseNames } from "./course-names";
+import { EmptyIllustration, type IllustrationName } from "./EmptyIllustration";
+import { PokehanInfo } from "./PokehanInfo";
+import { MfaTransfer } from "./LazyMfaTransfer";
+import settingsDevice from "./settings-assets/device.svg";
+import shieldIcon from "./settings-assets/7.svg";
+import folderIcon from "./settings-assets/15.svg";
 import { isAuthenticationError } from "./request-error";
+import { showTabTransition } from "./tabTransition";
 import { AppBrand } from "./AppBrand";
 import { useCredentialCheck } from "./useCredentialCheck";
 import {
+  createContext,
+  useContext,
   memo,
   useCallback,
   useDeferredValue,
@@ -34,7 +53,7 @@ import {
   getSnapshotAvailability,
   getKnownNoticeUrls,
   getKnownNoticeUrl,
-  getLightRetryAt,
+  getLightRetryAt, FUTURE_CHANGES_REFRESH_TTL_MS, FUTURE_SCHEDULE_REFRESH_TTL_MS, LIGHT_REFRESH_TTL_MS, SCHEDULE_REFRESH_TTL_MS, SURVEYS_REFRESH_TTL_MS,
   getGradesRetryAt,
   isKoanCacheFresh,
   noticeKey,
@@ -49,6 +68,8 @@ import {
   CLE_MESSAGES_URL,
   EMPTY_CLE_DATA,
   visibleCleData,
+  registeredCleIds,
+  createCleCourseResolver,
   type CleData,
   type CleCourse,
   type CleTask,
@@ -58,17 +79,18 @@ import {
   cleMessageUrl,
   cleCourseUrl,
   cleTaskUrl,
+  DownloadStatusUnknown,
   downloadCourseMaterial,
   downloadCourseMaterialBatch,
   fetchCourseMaterials,
   getCachedCourseMaterials,
   isMaterialCacheFresh,
   isCleCacheFresh,
-  getCleRetryAt,
+  getCleRetryAt, CLE_COURSES_TTL_MS, CLE_TASKS_TTL_MS, CLE_MESSAGES_TTL_MS, CLE_TASK_STATUSES_TTL_MS, CLE_ANNOUNCEMENTS_TTL_MS,
   refreshCle,
 } from "./cle";
 import {
-  clearCacheStorage,
+  clearCacheGroups, cacheGroups, selectedCacheKeys, type CacheGroup, materialStarts, recordMaterialStarts,
   exportCacheJson,
   getStorageUsage,
   recordStorageDiagnostic,
@@ -87,13 +109,16 @@ import {
 } from "./storage";
 import {
   type AuthSettings,
+  readCredentialEdit,
   claimDashboardRefresh,
   deleteAuthSettings,
   deleteMfaSettings,
   ensureCleLogin,
   ensureKoanLogin,
+  releaseGradeTabs,
   reconnectAfterMfa,
   academicLinkUrl,
+  prepareAcademicConnection,
   isFirefoxDataConsentEnv,
   loadAuthSettings,
   refreshCleLogin,
@@ -104,19 +129,20 @@ import {
   checkLoginStatus,
 } from "./auth";
 import { buildGpaTrendPoints, sortTermGpaRows, type GpaTrendPoint } from "./grades";
-import ThemeToggleControl, { loadTheme, saveTheme } from "./ThemeToggle";
+import ThemeToggleControl, { applyTheme, loadTheme, saveTheme } from "./ThemeToggle";
+import { DisplayLanguageSetting } from "./DisplayLanguageSetting";
 import { useEscapeKey } from "./useEscapeKey";
 import { activityDateLabel } from "./activity";
 import { isUniversityImportant, noticeAttentionReason, upcomingChanges } from "./dashboard";
 import { needsMessageRecoveryUpgrade } from "./cle";
 import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
-import { communicationItems, homeCommunicationFeed, type CommunicationItem } from "./communications";
+import { communicationItems, courseNoticeTargets, homeCommunicationFeed, isPersonalContact, noticeCategory, type CommunicationItem } from "./communications";
 import {
-  taskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, selectTasks, taskDeadline, taskStatus,
-  type FirstSeen, type TaskFilter, type TaskOrder,
+  taskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, selectTasks, taskDeadline, taskStatus,
+  type FirstSeen, type TaskStatusFilter,
 } from "./task-list";
-import { searchTerms } from "./search";
+import { matchesSearch, searchTerms } from "./search";
 import {
   coordinateSync, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
   MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, withStorageLock, type SyncTarget,
@@ -236,15 +262,6 @@ function validateGradesCache(cached: unknown): GradeData | null {
   return isGradeData(cached) ? cached : null;
 }
 
-const timeFormatter = new Intl.DateTimeFormat("ja-JP", {
-  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-});
-const dueFormatter = new Intl.DateTimeFormat("ja-JP", {
-  month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit",
-});
-const fmtTime = (value: string | null) =>
-  value ? timeFormatter.format(new Date(value)) : "未取得";
-
 function storageWriteFailure(result: StorageWriteResult) {
   return result.ok
     ? ""
@@ -265,8 +282,12 @@ function latestTimestamp(...values: Array<string | null | undefined>) {
   return latest;
 }
 
-function isPartialStatus(value: string) {
-  return /一部|以前のデータ|保存済み|未取得/.test(value);
+type SyncKind = "normal" | "partial" | "error";
+
+function useSyncStatus() {
+  const [state, setState] = useState<{ text: string; kind: SyncKind }>({ text: "", kind: "normal" });
+  const report = useCallback((text: string, kind: SyncKind = "normal") => setState({ text, kind }), []);
+  return [state.text, report, state.kind] as const;
 }
 
 const isExpired = (value: string | null, ttl: number) => {
@@ -297,6 +318,42 @@ function uniqueDownloadPath(path: string, usedPaths: Set<string>) {
   return `${directory}${stem} (${suffix})${extension}`;
 }
 
+type DownloadFeedback = {
+  errors: Map<string, string | null>;
+  lastFailure?: string;
+  startedKeys?: Set<string>;
+  lastStarted?: string;
+  batch?: { started: number; failedPaths: Map<string, string>; uncertain: boolean };
+};
+
+function downloadKey(list: CleMaterialList) {
+  return JSON.stringify([list.ownerHash, list.courseId]);
+}
+
+function materialVersion(list: CleMaterialList, item: CleMaterial) {
+  // Embedded file IDs can include a URL. Keep only a compact version fingerprint in history.
+  return fingerprint(JSON.stringify([list.ownerHash, list.courseId, item.id, item.sourceModified || item.addedAt, item.size]));
+}
+
+// The browser acknowledges initiation only. Never record an uncertain response.
+function rememberStarts(list: CleMaterialList, items: CleMaterial[], previous?: Set<string>) {
+  const keys = items.map(item => materialVersion(list, item));
+  if (list.ownerHash && keys.length) recordMaterialStarts(keys);
+  return new Set([...(previous ?? []), ...keys]);
+}
+
+function batchEntries(course: CourseSummary, list: CleMaterialList) {
+  const usedPaths = new Set<string>();
+  const courseFolder = safeDownloadName(course.koan.title) || "CLE資料";
+  return list.materials.map((material, index) => {
+    const basePath = [courseFolder, ...material.folderPath, material.fileName]
+      .map(safeDownloadName).filter(Boolean).join("/") || `material-${index + 1}`;
+    const filePath = uniqueDownloadPath(basePath, usedPaths);
+    usedPaths.add(filePath);
+    return { material, filePath };
+  });
+}
+
 function formatFileSize(bytes: number) {
   if (!bytes) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -308,10 +365,6 @@ function materialDisplayName(material: CleMaterial) {
   return material.title || material.fileName || "資料";
 }
 
-function materialDownloadLabel(material: CleMaterial) {
-  return `${materialDisplayName(material)}をダウンロード`;
-}
-
 type AppView = "dashboard" | "courses" | "tasks" | "reference" | "grades" | "settings";
 
 const appViews = {
@@ -321,24 +374,7 @@ const appViews = {
   reference: "掲示",
   grades: "成績",
   settings: "設定",
-} satisfies Record<AppView, string>;
-
-/**
- * Progress and success messages. Everything else that lands in a status slot is
- * treated as an error and shown in the same top-bar status slot.
- * Keep the wording here in sync with the setStatus/setCleStatus/... call sites.
- */
-const BENIGN_STATUSES = new Set([
-  "ログイン状態を確認しています",
-  "データを取得しています",
-  "自動ログイン完了 / データを取得しています",
-  "セッションを再認証しています",
-  "KOANログイン完了後に更新します",
-  "手動ログインの完了を待っています",
-  "更新しています",
-  "更新しました",
-  "更新をキャンセルしました",
-]);
+} as const satisfies Record<AppView, Message>;
 
 /**
  * KOAN and CLE report separately but usually say the same thing. Label the two
@@ -374,9 +410,11 @@ function Modal({
   overlayClassName?: string;
   style?: CSSProperties;
 }) {
+  const closing = useContext(DialogClosing);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (closing) return;
     const previous = document.activeElement as HTMLElement | null;
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -396,7 +434,7 @@ function Modal({
         element.getAttribute("aria-hidden") !== "true",
       );
 
-    const initialFocus = focusableElements()[0] || dialog;
+    const initialFocus = dialog.querySelector<HTMLElement>("[data-initial-focus]") || focusableElements()[0] || dialog;
     initialFocus.focus();
 
     const trapFocus = (event: KeyboardEvent) => {
@@ -425,9 +463,9 @@ function Modal({
       dialog.removeEventListener("keydown", trapFocus);
       if (previous?.isConnected) previous.focus();
     };
-  }, []);
+  }, [closing]);
 
-  useEscapeKey(onDismiss);
+  useEscapeKey(closing ? undefined : onDismiss);
 
   return (
     <div
@@ -444,7 +482,8 @@ function Modal({
         style={style}
         tabIndex={-1}
       >
-        {children}
+        {/* Remove keys and QR codes immediately, even while the backdrop fades. */}
+        {closing && className === "mfa-wizard-modal" ? null : children}
       </div>
     </div>
   );
@@ -490,13 +529,38 @@ function failedDashboardSources(sources: DashboardSources): DashboardResult {
   };
 }
 
+type NavigationState = {
+  view: AppView;
+  selectedCourseCode: string;
+  courseTab?: typeof courseTabs[number]["id"];
+  tasks: typeof defaultTaskOptions;
+  reference: ReferenceFilters;
+  choice?: { today: string; date: string };
+  contactScope: keyof typeof contactScopes;
+  showCommunications: boolean;
+  gradeTab: typeof gradeTabs[number]["id"];
+  selectedGroup: string;
+  dataOpen: boolean;
+  announcement?: Pick<CleAnnouncement, "courseId" | "id">;
+};
+
+const NavigationContext = createContext<ReturnType<typeof useNavigation<NavigationState>> | null>(null);
+
+function sameFirstSeen(left: FirstSeen, right: FirstSeen) {
+  if (left === right) return true;
+  const keys = Object.keys(right);
+  return keys.length === Object.keys(left).length && keys.every(key => left[key] === right[key]);
+}
+
 function App({ initialView = "dashboard", unverifiedStart = false }: { initialView?: AppView; unverifiedStart?: boolean }) {
+  const { t, msg, dates } = useLocale();
+  const fmtTime = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? dates.time.format(new Date(value)) : t("未取得");
   const [theme, setTheme] = useState(loadTheme);
 
   const toggleTheme = useCallback(() => {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
-    document.documentElement.setAttribute("data-theme", next);
+    applyTheme(next);
     saveTheme(next);
   }, [theme]);
 
@@ -507,35 +571,51 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     return raw ?? null;
   };
   const [storedData, setData] = useState(() => validateKoanCache(loadCache(initialCache(KOAN_CACHE_KEY))) ?? EMPTY);
-  const data = useMemo(() => visibleKoanData(storedData), [storedData]);
+  const [koanPreview, setKoanPreview] = useState<Partial<KoanData> | null>(null);
+  const data = useMemo(() => ({ ...visibleKoanData(storedData), ...koanPreview }), [storedData, koanPreview]);
   const dataRef = useRef(storedData);
   dataRef.current = storedData;
   const [loading, setLoading] = useState(false);
   const [storedCleData, setCleData] = useState(() => validateCleCache(loadCleCache(initialCache(CLE_CACHE_KEY))) ?? EMPTY_CLE_DATA);
-  const cleData = useMemo(() => visibleCleData(storedCleData), [storedCleData]);
+  const [clePreview, setClePreview] = useState<Partial<CleData> | null>(null);
+  const committedCle = useMemo(() => visibleCleData(storedCleData), [storedCleData]);
+  const cleData = useMemo(() => clePreview ? { ...committedCle, ...clePreview } : committedCle, [committedCle, clePreview]);
+  const syncingCleTab = useRef<number | undefined>(undefined);
   const cleDataRef = useRef(storedCleData);
   cleDataRef.current = storedCleData;
   const [cleLoading, setCleLoading] = useState(false);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
-  const [snapshotStatus, setSnapshotStatus] = useState("");
-  const [status, setStatus] = useState("");
-  const [cleLiveStatus, setCleStatus] = useState("");
+  const [snapshotStatus, setSnapshotStatus, snapshotKind] = useSyncStatus();
+  const [koanLiveStatus, setStatus, koanKind] = useSyncStatus();
+  const status = koanLiveStatus || data.warnings?.join(" / ") || "";
+  const [cleLiveStatus, setCleStatus, cleKind] = useSyncStatus();
   const cachedCleStatus = useMemo(() => cleCacheIssue(cleData), [cleData]);
-  const cleStatus = cleLiveStatus || cachedCleStatus;
+  const cleStatus = cleKind === "normal" && !cleLoading && cachedCleStatus ? cachedCleStatus : cleLiveStatus;
   const [progress, setProgress] = useState("");
-  const [view, setView] = useState<AppView>(initialView);
-  const referenceFilters = useRef<ReferenceFilters>({ query: "", genre: "", scope: "all" });
-  const [seen, setSeen] = useState<FirstSeen>({});
-  useEffect(() => {
-    const partial = !cleData.tasksUpdatedAt || Boolean(cleCollectionIssue(cleData, "tasks"));
-    if (partial && !cleData.tasks.length) return;
-    const previous = loadTaskFirstSeen(cleData.ownerHash);
-    const current = updateFirstSeen(cleData.tasks, previous, Date.now());
+  const navigation = useNavigation<NavigationState>({
+    view: initialView, selectedCourseCode: "", tasks: defaultTaskOptions,
+    reference: { query: "", genre: "", scope: "all" },
+    contactScope: "all", showCommunications: false, gradeTab: "categories", selectedGroup: "", dataOpen: false,
+  });
+  const { state: { view, selectedCourseCode, announcement }, navigate, close, restoration } = navigation;
+  const currentView = useRef(view);
+  currentView.current = view;
+  const firstSeen = useMemo(() => {
+    const { ownerHash, tasks, tasksUpdatedAt } = committedCle;
+    const partial = !tasksUpdatedAt || Boolean(cleCollectionIssue(committedCle, "tasks"));
+    if (partial && !tasks.length) return null;
+    const previous = loadTaskFirstSeen(ownerHash);
+    const current = updateFirstSeen(tasks, previous, Date.now());
     const next = partial ? { ...previous, ...current } : current;
-    saveTaskFirstSeen(next, cleData.ownerHash);
-    setSeen(next);
-  }, [cleData]);
-  const taskFiltersRef = useRef(defaultTaskOptions);
+    return { ownerHash, next, changed: !previous || !sameFirstSeen(previous, next) };
+  }, [committedCle]);
+  const [seen, setSeen] = useState<FirstSeen>(() => firstSeen?.next ?? {});
+  useEffect(() => {
+    if (!firstSeen) return;
+    const { next, changed, ownerHash } = firstSeen;
+    if (changed) saveTaskFirstSeen(next, ownerHash);
+    setSeen(old => sameFirstSeen(old, next) ? old : next);
+  }, [firstSeen]);
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" && navigator.onLine === false,
   );
@@ -551,43 +631,54 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     document.addEventListener("pointerdown", closeOutside);
     return () => document.removeEventListener("pointerdown", closeOutside);
   }, [openSyncDetails, view]);
-  const [selectedCourseCode, setSelectedCourseCode] = useState("");
   const priorityCourseCode = useRef(selectedCourseCode);
   priorityCourseCode.current = selectedCourseCode;
   const courseTrigger = useRef<HTMLButtonElement>(null);
   const selectCourse = useCallback((code: string, trigger: HTMLButtonElement) => {
+    if (code === selectedCourseCode) return;
     courseTrigger.current = trigger;
-    setSelectedCourseCode(code);
-  }, []);
+    navigate({ view: view === "tasks" ? "courses" : view, selectedCourseCode: code, courseTab: undefined });
+  }, [navigate, view, selectedCourseCode]);
   const closeCourse = useCallback(() => {
-    const trigger = courseTrigger.current;
-    setSelectedCourseCode("");
-    requestAnimationFrame(() => {
-      if (trigger?.isConnected) trigger.focus();
-      else pageTitleRef.current?.focus();
-    });
-  }, []);
+    close(state => Boolean(state.selectedCourseCode));
+  }, [close]);
+  const lastCourse = useRef(selectedCourseCode);
+  useLayoutEffect(() => {
+    if (lastCourse.current && !selectedCourseCode && courseTrigger.current?.isConnected) {
+      courseTrigger.current.focus({ preventScroll: true });
+    }
+    lastCourse.current = selectedCourseCode;
+  }, [selectedCourseCode]);
   const changeView = useCallback((next: AppView) => {
     if (next === view) return;
-    setSelectedCourseCode("");
-    setView(next);
-  }, [view]);
+    navigate({ view: next, selectedCourseCode: "", courseTab: undefined,
+      choice: undefined, contactScope: "all", showCommunications: false,
+      gradeTab: "categories", selectedGroup: "", dataOpen: false });
+  }, [navigate, view]);
   const showUndated = useCallback(() => {
-    taskFiltersRef.current = { ...defaultTaskOptions, filter: "undated" };
-    changeView("tasks");
-  }, [changeView]);
+    navigate({ view: "tasks", tasks: { ...defaultTaskOptions, status: "undated" } });
+  }, [navigate]);
   const showNotices = useCallback(() => changeView("reference"), [changeView]);
-  const showTasks = useCallback(() => changeView("tasks"), [changeView]);
-  const closeAnnouncement = useCallback(() => setSelectedAnnouncement(null), []);
-  const [storedGradesData, setGradesData] = useState(() => validateGradesCache(loadGradesCache(initialCache(GRADES_CACHE_KEY))));
+  const showTasks = useCallback(() => {
+    navigate({ view: "tasks", selectedCourseCode: "", courseTab: undefined, tasks: defaultTaskOptions });
+  }, [navigate]);
+  const openAnnouncement = useCallback(({ courseId, id }: CleAnnouncement) =>
+    navigate({ announcement: { courseId, id } }), [navigate]);
+  const closeAnnouncement = useCallback(() => close(state => Boolean(state.announcement)), [close]);
+  const [storedGradesData, setGradesData] = useState<GradeData | null>(null);
   const gradesData = useMemo(() => storedGradesData?.ownerHash && data.ownerHash && storedGradesData.ownerHash !== data.ownerHash ? null : storedGradesData, [storedGradesData, data.ownerHash]);
   const gradesDataRef = useRef(storedGradesData);
   gradesDataRef.current = storedGradesData;
   const requestedSyncs = useRef(new Set<SyncTarget>());
-  const [syncFeedback, setSyncFeedback] = useState<Partial<Record<SyncTarget, string>>>({});
+  const [syncFeedback, setSyncFeedback] = useState<Partial<Record<SyncTarget, Message | "">>>({});
+  // Each queued source stays pending until the scheduler starts it or decides to skip it.
+  const [initialChecks, setInitialChecks] = useState<SyncTarget[]>(["dashboard", "grades", "reference"]);
+  const finishInitialCheck = useCallback((target: SyncTarget) => {
+    setInitialChecks(checks => checks.includes(target) ? checks.filter(item => item !== target) : checks);
+  }, []);
   const [activeSyncs, setActiveSyncs] = useState<SyncTarget[]>([]);
   const [gradesLoading, setGradesLoading] = useState(false);
-  const [gradesStatus, setGradesStatus] = useState("");
+  const [gradesStatus, setGradesStatus, gradesKind] = useSyncStatus();
   const updateLock = useRef(false);
   const dashboardFailureFallback = useRef<DashboardFailures | null>(null);
   const authCheckLock = useRef(false);
@@ -605,14 +696,15 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   autoSyncEnabled.current = Boolean(authSettings?.configured && authSettings.enabled);
   const [freshnessClock, setFreshnessClock] = useState(Date.now);
   const refreshSnapshotAvailability = useCallback(() => setFreshnessClock(Date.now()), []);
-  const [selectedAnnouncement, setSelectedAnnouncement] = useState<CleAnnouncement | null>(null);
+  const selectedAnnouncement = announcement && cleData.announcements?.find(item =>
+    item.id === announcement.id && item.courseId === announcement.courseId);
   const [materialCourse, setMaterialCourse] = useState<CourseSummary | null>(null);
   const [materialList, setMaterialList] = useState<CleMaterialList | null>(null);
   const [materialLoading, setMaterialLoading] = useState(false);
   const [materialError, setMaterialError] = useState("");
-  const [materialDownloadError, setMaterialDownloadError] = useState<{ courseId: string; message: string } | null>(null);
-  const [materialDownloadingId, setMaterialDownloadingId] = useState("");
-  const [materialBatchProgress, setMaterialBatchProgress] = useState("");
+  const [downloadFeedback, setDownloadFeedback] = useState(new Map<string, DownloadFeedback>());
+  const [activeDownload, setActiveDownload] = useState<{ key: string; id?: string; count?: number } | null>(null);
+  const materialsBusy = Boolean(activeDownload);
   const materialRequestId = useRef(0);
   const unsavedResources = useRef(new Set<CacheKey>());
   const recordCacheWrite = useCallback((key: CacheKey, result: StorageWriteResult) => {
@@ -657,6 +749,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   useEffect(() => {
     const refreshAuthSettings = () => {
       void loadAuthSettings().then((settings) => {
+        if (!settings.configured || !settings.enabled) setInitialChecks(checks => checks.length ? [] : checks);
         setAuthSettings(settings);
         setAuthSettingsError("");
       }).catch((error: unknown) => {
@@ -672,7 +765,9 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const updateKoan = useCallback(async (
     refreshRecent: boolean,
     authTask: Promise<KoanLogin> | undefined,
+    onCourses?: (courses: CourseRegistration[]) => void,
   ): Promise<KoanData | null> => {
+    let active = true;
     setLoading(true);
     setStatus("ログイン状態を確認しています");
     try {
@@ -684,6 +779,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         refreshRecent,
         portalHtml: auth?.portalHtml,
         portalUrl: auth?.portalUrl,
+        onPreview: patch => {
+          if (!active || dataRef.current !== data) return;
+          if (patch.courses) onCourses?.(patch.courses);
+          setKoanPreview(previous => ({ ...previous, ...patch }));
+        },
         onProgress: (value) => {
           if (value) setStatus(value);
         },
@@ -696,14 +796,17 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
+        writeFailure ? "error" : next.warnings?.length ? "partial" : "normal",
       );
       return visibleKoanData(next);
     } catch (error) {
       setStatus(initialLogin.current === "failed"
         ? ONBOARDING_LOGIN_FAILED
-        : error instanceof Error ? error.message : String(error));
+        : error instanceof Error ? error.message : String(error), "error");
       return null;
     } finally {
+      active = false;
+      setKoanPreview(null);
       setLoading(false);
     }
   }, [commitKoanCache]);
@@ -722,48 +825,42 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         try {
           await koanAuthBeforeCle;
         } catch {
-          setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました");
+          setCleStatus("KOANログインが完了しなかったため、CLE更新を中止しました", "error");
           return undefined;
         }
         setCleStatus("ログイン状態を確認しています");
       }
-      const [auth, activeCourses] = await Promise.all([
-        verifiedTabId === undefined ? ensureCleLogin() : { tabId: verifiedTabId, loginStarted: false },
-        activeCoursesTask,
-      ]);
+      const auth = verifiedTabId === undefined ? await ensureCleLogin() : { tabId: verifiedTabId, loginStarted: false };
+      syncingCleTab.current = auth.tabId;
+      const activeCourses = await activeCoursesTask;
       if (auth.loginStarted) setCleStatus("自動ログイン完了 / データを取得しています");
       else setCleStatus("データを取得しています");
+      const focus = () => ({
+        tasks: currentView.current === "tasks",
+        courseCode: currentView.current === "dashboard" || currentView.current === "courses" ? priorityCourseCode.current : "",
+      });
+      const onPreview = (patch: Partial<CleData>) => {
+        if (cleDataRef.current === cleData) setClePreview(previous => ({ ...previous, ...patch }));
+      };
+      const refresh = (tabId?: number, bypassBackoff = false) => refreshCle(cleData, tabId, value => {
+        if (value) setCleStatus(value);
+      }, false, {
+        refreshRecent, focus, onPreview, bypassBackoff,
+        activeCourses: activeCourses.map(({ code, title, year }) => ({ code, title, year })),
+      });
       let next;
       try {
-        next = await refreshCle(cleData, auth.tabId, (value) => {
-          if (value) setCleStatus(value);
-        }, false, {
-          refreshRecent,
-          activeCourses: activeCourses.map((course) => ({
-            code: course.code,
-            title: course.title,
-            year: course.year,
-          })),
-          priorityCourseCode: priorityCourseCode.current,
-        });
+        next = await refresh(auth.tabId);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/別の画面|1分後|待機中|再試行できます/.test(message)) throw error;
         if (!isAuthenticationError(error)) throw error;
         setCleStatus("セッションを再認証しています");
+        syncingCleTab.current = undefined;
+        setClePreview(null);
         const refreshedAuth = await refreshCleLogin();
-        next = await refreshCle(cleData, refreshedAuth.tabId, (value) => {
-          if (value) setCleStatus(value);
-        }, false, {
-          refreshRecent,
-          activeCourses: activeCourses.map((course) => ({
-            code: course.code,
-            title: course.title,
-            year: course.year,
-          })),
-          priorityCourseCode: priorityCourseCode.current,
-          bypassBackoff: true,
-        });
+        syncingCleTab.current = refreshedAuth.tabId;
+        next = await refresh(refreshedAuth.tabId, true);
       }
       const writeFailure = recordCacheWrite(CLE_CACHE_KEY, saveCleCache(next));
       cleDataRef.current = next;
@@ -775,6 +872,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
+        writeFailure ? "error" : next.warnings?.length ? "partial" : "normal",
       );
       // Progressive pagination is useful work, not a failed attempt. Continue
       // the remaining courses promptly; back off when no progress is possible.
@@ -784,15 +882,17 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         (next.messagesPendingCount || 0) < (cleData.messagesPendingCount || 0) ||
         Boolean(next.messagesNextPage && next.messagesNextPage !== cleData.messagesNextPage);
     } catch (error) {
-      setCleStatus(error instanceof Error ? error.message : String(error));
+      setCleStatus(error instanceof Error ? error.message : String(error), "error");
       return false;
     } finally {
+      syncingCleTab.current = undefined;
+      setClePreview(null);
       setCleLoading(false);
     }
   }, [recordCacheWrite]);
 
-  const openMaterials = async (course: CourseSummary, force = false) => {
-    if (!course.cleCourse || materialDownloadingId || materialBatchProgress) return;
+  const openMaterials = useCallback(async (course: CourseSummary, force = false) => {
+    if (!course.cleCourse || materialsBusy) return;
     if (materialLoading && materialCourse?.cleCourse?.courseId === course.cleCourse.courseId) return;
     const requestId = materialRequestId.current + 1;
     materialRequestId.current = requestId;
@@ -804,7 +904,6 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         ? cached.warnings?.join(" / ") || "資料一覧の一部を取得できていません。"
         : "",
     );
-    setMaterialBatchProgress("");
     const cacheCanBeShownWithoutRefresh = Boolean(
       !force && cached && isMaterialCacheFresh(cached),
     );
@@ -814,9 +913,26 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     try {
       // A cached list is useful even when CLE needs to reconnect. Show it
       // immediately and let the refresh continue behind the list.
-      const auth = await ensureCleLogin();
+      const courseId = course.cleCourse.courseId;
+      const read = (tabId?: number) => fetchCourseMaterials(courseId, tabId, force, materials => {
+        if (requestId !== materialRequestId.current) return;
+        setMaterialList({ courseId, materials, complete: false, updatedAt: "" });
+      });
+      // A running sync already verified this tab. Never retain it past that sync.
+      const verified = syncingCleTab.current;
+      const tabId = verified ?? (await ensureCleLogin()).tabId;
       if (requestId !== materialRequestId.current) return;
-      const result = await fetchCourseMaterials(course.cleCourse.courseId, auth.tabId, force);
+      let result;
+      try {
+        result = await read(tabId);
+      } catch (error) {
+        if (verified === undefined || !isAuthenticationError(error)) throw error;
+        if (requestId !== materialRequestId.current) return;
+        setMaterialList(cached);
+        const auth = await ensureCleLogin();
+        if (requestId !== materialRequestId.current) return;
+        result = await read(auth.tabId);
+      }
       if (requestId !== materialRequestId.current) return;
       setMaterialList(result);
       setMaterialError(
@@ -826,59 +942,94 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       );
     } catch (error) {
       if (requestId === materialRequestId.current) {
+        setMaterialList(cached);
         setMaterialError(error instanceof Error ? error.message : String(error));
       }
     } finally {
       if (requestId === materialRequestId.current) setMaterialLoading(false);
     }
-  };
+  }, [materialsBusy, materialLoading, materialCourse]);
 
-  const materialsBusy = Boolean(materialDownloadingId || materialBatchProgress);
-
-  const downloadMaterial = async (courseId: string, material: CleMaterial) => {
+  const downloadMaterial = useCallback(async (list: CleMaterialList, material: CleMaterial) => {
     if (materialsBusy) return;
-    setMaterialDownloadError(null);
-    setMaterialDownloadingId(material.id);
+    const key = downloadKey(list);
+    const previous = downloadFeedback.get(key);
+    const errors = new Map(previous?.errors);
+    const batch = previous?.batch;
+    const failedPaths = new Map(batch?.failedPaths);
+    const retryPath = failedPaths.get(material.id);
+    let updatedBatch = batch;
+    setActiveDownload({ key, id: material.id });
     try {
-      await downloadCourseMaterial(material);
-    } catch (error) {
-      setMaterialDownloadError({ courseId, message: error instanceof Error ? error.message : String(error) });
-    } finally {
-      setMaterialDownloadingId("");
-    }
-  };
-
-  const downloadAllMaterials = async (course: CourseSummary, list: CleMaterialList) => {
-    if (!list.materials.length || materialsBusy) return;
-    setMaterialDownloadError(null);
-    setMaterialBatchProgress(`${list.materials.length}件を保存中…`);
-    try {
-      const usedPaths = new Set<string>();
-      const courseFolder = safeDownloadName(course.koan.title) || "CLE資料";
-      const entries = list.materials.map((material, index) => {
-        const basePath = [courseFolder, ...material.folderPath, material.fileName]
-          .map(safeDownloadName)
-          .filter(Boolean)
-          .join("/") || `material-${index + 1}`;
-        const path = uniqueDownloadPath(basePath, usedPaths);
-        usedPaths.add(path);
-        return { material, filePath: path };
-      });
-      const result = await downloadCourseMaterialBatch(entries);
-      if (result.failed.length) {
-        setMaterialDownloadError({ courseId: list.courseId, message:
-          `${result.failed.length}件のダウンロードに失敗しました: ${result.failed
-            .slice(0, 3)
-            .map((failure) => failure.fileName.split("/").pop())
-            .join("、")}${result.failed.length > 3 ? " ほか" : ""}`,
-        });
+      await downloadCourseMaterial(material, retryPath);
+      errors.delete(material.id);
+      if (batch && failedPaths.delete(material.id)) {
+        updatedBatch = { ...batch, failedPaths, started: batch.started + 1 };
       }
     } catch (error) {
-      setMaterialDownloadError({ courseId: list.courseId, message: error instanceof Error ? error.message : String(error) });
+      if (error instanceof DownloadStatusUnknown) {
+        errors.set(material.id, null);
+        if (batch && failedPaths.delete(material.id)) updatedBatch = { ...batch, failedPaths, uncertain: true };
+      } else errors.set(material.id, error instanceof Error ? error.message : String(error));
     } finally {
-      setMaterialBatchProgress("");
+      const startedKeys = errors.has(material.id) ? previous?.startedKeys : rememberStarts(list, [material], previous?.startedKeys);
+      setDownloadFeedback(current => new Map(current).set(key, {
+        startedKeys,
+        errors, lastFailure: errors.has(material.id) ? material.id : undefined,
+        lastStarted: errors.has(material.id) ? undefined : material.id,
+        batch: updatedBatch,
+      }));
+      setActiveDownload(null);
     }
-  };
+  }, [materialsBusy, downloadFeedback]);
+
+  const downloadAllMaterials = useCallback(async (course: CourseSummary, list: CleMaterialList, retry: boolean, ids?: Set<string>) => {
+    if (!list.materials.length || materialsBusy) return;
+    const key = downloadKey(list);
+    const previous = downloadFeedback.get(key);
+    const priorBatch = retry ? previous?.batch : undefined;
+    // Keep the original destination even for duplicate file names and reordered lists.
+    const entries = retry ? list.materials.flatMap(material => {
+      const filePath = priorBatch?.failedPaths.get(material.id);
+      return filePath ? [{ material, filePath }] : [];
+    }) : batchEntries(course, list).filter(({ material }) => !ids || ids.has(material.id));
+    if (!entries.length) return;
+    const failedPaths = new Map<string, string>();
+    const errors = new Map(previous?.errors);
+    let startedKeys = previous?.startedKeys;
+    let started = priorBatch?.started ?? 0;
+    let uncertain = priorBatch?.uncertain ?? false;
+    setActiveDownload({ key, count: entries.length });
+    try {
+      // The extension worker accepts at most 500 files in a single message.
+      for (let offset = 0; offset < entries.length; offset += 500) {
+        const chunk = entries.slice(offset, offset + 500);
+        for (const { material } of chunk) errors.delete(material.id);
+        const result = await downloadCourseMaterialBatch(chunk);
+        const failures = new Map(result.failed.map(item => [item.fileName, item.error]));
+        if (result.started + failures.size !== chunk.length ||
+            failures.size !== result.failed.length ||
+            chunk.filter(entry => failures.has(entry.filePath)).length !== failures.size) {
+          uncertain = true;
+          break;
+        }
+        started += result.started;
+        startedKeys = rememberStarts(list, chunk.filter(entry => !failures.has(entry.filePath)).map(entry => entry.material), startedKeys);
+        for (const { material, filePath } of chunk) {
+          if (failures.has(filePath)) {
+            failedPaths.set(material.id, filePath);
+            errors.set(material.id, failures.get(filePath)!);
+          } else errors.delete(material.id);
+        }
+      }
+    } catch {
+      // An interrupted reply can still mean that downloads started in the browser.
+      uncertain = true;
+    } finally {
+      setDownloadFeedback(current => new Map(current).set(key, { errors, startedKeys, batch: { started, failedPaths, uncertain } }));
+      setActiveDownload(null);
+    }
+  }, [materialsBusy, downloadFeedback]);
 
   const executeUpdate = useCallback(async (
     refreshRecent: boolean,
@@ -906,10 +1057,13 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         );
       }
       const koanAuthBeforeCle = sequentialLogin && !loginStatus?.koanLoggedIn ? koanAuth : undefined;
-      const koanTask = sources.koan ? updateKoan(refreshRecent, koanAuth) : Promise.resolve(null);
+      // CLE needs the course scope, not all eight weeks of KOAN navigation.
+      let coursesReady!: (courses: CourseRegistration[]) => void;
+      const earlyCourses = new Promise<CourseRegistration[]>(resolve => { coursesReady = resolve; });
+      const koanTask = sources.koan ? updateKoan(refreshRecent, koanAuth, coursesReady) : Promise.resolve(null);
       const activeCoursesTask = !sources.koan || isSyncFresh(cachedKoan.coursesUpdatedAt, COURSES_REFRESH_TTL_MS)
         ? Promise.resolve(cachedKoan.courses)
-        : koanTask.then((refreshed) => refreshed?.courses ?? cachedKoan.courses);
+        : Promise.race([earlyCourses, koanTask.then(refreshed => refreshed?.courses ?? cachedKoan.courses)]);
 
       const [koan, cle] = await Promise.all([
         koanTask,
@@ -918,8 +1072,8 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       return { koan: sources.koan ? Boolean(koan && !koan.warnings?.length) : undefined, cle };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (sources.koan) setStatus(message);
-      if (sources.cle) setCleStatus(message);
+      if (sources.koan) setStatus(message, "error");
+      if (sources.cle) setCleStatus(message, "error");
       return failedDashboardSources(sources);
     } finally {
       updateLock.current = false;
@@ -978,8 +1132,8 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       if (!prepared) return;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (sources.koan) setStatus(`ログイン状態を確認できませんでした: ${message}`);
-      if (sources.cle) setCleStatus(`ログイン状態を確認できませんでした: ${message}`);
+      if (sources.koan) setStatus(`ログイン状態を確認できませんでした: ${message}`, "error");
+      if (sources.cle) setCleStatus(`ログイン状態を確認できませんでした: ${message}`, "error");
       return failedDashboardSources(sources);
     } finally {
       authCheckLock.current = false;
@@ -1009,10 +1163,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             : "",
           writeFailure,
         ].filter(Boolean).join(" / ") || "更新しました",
+        writeFailure ? "error" : visibleKoanData(next).snapshotComplete === false ? "partial" : "normal",
       );
       return visibleKoanData(next).snapshotComplete !== false;
     } catch (error) {
-      setSnapshotStatus(error instanceof Error ? error.message : String(error));
+      setSnapshotStatus(error instanceof Error ? error.message : String(error), "error");
       return false;
     } finally {
       setProgress("");
@@ -1036,12 +1191,13 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       const writeFailure = recordCacheWrite(GRADES_CACHE_KEY, saveGradesCache(next));
       gradesDataRef.current = next;
       setGradesData(next);
-      setGradesStatus(writeFailure || "更新しました");
+      setGradesStatus(writeFailure || "更新しました", writeFailure ? "error" : "normal");
       return true;
     } catch (error) {
-      setGradesStatus(error instanceof Error ? error.message : String(error));
+      setGradesStatus(error instanceof Error ? error.message : String(error), "error");
       return false;
     } finally {
+      await releaseGradeTabs().catch(() => {});
       setGradesLoading(false);
       gradesLock.current = false;
     }
@@ -1058,7 +1214,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       if (!prepared) return;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setGradesStatus(`ログイン状態を確認できませんでした: ${message}`);
+      setGradesStatus(`ログイン状態を確認できませんでした: ${message}`, "error");
       return;
     } finally {
       authCheckLock.current = false;
@@ -1069,8 +1225,9 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
 
   // Reuse the raw fingerprint used to hydrate each resource. Invalid writes
   // and removals from another tab do not discard the last usable data in memory.
-  const adoptSharedCache = useCallback((targetKey?: CacheKey) => {
+  const adoptSharedCache = useCallback((targetKey?: CacheKey, includeGrades = false) => {
     for (const key of targetKey ? [targetKey] : CACHE_KEYS) {
+      if (key === GRADES_CACHE_KEY && !includeGrades && currentView.current !== "grades") continue;
       if (unsavedResources.current.has(key)) continue;
       const raw = readCacheRaw(key);
       if (raw === undefined || raw === cacheRaw.current[key]) continue;
@@ -1079,7 +1236,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         const next = validateKoanCache(loadCache(raw));
         if (!next) continue;
         if (next.lightUpdatedAt !== dataRef.current.lightUpdatedAt) {
-          setStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
+          setStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "", next.warnings?.length ? "partial" : "normal");
         }
         if (next.snapshotUpdatedAt !== dataRef.current.snapshotUpdatedAt) setSnapshotStatus("");
         dataRef.current = next;
@@ -1089,7 +1246,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         if (!next) continue;
         cleDataRef.current = next;
         setCleData(next);
-        setCleStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "");
+        setCleStatus(next.warnings?.length ? `一部未取得です: ${next.warnings.join(" / ")}` : "", next.warnings?.length ? "partial" : "normal");
       } else {
         const next = validateGradesCache(loadGradesCache(raw));
         if (!next) continue;
@@ -1099,6 +1256,10 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       }
     }
   }, []);
+
+  useLayoutEffect(() => {
+    if (view === "grades") adoptSharedCache(GRADES_CACHE_KEY);
+  }, [view, adoptSharedCache]);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
@@ -1141,16 +1302,37 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     } catch { /* Keep enforcing backoff in the current tab if storage is unavailable. */ }
   }, []);
 
+  const dashboardRetryTimes = useCallback((manual: boolean, explicitRetry: boolean, loginApproved: boolean, retryAt: number) => {
+    const failures = dashboardFailureFallback.current ?? readDashboardFailures(readDashboardSyncState());
+    const sharedCooldown = explicitRetry ? retryAt : syncRetryAt("dashboard", true);
+    const sourceRetryAt = (source: DashboardSource, resourceRetryAt: number) => {
+      const failure = failures?.[source];
+      const ownRetryAt = failure
+        ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
+        : 0;
+      const recoveryUpgrade = source === "cle" && !failure && needsMessageRecoveryUpgrade(cleDataRef.current);
+      // Keep the full scheduler floor for failing sources and old records
+      // without source attribution. A healthy peer keeps the shared cooldown.
+      const sharedRetryAt = loginApproved || recoveryUpgrade ? 0
+        : failure || !failures ? retryAt : sharedCooldown;
+      return Math.max(resourceRetryAt, ownRetryAt, sharedRetryAt);
+    };
+    return {
+      koan: isKoanCacheFresh(dataRef.current, manual) ? Infinity : sourceRetryAt("koan", getLightRetryAt()),
+      cle: isCleCacheFresh(cleDataRef.current, manual) ? Infinity : sourceRetryAt("cle", getCleRetryAt()),
+    };
+  }, []);
+
   const requestSync = useCallback(async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
     if (manual) requestedSyncs.current.add(target);
-    const feedback = (message: string) => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
+    const feedback = (message: Message | "") => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
     if (navigator.onLine === false) {
       if (manual) feedback("保存済みデータを表示中 · 接続後に自動で確認します");
       return;
     }
     let attemptStarted = false;
     const acquired = await coordinateSync(async () => {
-      adoptSharedCache();
+      adoptSharedCache(undefined, target === "grades");
       if (!syncIsDue(target, manual)) {
         requestedSyncs.current.delete(target);
         if (manual) feedback("直近の確認結果を、通信せずに表示しています");
@@ -1162,23 +1344,10 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       let sources: DashboardSources | null = null;
       let blocked: boolean;
       if (target === "dashboard") {
-        const failures = dashboardFailureFallback.current ?? readDashboardFailures(readDashboardSyncState());
-        const sharedCooldown = explicitRetry ? retryAt : syncRetryAt(target, true);
-        const sourceReady = (source: DashboardSource, resourceRetryAt: number) => {
-          const failure = failures?.[source];
-          const ownRetryAt = failure
-            ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
-            : 0;
-          const recoveryUpgrade = source === "cle" && !failure && needsMessageRecoveryUpgrade(cleDataRef.current);
-          // Keep the full scheduler floor for failing sources and old records
-          // without source attribution. A healthy peer keeps the shared cooldown.
-          const sharedRetryAt = loginApproved || recoveryUpgrade ? 0
-            : failure || !failures ? retryAt : sharedCooldown;
-          return Math.max(resourceRetryAt, ownRetryAt, sharedRetryAt) <= now;
-        };
+        const readyAt = dashboardRetryTimes(manual, explicitRetry, loginApproved, retryAt);
         sources = {
-          koan: !isKoanCacheFresh(dataRef.current, manual) && sourceReady("koan", getLightRetryAt()),
-          cle: !isCleCacheFresh(cleDataRef.current, manual) && sourceReady("cle", getCleRetryAt()),
+          koan: readyAt.koan <= now,
+          cle: readyAt.cle <= now,
         };
         blocked = !sources.koan && !sources.cle;
       } else {
@@ -1193,6 +1362,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       feedback("");
       await withStorageLock(SYNC_STATE_KEY, () => startSyncAttempt(target));
       attemptStarted = true;
+      finishInitialCheck(target);
       setActiveSyncs((active) => [...active, target]);
       try {
         const result = sources
@@ -1219,16 +1389,16 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     }, target).catch(async (error: unknown) => {
       feedback("");
       const message = error instanceof Error ? error.message : String(error);
-      if (target === "grades") setGradesStatus(message);
-      else if (target === "reference") setSnapshotStatus(message);
-      else setStatus(message);
+      if (target === "grades") setGradesStatus(message, "error");
+      else if (target === "reference") setSnapshotStatus(message, "error");
+      else setStatus(message, "error");
       // Authentication or extension messaging may fail before a resource starts.
       if (manual) requestedSyncs.current.add(target);
       if (!attemptStarted) await withStorageLock(SYNC_STATE_KEY, () => finishSyncAttempt(target, false));
       return true;
     });
     if (!acquired && manual) feedback("別の更新が進行中です · 完了後に自動で確認します");
-  }, [adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
+  }, [finishInitialCheck, dashboardRetryTimes, adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
 
   const update = useCallback(() => void requestSync("dashboard", true), [requestSync]);
 
@@ -1237,14 +1407,24 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     if (showManualLoginModal || authCheckLock.current) return;
     const targets = [...new Set<SyncTarget>([...requestedSyncs.current, currentSyncTarget, "dashboard", "grades", "reference"])];
     for (const target of targets) {
-      if (initialLogin.current === "failed") break;
+      if (initialLogin.current === "failed") {
+        setInitialChecks(checks => checks.length ? [] : checks);
+        break;
+      }
       if (document.visibilityState === "hidden" || navigator.onLine === false) break;
       const manual = requestedSyncs.current.has(target);
-      if (!manual && (!autoSyncEnabled.current || !syncIsDue(target, false))) continue;
-      await requestSync(target, manual, false, true);
+      if (!manual && !autoSyncEnabled.current) continue;
+      try {
+        if (manual || syncIsDue(target, false)) await requestSync(target, manual, false, true);
+      } finally {
+        finishInitialCheck(target);
+      }
     }
   }, `${currentSyncTarget}:${Boolean(authSettings?.configured && authSettings.enabled)}`);
 
+  const awaitingCheck = (target: SyncTarget) => !isOffline && !showManualLoginModal &&
+    initialChecks.includes(target) && (authSettings === undefined || autoSyncEnabled.current);
+  const dashboardPending = awaitingCheck("dashboard");
   const snapshotExpired =
     data.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
     isExpired(data.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
@@ -1256,12 +1436,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const snapshotBlockedUntil = snapshotAvailability?.blockedUntil ?? 0;
   const snapshotBlocked = snapshotBlockedUntil > snapshotNow;
   useEffect(() => {
-    if (view !== "reference") return;
     let interval: number | undefined;
     const resetTimer = () => {
       window.clearInterval(interval);
-      if (snapshotBlocked && document.visibilityState !== "hidden") {
-        interval = window.setInterval(refreshSnapshotAvailability, 15_000);
+      if (document.visibilityState !== "hidden") {
+        interval = window.setInterval(refreshSnapshotAvailability, snapshotBlocked ? 15_000 : 30_000);
       }
     };
     const onVisibilityChange = () => {
@@ -1270,7 +1449,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     };
     const onStorage = (event: StorageEvent) => {
       if (document.visibilityState !== "hidden" &&
-        /^koan-plus-(?:snapshot-|notice-resolve-lease-)/.test(event.key ?? "")) refreshSnapshotAvailability();
+        /^koan-plus-(?:snapshot-|notice-resolve-lease-|sync-state-|grades-|light-refresh-|cle-refresh-)/.test(event.key ?? "")) refreshSnapshotAvailability();
     };
     resetTimer();
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1286,12 +1465,12 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     Math.ceil((snapshotBlockedUntil - snapshotNow) / (60 * 1000)),
   );
   const snapshotBlockedStatus = snapshotAvailability?.reason === "syncing"
-    ? "別の画面で掲示を同期中です"
+    ? t("別の画面で掲示を同期中です")
     : snapshotAvailability?.reason === "resolving"
-      ? "掲示を検索中です"
+      ? t("掲示を検索中です")
       : snapshotAvailability?.reason === "completed"
-        ? `掲示同期 ${fmtTime(data.snapshotUpdatedAt)}`
-        : `掲示同期の再試行まで約${snapshotWaitMinutes}分`;
+        ? msg.updated(fmtTime(data.snapshotUpdatedAt))
+        : msg.retryMinutes(snapshotWaitMinutes);
   const markNoticeRead = useCallback(async (openedNotice: Notice) => {
     const openedKey = noticeKey(openedNotice);
     if (!openedNotice.unread && !dataRef.current.notices.some((notice) => notice.unread && noticeKey(notice) === openedKey)) return;
@@ -1301,49 +1480,48 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         notice.unread && noticeKey(notice) === openedKey ? { ...notice, unread: false } : notice,
       ),
     }));
-    if (writeFailure) setStatus(writeFailure);
+    if (writeFailure) setStatus(writeFailure, "error");
   }, [commitKoanCache]);
 
-  const updateTimes = [
-    data.scheduleUpdatedAt,
-    data.futureScheduleUpdatedAt,
-    data.coursesUpdatedAt,
-    data.changesUpdatedAt,
-    data.futureChangesUpdatedAt,
-    data.surveysUpdatedAt,
-    data.noticesUpdatedAt,
-    cleData.coursesUpdatedAt,
-    cleData.tasksUpdatedAt,
-    cleData.messagesUpdatedAt,
-    cleData.taskStatusesUpdatedAt,
+  const resources: [Message, string | null | undefined, number][] = [
+    ["授業情報", data.coursesUpdatedAt, COURSES_REFRESH_TTL_MS],
+    ["時間割", data.scheduleUpdatedAt, SCHEDULE_REFRESH_TTL_MS],
+    ["直近の休講・変更", data.changesUpdatedAt, LIGHT_REFRESH_TTL_MS],
+    ["今後の時間割", data.futureScheduleUpdatedAt, FUTURE_SCHEDULE_REFRESH_TTL_MS],
+    ["今後の休講・変更", data.futureChangesUpdatedAt, FUTURE_CHANGES_REFRESH_TTL_MS],
+    ["アンケート", data.surveysUpdatedAt, SURVEYS_REFRESH_TTL_MS],
+    ["KOAN新着掲示", data.noticesUpdatedAt, LIGHT_REFRESH_TTL_MS],
+    ["CLEコース", cleData.coursesUpdatedAt, CLE_COURSES_TTL_MS],
+    ["課題", cleData.tasksUpdatedAt, CLE_TASKS_TTL_MS],
+    ["提出状況", cleData.taskStatusesUpdatedAt, CLE_TASK_STATUSES_TTL_MS],
+    ["CLEメッセージ", cleData.messagesUpdatedAt, CLE_MESSAGES_TTL_MS],
+    ["CLE連絡事項", cleData.announcementsUpdatedAt, CLE_ANNOUNCEMENTS_TTL_MS],
   ];
-  const latestUpdatedAt = updateTimes.every(Boolean) ? latestTimestamp(...updateTimes) : null;
-  // Status strings come from several refresh layers. Partial/cache-retained
-  // results are warnings, not hard failures: they must remain visible without
-  // turning the top bar into an assertive error alert.
-  const isBenign = (value: string) =>
-    !value || value.includes("キャッシュ表示中") || isPartialStatus(value) || BENIGN_STATUSES.has(value);
-  const showGradesError = !gradesLoading && !authChecking && !isBenign(gradesStatus);
-  const hasKoanError = !loading && !authChecking && !isBenign(status);
-  const hasCleError = !cleLoading && !authChecking && !isBenign(cleStatus);
-  const showGradesPartial = !showGradesError && isPartialStatus(gradesStatus);
-  const hasKoanPartial = !hasKoanError && isPartialStatus(status);
-  const hasClePartial = !hasCleError && isPartialStatus(cleStatus);
+  const hasStale = resources.some(([, stamp, ttl]) => stamp && !isSyncFresh(stamp, ttl, snapshotNow));
+  const timestamps = resources.flatMap(([, stamp]) => stamp && Number.isFinite(Date.parse(stamp)) ? [Date.parse(stamp)] : []);
+  const oldest = timestamps.length ? dates.time.format(Math.min(...timestamps)) : "";
+  const newest = timestamps.length ? dates.time.format(Math.max(...timestamps)) : "";
+  const updatedRange = oldest === newest ? newest : oldest + " – " + newest;
+  const showGradesError = !gradesLoading && !authChecking && gradesKind === "error";
+  const hasKoanError = !loading && !authChecking && koanKind === "error";
+  const hasCleError = !cleLoading && !authChecking && cleKind === "error";
+  const showGradesPartial = gradesKind === "partial";
+  const hasKoanPartial = koanKind === "partial" || (!koanLiveStatus && !!data.warnings?.length);
+  const hasClePartial = cleKind === "partial" || (cleKind === "normal" && !!cachedCleStatus && !cleLoading);
   const showUpdateError = hasKoanError || hasCleError;
   const showUpdatePartial = hasKoanPartial || hasClePartial;
-  const snapshotError = !isBenign(snapshotStatus) && !snapshotLoading;
+  const snapshotError = snapshotKind === "error" && !snapshotLoading;
   const snapshotPartial = !snapshotError && !snapshotLoading &&
-    (isPartialStatus(snapshotStatus) || data.snapshotComplete === false);
-  const snapshotPartialStatus = isPartialStatus(snapshotStatus) ? snapshotStatus : "掲示を一部取得できませんでした";
-
-  const autoLoginActive = Boolean(authSettings?.configured && authSettings.enabled);
+    (snapshotKind === "partial" || data.snapshotComplete === false);
+  const snapshotPartialStatus = snapshotKind === "partial" ? snapshotStatus : "掲示を一部取得できませんでした";
 
   // The same cache-first action is available on every screen. Fresh data never
   // triggers authentication, and deferred work remains visible without an error.
+  const refreshCurrent = useCallback(() => requestSync(currentSyncTarget, true), [requestSync, currentSyncTarget]);
   const topbarState = view === "reference" ? {
-    action: () => requestSync("reference", true),
+    action: refreshCurrent,
     busy: snapshotLoading,
-    label: snapshotLoading ? "更新中…" : "更新",
+    label: snapshotLoading ? t("更新中…") : t("更新"),
     status: snapshotLoading
       ? (progress || "掲示を同期しています")
       : snapshotError
@@ -1352,35 +1530,62 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
           ? snapshotBlockedStatus
           : snapshotPartial
             ? snapshotPartialStatus
-          : `最終更新 ${fmtTime(data.snapshotUpdatedAt)}${snapshotExpired ? " / 更新できます" : ""}`,
+          : msg.updated(fmtTime(data.snapshotUpdatedAt), snapshotExpired),
   } : view === "grades" ? {
-    action: () => requestSync("grades", true),
+    action: refreshCurrent,
     busy: gradesLoading || authChecking,
-    label: gradesLoading || authChecking ? "更新中…" : "更新",
+    label: gradesLoading || authChecking ? t("更新中…") : t("更新"),
     status: gradesLoading || authChecking
       ? (gradesStatus || "成績を取得しています")
       : showGradesError
         ? gradesStatus
         : showGradesPartial
           ? gradesStatus
-        : `最終更新 ${fmtTime(gradesData?.updatedAt ?? null)}`,
+        : msg.updated(fmtTime(gradesData?.updatedAt ?? null)),
   } : {
-    action: () => requestSync("dashboard", true),
+    action: refreshCurrent,
     busy: loading || cleLoading || authChecking,
-    label: loading || cleLoading || authChecking ? "更新中…" : "更新",
+    label: loading || cleLoading || authChecking ? t("更新中…") : t("更新"),
     status: loading || cleLoading || authChecking
       ? mergeStatuses(status, cleStatus) || "更新しています"
       : showUpdateError
         ? mergeStatuses(hasKoanError ? status : "", hasCleError ? cleStatus : "")
         : showUpdatePartial
           ? mergeStatuses(hasKoanPartial ? status : "", hasClePartial ? cleStatus : "")
-        : `最終更新 ${fmtTime(latestUpdatedAt)}`,
+        : msg.updated(updatedRange || t("未取得")),
   };
+  const refreshAt = useMemo(() => {
+    if (topbarState.busy || isOffline) return 0;
+    const retryAt = syncRetryAt(currentSyncTarget, true);
+    let availableAt: number;
+    if (currentSyncTarget === "dashboard") {
+      const times = dashboardRetryTimes(true, true, false, retryAt);
+      availableAt = Math.min(times.koan, times.cle);
+    } else if (currentSyncTarget === "reference") {
+      const expires = syncIsDue("reference", true) ? 0 : Date.parse(data.snapshotUpdatedAt!) + SNAPSHOT_TTL_MS;
+      availableAt = Math.max(expires, snapshotBlockedUntil, retryAt);
+    } else {
+      availableAt = syncIsDue("grades", true) ? Math.max(getGradesRetryAt(), retryAt) : Infinity;
+    }
+    return availableAt;
+  }, [currentSyncTarget, storedData, storedCleData, storedGradesData, freshnessClock, snapshotBlockedUntil,
+    topbarState.busy, isOffline, syncFeedback, dashboardRetryTimes, syncIsDue]);
   const activeSync = activeSyncs.includes(currentSyncTarget) ? currentSyncTarget : activeSyncs[0];
-  const currentFeedback = topbarState.busy ? "" : syncFeedback[currentSyncTarget];
+  const feedback = syncFeedback[currentSyncTarget];
+  const cached = refreshAt === Infinity;
+  const waiting = Number.isFinite(refreshAt) && refreshAt > snapshotNow && refreshAt < 8.64e15;
+  const currentFeedback = !topbarState.busy && feedback &&
+    (cached || waiting || feedback !== "直近の確認結果を、通信せずに表示しています") ? t(feedback) : "";
+  const currentIssue = currentSyncTarget === "dashboard" ? showUpdateError || showUpdatePartial
+    : currentSyncTarget === "reference" ? snapshotPartial || snapshotError : showGradesError;
+  const time = waiting ? Math.ceil(refreshAt / 60_000) * 60_000 : 0;
+  const refreshLabel = waiting ? t("更新可能時刻") + " " + (dates.compact.format(time) === dates.compact.format(snapshotNow)
+    ? dates.clock.format(time) : dates.time.format(time))
+    : cached ? currentIssue ? t("保存済み") : t("最新の状態")
+    : currentIssue && !topbarState.busy && !isOffline ? t("再試行") : topbarState.label;
   const topbarStatus = currentFeedback || (
     topbarState.busy && currentSyncTarget === "dashboard"
-      ? authChecking ? "ログイン状態を確認しています" : "授業・課題・連絡を確認しています"
+      ? authChecking ? t("ログイン状態を確認しています") : t("授業・課題・連絡を確認しています")
       : topbarState.status
   );
   const syncHasIssue = showUpdateError || showUpdatePartial || snapshotError || snapshotPartial || showGradesError || showGradesPartial;
@@ -1396,70 +1601,148 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     cleData.tasksUpdatedAt ||
     cleData.taskStatusesUpdatedAt,
   );
+  const displayNames = useMemo(() => buildCourseNames([
+    ...data.courses.filter(course => !CANCELLED_COURSE.test(course.title)).map(course => course.title),
+    ...data.schedule.filter(item => !item.kind || item.kind === "course").map(item => item.title),
+    ...data.changes.map(item => item.course),
+    ...data.surveys.map(item => item.courseName),
+    ...cleData.courses.map(course => course.name),
+    ...cleData.tasks.map(item => item.courseName),
+    ...cleData.messages.map(item => item.courseName),
+    ...(cleData.announcements ?? []).map(item => item.courseName),
+  ]), [data.courses, data.schedule, data.changes, data.surveys, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements]);
   const showCourseContext = view === "dashboard" || view === "courses" || view === "tasks";
   const courses = useMemo(() => showCourseContext ? buildCourseSummaries(data, cleData) : [],
-    [data, cleData, showCourseContext]);
+    [data.courses, data.changes, data.notices, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements, showCourseContext]);
   const selectedCourse = courses.find((course) => course.code === selectedCourseCode);
   const selectedCleId = selectedCourse?.cleCourse?.courseId;
   const activeMaterials = Boolean(selectedCleId && materialCourse?.cleCourse?.courseId === selectedCleId);
-  const selectedMaterials = activeMaterials ? materialList : selectedCleId ? getCachedCourseMaterials(selectedCleId) : null;
+  const selectedMaterials = useMemo(() =>
+    activeMaterials ? materialList : selectedCleId ? getCachedCourseMaterials(selectedCleId) : null,
+    [activeMaterials, materialList, selectedCleId]);
   const selectedMaterialError = activeMaterials ? materialError : selectedMaterials?.complete === false
     ? selectedMaterials.warnings?.join(" / ") || "資料一覧の一部を取得できていません。"
     : "";
-  const cleIssue = hasCleError || hasClePartial ? cleStatus : "";
-  const koanState = (name: string, timestamp: string | null, resource: RegExp): CollectionState => ({
-    name, loaded: Boolean(timestamp), loading: loading || authChecking,
-    issue: hasKoanError ? status : (data.warnings || []).filter((warning) => resource.test(warning)).join(" / "),
-  });
-  const tasksState: CollectionState = {
-    name: "課題", loaded: Boolean(cleData.tasksUpdatedAt), loading: cleLoading || authChecking,
-    issue: cleCollectionIssue(cleData, "tasks", cleIssue),
-  };
-  const communicationStates: CollectionState[] = [
+  const cleIssue = hasCleError ? cleStatus : "";
+  const koanError = hasKoanError ? status : "";
+  const { noticeState, surveyState, scheduleState, futureScheduleState, courseState } = useMemo(() => {
+    const koanState = (name: string, timestamp: string | null, resource: RegExp): CollectionState => {
+      const issue = koanError || (data.warnings || []).filter(warning => resource.test(warning)).join(" / ");
+      return {
+        name, loaded: Boolean(timestamp), issue,
+        loading: loading || authChecking || (dashboardPending && !timestamp && !issue),
+      };
+    };
+    return {
+      noticeState: koanState(t("掲示"), data.noticesUpdatedAt || data.snapshotUpdatedAt, /掲示/),
+      surveyState: koanState(t("アンケート"), data.surveysUpdatedAt, /アンケート/),
+      scheduleState: koanState(t("時間割"), data.scheduleUpdatedAt, /時間割/),
+      futureScheduleState: koanState(t("時間割"), data.futureScheduleUpdatedAt, /時間割/),
+      courseState: koanState(t("授業情報"), data.coursesUpdatedAt, /履修授業/),
+    };
+  }, [t, dashboardPending, loading, authChecking, koanError, data.warnings, data.noticesUpdatedAt, data.snapshotUpdatedAt,
+    data.surveysUpdatedAt, data.scheduleUpdatedAt, data.futureScheduleUpdatedAt, data.coursesUpdatedAt]);
+  const taskIssue = cleCollectionIssue(cleData, "tasks", cleIssue);
+  const tasksState = useMemo<CollectionState>(() => ({
+    name: t("課題"), loaded: Boolean(cleData.tasksUpdatedAt), issue: taskIssue,
+    loading: cleLoading || authChecking || (dashboardPending && !cleData.tasksUpdatedAt && !taskIssue),
+  }), [t, dashboardPending, cleData.tasksUpdatedAt, cleLoading, authChecking, taskIssue]);
+  const messageIssue = cleCollectionIssue(cleData, "messages", cleIssue);
+  const messagesLoaded = Boolean(cleData.coursesUpdatedAt && cleData.messagesUpdatedAt && cleData.announcementsUpdatedAt);
+  const communicationStates = useMemo<CollectionState[]>(() => [
     {
-      name: "連絡",
-      loaded: Boolean(cleData.messagesUpdatedAt && cleData.announcementsUpdatedAt),
-      loading: cleLoading || authChecking,
-      issue: cleCollectionIssue(cleData, "messages", cleIssue),
+      name: t("連絡"), loaded: messagesLoaded, issue: messageIssue,
+      loading: cleLoading || authChecking || (dashboardPending && !messagesLoaded && !messageIssue),
     },
-    koanState("掲示", data.noticesUpdatedAt || data.snapshotUpdatedAt, /掲示/),
-  ];
-  const detail = selectedCourse && <CourseDetail
+    noticeState,
+  ], [t, dashboardPending, messagesLoaded, cleLoading, authChecking, messageIssue, noticeState]);
+  const dashboardStates = useMemo(() => [...communicationStates, courseState], [communicationStates, courseState]);
+  const resetCaches = useCallback((groups: CacheGroup[]) => {
+    const result = clearCacheGroups(groups);
+    for (const key of CACHE_KEYS) {
+      if (!result.removed.includes(key)) continue;
+      cacheRaw.current[key] = null;
+      unsavedResources.current.delete(key);
+      if (key === KOAN_CACHE_KEY) {
+        dataRef.current = EMPTY;
+        setData(EMPTY);
+        setKoanPreview(null);
+        setStatus("");
+        setSnapshotStatus("");
+        requestedSyncs.current.delete("reference");
+      } else if (key === CLE_CACHE_KEY) {
+        cleDataRef.current = EMPTY_CLE_DATA;
+        setCleData(EMPTY_CLE_DATA);
+        setClePreview(null);
+        setCleStatus("");
+        setSeen({});
+      } else {
+        gradesDataRef.current = null;
+        setGradesData(null);
+        setGradesStatus("");
+        requestedSyncs.current.delete("grades");
+      }
+    }
+    if (groups.includes("koan") || groups.includes("cle")) requestedSyncs.current.delete("dashboard");
+    if (groups.includes("materials") || groups.includes("cle")) {
+      setMaterialCourse(null);
+      setMaterialList(null);
+      setMaterialError("");
+      setDownloadFeedback(new Map());
+    }
+    setSyncFeedback({});
+    return result.ok;
+  }, []);
+  const onAuthSettingsChange = useCallback((next: AuthSettings) => {
+    initialLogin.current = null;
+    setAuthSettings(next);
+  }, []);
+  const onOpenMaterials = useCallback(() => {
+    if (selectedCourse) void openMaterials(selectedCourse);
+  }, [openMaterials, selectedCourse]);
+  const detail = useMemo(() => selectedCourse && <CourseDetail
     key={selectedCourse.code}
     course={selectedCourse}
-    weekly={view === "courses"}
+    seen={seen}
     snapshotNotices={data.notices}
     tasksState={tasksState}
     communicationStates={communicationStates}
     onRetry={update}
     onClose={closeCourse}
     onOpenNotice={markNoticeRead}
-    onOpenAnnouncement={setSelectedAnnouncement}
+    onOpenAnnouncement={openAnnouncement}
     materials={selectedMaterials}
     materialsPanel={selectedCleId && (activeMaterials || selectedMaterials) ? <CourseMaterialsContent
+      key={selectedMaterials ? downloadKey(selectedMaterials) : selectedCleId}
       list={selectedMaterials} loading={activeMaterials && materialLoading}
-      error={[selectedMaterialError, materialDownloadError?.courseId === selectedCleId && materialDownloadError.message].filter(Boolean).join(" / ")}
-      downloadingId={materialDownloadingId} batchProgress={materialBatchProgress}
-      onDownload={(material) => void downloadMaterial(selectedCleId, material)}
-      onDownloadAll={() => selectedMaterials && void downloadAllMaterials(selectedCourse, selectedMaterials)}
+      error={selectedMaterialError} busy={materialsBusy}
+      feedback={selectedMaterials ? downloadFeedback.get(downloadKey(selectedMaterials)) : undefined}
+      active={selectedMaterials && activeDownload?.key === downloadKey(selectedMaterials) ? activeDownload : null}
+      onDownload={(material) => selectedMaterials && void downloadMaterial(selectedMaterials, material)}
+      onDownloadAll={(retry, ids) => selectedMaterials && void downloadAllMaterials(selectedCourse, selectedMaterials, retry, ids)}
       onRefresh={() => void openMaterials(selectedCourse, true)}
     /> : null}
     materialsBusy={materialsBusy}
-    onOpenMaterials={() => void openMaterials(selectedCourse)}
-  />;
+    onOpenMaterials={onOpenMaterials}
+  />, [selectedCourse, seen, data.notices, tasksState, communicationStates, update, closeCourse,
+    markNoticeRead, openAnnouncement, selectedMaterials, selectedCleId, activeMaterials, materialLoading,
+    selectedMaterialError, materialsBusy, downloadFeedback, activeDownload, downloadMaterial, downloadAllMaterials,
+    openMaterials, onOpenMaterials]);
 
   return (
+    <NavigationContext.Provider value={navigation}>
+    <CourseNames.Provider value={displayNames}>
     <div className="app-shell">
       <a
         className="skip-link"
         href="#main-content"
-        onClick={() => document.getElementById("main-content")?.focus()}
+        onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus(); }}
       >
-        本文へ移動
+        {t("本文へ移動")}
       </a>
       <header className={`app-topbar${activeSync ? " is-syncing" : ""}`}>
-        {activeSync && <span className="sync-sweep-track" aria-hidden="true" />}
-        <h1 className="sr-only" ref={pageTitleRef} tabIndex={-1}>{appViews[view]}</h1>
+        <span className="sync-sweep-track" data-active={!!activeSync} aria-hidden="true" />
+        <h1 className="sr-only" ref={pageTitleRef} tabIndex={-1}>{t(appViews[view])}</h1>
         <Navigation onViewChange={changeView} view={view} />
         <div className="topbar-actions">
           <div className="update-group">
@@ -1475,11 +1758,12 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             }}>
               <summary className={syncHasIssue ? "has-issue" : ""}>
                 <span className={`sync-indicator${activeSync ? " is-active" : ""}`} aria-hidden="true" />
-                <span role="status" aria-live="polite">{isOffline ? "オフライン · 保存済みを表示" : activeSync
-                  ? `${({ dashboard: "ホーム", reference: "掲示", grades: "成績" })[activeSync]}を同期中`
-                  : status === ONBOARDING_LOGIN_FAILED ? "自動ログイン失敗・設定で修正"
-                  : currentFeedback || (syncHasIssue ? "一部の情報を更新できませんでした" : topbarStatus)}</span>
-                <span className="sr-only">同期の詳細</span>
+                <span role="status" aria-live="polite">{isOffline ? t("オフライン · 保存済みを表示") : activeSync
+                  ? msg.syncing(t(appViews[activeSync]))
+                  : status === ONBOARDING_LOGIN_FAILED ? t("自動ログイン失敗・設定で修正")
+                  : currentFeedback || (syncHasIssue ? t("一部の情報を更新できませんでした")
+                    : currentSyncTarget === "dashboard" && hasStale ? t("一部の情報が古くなっています") : topbarStatus)}</span>
+                <span className="sr-only">{t("同期の詳細")}</span>
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
                   width="14"
@@ -1496,16 +1780,26 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
                   <path d="m6 9 6 6 6-6" />
                 </svg>
               </summary>
-              <div className="sync-popover" aria-label="同期の詳細">
-                <div className="sync-popover-heading"><strong>同期の状態</strong><span>保存済みの情報は引き続き閲覧できます</span></div>
-                {isOffline && <p className="sync-offline-note">{autoLoginActive || requestedSyncs.current.size > 0 ? "接続後に自動同期を再開します。" : "接続後に更新できます。"}</p>}
-                <SourceStatus source="KOAN" loaded={koanLoaded} loading={loading || authChecking} error={hasKoanError} status={status} updatedAt={latestTimestamp(data.lightUpdatedAt, data.surveysUpdatedAt, data.noticesUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
-                <SourceStatus source="CLE" loaded={cleLoaded} loading={cleLoading} error={hasCleError} status={cleStatus} updatedAt={latestTimestamp(cleData.updatedAt, cleData.messagesUpdatedAt, cleData.tasksUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
-                <SourceStatus source="掲示" loaded={Boolean(data.snapshotUpdatedAt)} loading={snapshotLoading} error={snapshotError} status={snapshotPartial ? snapshotPartialStatus : snapshotStatus} updatedAt={data.snapshotUpdatedAt} stale={snapshotExpired} onRetry={() => void requestSync("reference", true)} />
-                <SourceStatus source="成績" loaded={Boolean(gradesData)} loading={gradesLoading} error={showGradesError} status={gradesStatus} updatedAt={gradesData?.updatedAt ?? null} onRetry={() => void requestSync("grades", true)} />
+              <div className="sync-popover" aria-label={t("同期の詳細")}>
+                <div className="sync-popover-heading"><strong>{t("同期の状態")}</strong><span>{t("保存済みの情報は引き続き閲覧できます")}</span></div>
+                {isOffline && <p className="sync-offline-note">{autoSyncEnabled.current || requestedSyncs.current.size > 0 ? t("接続後に自動同期を再開します。") : t("接続後に更新できます。")}</p>}
+                <SourceStatus source="KOAN" loaded={koanLoaded} loading={loading || authChecking} error={hasKoanError} partial={hasKoanPartial} status={status} updatedAt={latestTimestamp(data.lightUpdatedAt, data.surveysUpdatedAt, data.noticesUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
+                <SourceStatus source="CLE" loaded={cleLoaded} loading={cleLoading} error={hasCleError} partial={hasClePartial} status={cleStatus} updatedAt={latestTimestamp(cleData.updatedAt, cleData.messagesUpdatedAt, cleData.tasksUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
+                <SourceStatus source={t("掲示")} loaded={Boolean(data.snapshotUpdatedAt)} loading={snapshotLoading} error={snapshotError} partial={snapshotPartial} status={snapshotPartial ? snapshotPartialStatus : snapshotStatus} updatedAt={data.snapshotUpdatedAt} stale={snapshotExpired} onRetry={() => void requestSync("reference", true)} />
+                <SourceStatus source={t("成績")} loaded={Boolean(gradesData)} loading={gradesLoading} error={showGradesError} partial={showGradesPartial} status={gradesStatus} updatedAt={gradesData?.updatedAt ?? null} onRetry={() => void requestSync("grades", true)} />
+                <dl className="sync-times">
+                  {resources.map(([name, stamp, ttl]) => <div key={name}>
+                    <dt>{t(name)}</dt>
+                    <dd data-stale={!!stamp && !isSyncFresh(stamp, ttl, snapshotNow)}>
+                      {stamp && !isSyncFresh(stamp, ttl, snapshotNow) && t("要更新") + " · "}{fmtTime(stamp)}
+                    </dd>
+                  </div>)}
+                </dl>
               </div>
             </details>
             <button
+              aria-label={topbarState.label}
+              aria-description={refreshLabel === topbarState.label ? undefined : refreshLabel}
               className={topbarState.busy ? "is-loading" : ""}
               type="button"
               disabled={topbarState.busy}
@@ -1529,7 +1823,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
                 <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
                 <path d="M8 16H3v5" />
               </svg>
-              {topbarState.label}
+              {refreshLabel}
             </button>
           </div>
           <ThemeToggle onToggle={toggleTheme} theme={theme} />
@@ -1539,16 +1833,18 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       <main
         className={view === "dashboard" ? "dashboard-layout" : "page-layout"}
         id="main-content"
+        data-initial-check={awaitingCheck(currentSyncTarget) || undefined}
         tabIndex={-1}
       >
         {view === "dashboard" ? (
           <Dashboard
             cleData={cleData}
             tasksState={tasksState}
-            surveyState={koanState("アンケート", data.surveysUpdatedAt, /アンケート/)}
-            scheduleState={koanState("時間割", data.scheduleUpdatedAt, /時間割/)}
-            futureScheduleState={koanState("時間割", data.futureScheduleUpdatedAt, /時間割/)}
-            communicationStates={communicationStates}
+            surveyState={surveyState}
+            scheduleState={scheduleState}
+            futureScheduleState={futureScheduleState}
+            noticeState={noticeState}
+            communicationStates={dashboardStates}
             courses={courses}
             detail={detail}
             selectedCode={selectedCourse?.code}
@@ -1560,28 +1856,27 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             data={data}
             onOpenNotice={markNoticeRead}
             onSelectCourse={selectCourse}
-            onOpenAnnouncement={setSelectedAnnouncement}
+            onOpenAnnouncement={openAnnouncement}
           />
         ) : view === "courses" ? (
           <CoursesPage
             courses={courses}
-            state={koanState("授業情報", data.coursesUpdatedAt, /履修授業/)}
+            onRetry={update}
+            state={courseState}
             selectedCode={selectedCourse?.code}
             onSelectCode={selectCourse}
             detail={detail}
           />
         ) : view === "tasks" ? (
           <TasksPage tasks={cleData.tasks} state={tasksState} onRetry={update}
-            filters={taskFiltersRef} seen={seen} courses={courses}
-            onSelectCourse={(code, trigger) => {
-              changeView("courses");
-              selectCourse(code, trigger);
-            }} />
+            key={restoration} seen={seen} courses={courses} onSelectCourse={selectCourse} />
         ) : view === "reference" ? (
           <ReferenceDesk
-            filters={referenceFilters}
+            key={restoration}
+            onRetry={topbarState.action}
             allNotices={data.notices}
-            loading={snapshotLoading}
+            loading={snapshotLoading || (awaitingCheck("reference") && !snapshotError && !snapshotPartial &&
+              !data.snapshotUpdatedAt && !data.noticesUpdatedAt)}
             error={snapshotError ? snapshotStatus : ""}
             partial={snapshotPartial}
             loaded={Boolean(data.snapshotUpdatedAt || data.noticesUpdatedAt)}
@@ -1590,34 +1885,34 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
           />
         ) : view === "grades" ? (
           <Grades
+            onRetry={topbarState.action}
             data={gradesData}
-            loading={gradesLoading || authChecking}
-            status={gradesStatus}
+            loading={!gradesData && (gradesLoading || authChecking || (awaitingCheck("grades") && !showGradesError))}
+            error={showGradesError}
           />
         ) : view === "settings" ? (
           <Settings
+            resetCaches={resetCaches}
+            syncing={!!activeSync || materialLoading || materialsBusy || authChecking || loading || snapshotLoading || gradesLoading || cleLoading}
             initialSettings={authSettings}
             initialSettingsError={authSettings === null ? authSettingsError : ""}
-            onAuthSettingsChange={(next) => {
-              initialLogin.current = null;
-              setAuthSettings(next);
-            }}
+            onAuthSettingsChange={onAuthSettingsChange}
           />
         ) : null}
       </main>
 
-      {showManualLoginModal && (
+      <DialogPresence>{showManualLoginModal && (
         <Modal labelledBy="manual-login-title" onDismiss={cancelManualLogin}>
-          <h3 className="modal-title" id="manual-login-title">手動でログインを行いますか</h3>
+          <h3 className="modal-title" id="manual-login-title">{t("手動でログインを行いますか")}</h3>
           <p className="modal-text">
-            自動ログインが無効、またはログイン情報が設定されていないため、大阪大学の公式ログイン画面（新しいタブ）を開いて手動でログインする必要があります。
+            {t("自動ログインが無効、またはログイン情報が設定されていないため、大阪大学の公式ログイン画面（新しいタブ）を開いて手動でログインする必要があります。")}
           </p>
           <p className="modal-note">
-            ※ログインが完了すると、自動的にこのダッシュボードに戻り、データが取得されます。（IDやパスワードは保存されません）
+            {t("※ログインが完了すると、自動的にこのダッシュボードに戻り、データが取得されます。（IDやパスワードは保存されません）")}
           </p>
           <div className="modal-actions">
             <button className="modal-btn cancel" onClick={cancelManualLogin} type="button">
-              キャンセル
+              {t("キャンセル")}
             </button>
             <button className="modal-btn confirm" onClick={() => {
               setShowManualLoginModal(false);
@@ -1629,17 +1924,19 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
                 void requestSync("dashboard", true, true);
               }
             }} type="button">
-              ログイン画面を開く
+              {t("ログイン画面を開く")}
             </button>
           </div>
         </Modal>
-      )}
+      )}</DialogPresence>
 
-      {selectedAnnouncement && (
+      <DialogPresence>{selectedAnnouncement && (
         <AnnouncementModal announcement={selectedAnnouncement} onClose={closeAnnouncement} />
-      )}
+      )}</DialogPresence>
 
     </div>
+    </CourseNames.Provider>
+    </NavigationContext.Provider>
   );
 }
 
@@ -1649,30 +1946,33 @@ const AnnouncementModal = memo(function AnnouncementModal({
   announcement: CleAnnouncement;
   onClose: () => void;
 }) {
+  const { t, dates } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
   const [sanitization, setSanitization] = useState<{ body: string; html: string | null } | null>(null);
   const { body } = announcement;
   const result = sanitization?.body === body ? sanitization : null;
   useEffect(() => {
     let active = true;
     void import("dompurify").then(({ default: purifier }) => {
-      if (active) setSanitization({ body, html: purifier.sanitize(body) });
+      if (active) setSanitization({ body, html: purifier.sanitize(withoutInlineHandlers(body)) });
     }).catch(() => {
       if (active) setSanitization({ body, html: null });
     });
     return () => { active = false; };
   }, [body]);
 
+  if (!result) return null;
   return (
     <Modal className="announcement-modal" labelledBy="announcement-modal-title" onDismiss={onClose}>
       <h3 className="modal-title" id="announcement-modal-title">{announcement.title}</h3>
-      <p className="modal-meta">{courseDisplayName(announcement.courseName)} / {fmtDue(announcement.created)}</p>
-      {result?.html === null ? (
+      <p className="modal-meta">{courseDisplayName(announcement.courseName)} / {announcement.created ? dates.due.format(new Date(announcement.created)) : t("期限なし")}</p>
+      {result.html === null ? (
         <div className="announcement-modal-body markdown-body">{body}</div>
       ) : (
-        <div className="announcement-modal-body markdown-body" dangerouslySetInnerHTML={{ __html: result?.html ?? "" }} />
+        <div className="announcement-modal-body markdown-body" dangerouslySetInnerHTML={{ __html: result.html }} />
       )}
       <div className="modal-actions">
-        <button className="modal-btn cancel" onClick={onClose} type="button">閉じる</button>
+        <button className="modal-btn cancel" onClick={onClose} type="button">{t("閉じる")}</button>
       </div>
     </Modal>
   );
@@ -1720,10 +2020,12 @@ const Navigation = memo(function Navigation({
   onViewChange: (view: AppView) => void;
   view: AppView;
 }) {
+  const { t } = useLocale();
+  const nav = useSelectionIndicator<HTMLElement>(view);
   return (
     <div className="app-navigation">
       <AppBrand />
-      <nav className="app-nav" aria-label="画面切替">
+      <nav ref={nav} className="app-nav" aria-label={t("画面切替")}>
         {(Object.keys(appViews) as AppView[]).map((key) => (
           <button aria-current={view === key ? "page" : undefined}
             key={key} onClick={() => onViewChange(key)} type="button">
@@ -1731,7 +2033,7 @@ const Navigation = memo(function Navigation({
               stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
               {navigationIcons[key]}
             </svg>
-            {appViews[key]}
+            {t(appViews[key])}
           </button>
         ))}
       </nav>
@@ -1740,6 +2042,7 @@ const Navigation = memo(function Navigation({
 });
 
 const OfficialLinks = memo(function OfficialLinks() {
+  const { t } = useLocale();
   const firefox = useMemo(isFirefoxDataConsentEnv, []);
   const contactUrl = useMemo(() => getContactUrl(!firefox), [firefox]);
   const handleContactClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -1747,7 +2050,10 @@ const OfficialLinks = memo(function OfficialLinks() {
     event.preventDefault();
     // permission確認後ではpopupが遮断され得るため、Firefoxのuser activation中に空タブを確保する。
     const contactWindow = window.open("about:blank", "_blank");
-    if (contactWindow) contactWindow.opener = null;
+    if (contactWindow) {
+      contactWindow.opener = null;
+      showTabTransition(contactWindow, t("お問い合わせ"), t("お問い合わせフォームを開いています…"));
+    }
     void hasDataCollectionPermission("technicalAndInteraction").then((includeUserAgent) => {
       const url = getContactUrl(includeUserAgent);
       if (contactWindow && !contactWindow.closed) {
@@ -1760,10 +2066,10 @@ const OfficialLinks = memo(function OfficialLinks() {
 
   return (
     <section className="official-links">
-      <h2>外部リンク</h2>
+      <h2>{t("外部リンク")}</h2>
       <AuthenticatedLink href={PORTAL_URL}>KOAN ↗</AuthenticatedLink>
       <AuthenticatedLink href={CLE_MESSAGES_URL}>CLE ↗</AuthenticatedLink>
-      <ExternalLink href={contactUrl} onClick={firefox ? handleContactClick : undefined}>お問い合わせ<span aria-hidden="true"> ↗</span></ExternalLink>
+      <ExternalLink href={contactUrl} onClick={firefox ? handleContactClick : undefined}>{t("お問い合わせ")}<span aria-hidden="true"> ↗</span></ExternalLink>
     </section>
   );
 });
@@ -1771,13 +2077,16 @@ const OfficialLinks = memo(function OfficialLinks() {
 // Normal navigation starts immediately. If the session expired, the official
 // page redirects to login and auth-content.js applies the user's saved settings.
 function AuthenticatedLink(props: Omit<AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & { href: string }) {
-  const href = academicLinkUrl(props.href);
-  if (!href) return <span className={props.className}>{props.children}<span className="inline-error" role="alert">リンク先を確認できませんでした。</span></span>;
-  return <ExternalLink {...props} href={href} />;
+  const { t } = useLocale();
+  const href = useMemo(() => academicLinkUrl(props.href), [props.href]);
+  if (!href) return <span className={props.className}>{props.children}<span className="inline-error" role="alert">{t("リンク先を確認できませんでした。")}</span></span>;
+  const prepare = () => prepareAcademicConnection(href);
+  return <ExternalLink onPointerEnter={prepare} onFocus={prepare} {...props} href={href} />;
 }
 
 function NewTabNotice() {
-  return <span className="sr-only">（新しいタブで開きます）</span>;
+  const { t } = useLocale();
+  return <span className="sr-only">{t("（新しいタブで開きます）")}</span>;
 }
 
 function ExternalLink({
@@ -1802,24 +2111,52 @@ const EMPTY_AUTH_SETTINGS: AuthSettings = {
   idHint: "",
 };
 
+function Disclosure({ title, className = "", children }: {
+  title: ReactNode; className?: string; children: ReactNode;
+}) {
+  // Keep margins and padding inside the collapsing grid row so it can reach zero.
+  return <details className={`settings-details-accordion ${className}`}>
+    <summary>{title}</summary>
+    <div>{children}</div>
+  </details>;
+}
+
+const groupLabels = { koan: "KOAN", cle: "CLE", grades: "成績", materials: "資料" } as const;
 const Settings = memo(function Settings({
+  resetCaches, syncing,
   initialSettings,
   initialSettingsError,
   onAuthSettingsChange,
 }: {
+  resetCaches: (groups: CacheGroup[]) => boolean;
+  syncing: boolean;
   initialSettings: AuthSettings | null | undefined;
   initialSettingsError: string;
   onAuthSettingsChange: (settings: AuthSettings) => void;
 }) {
+  const { t, language, diagnostic } = useLocale();
   const [settings, setSettings] = useState(initialSettings ?? EMPTY_AUTH_SETTINGS);
   const [id, setId] = useState("");
   const [password, setPassword] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
   const [mfaConsent, setMfaConsent] = useState(initialSettings?.mfaEnabled ?? false);
   const [mfaEnabled, setMfaEnabled] = useState(initialSettings?.mfaEnabled ?? false);
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState<string | { key: Message; detail: string; localOnly?: boolean }>("");
   const [saving, setSaving] = useState(false);
   const [editingCredentials, setEditingCredentials] = useState(false);
+  const [editRecord, setEditRecord] = useState<AuthSettings | null>(null);
+  const beginCredentialEdit = async () => {
+    setSaving(true);
+    try {
+      const record = await readCredentialEdit();
+      setEditRecord(record);
+      setEditingCredentials(true);
+    } catch {
+      setStatus("保存情報が変更されました。再確認してください。");
+    } finally {
+      setSaving(false);
+    }
+  };
   const [setupStarted, setSetupStarted] = useState(false);
   const [setupStep, setSetupStep] = useState<1 | 2 | 3>(1);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -1828,9 +2165,11 @@ const Settings = memo(function Settings({
     totpSecret: string;
     temporaryCancelCode: string;
   } | null>(null);
+  // Until the first read, the MFA card cannot know whether it is registered.
+  const [mfaSecretsLoaded, setMfaSecretsLoaded] = useState(false);
   const [showCancelCode, setShowCancelCode] = useState(false);
   const [showMfaSecret, setShowMfaSecret] = useState(false);
-  const [mfaCopyStatus, setMfaCopyStatus] = useState("");
+  const [mfaCopyStatus, setMfaCopyStatus] = useState<Message | "">("");
   const [showMfaWizardModal, setShowMfaWizardModal] = useState(false);
   const [mfaWizardStep, setMfaWizardStep] = useState<"consent" | "registering" | "qr">("consent");
   const [mfaConsentChecked1, setMfaConsentChecked1] = useState(false);
@@ -1840,9 +2179,19 @@ const Settings = memo(function Settings({
   const mfaRegistrationTabIdRef = useRef<number | null>(null);
   const mfaRegistrationCleanupRef = useRef<(() => void) | null>(null);
   const settingsMountedRef = useRef(true);
+  const { state: { dataOpen }, navigate } = useContext(NavigationContext)!;
+  const setDataOpen = (value: boolean) => navigate({ dataOpen: value });
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [manageMfa, setManageMfa] = useState(false);
   const [storageUsage, setStorageUsage] = useState<ReturnType<typeof getStorageUsage> | null>(null);
   const [showCacheDeleteModal, setShowCacheDeleteModal] = useState(false);
-  const [cacheClearing, setCacheClearing] = useState(false);
+  const [groups, setGroups] = useState<CacheGroup[]>([]);
+  const [toast, setToast] = useState(false);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const readSavedMfaSecrets = useCallback(async () => {
     try {
@@ -1850,8 +2199,8 @@ const Settings = memo(function Settings({
       if (secrets.configured && secrets.totpSecret) {
         return { totpSecret: secrets.totpSecret, temporaryCancelCode: secrets.temporaryCancelCode || "" };
       }
-    } catch (error) {
-      console.error("Failed to load saved MFA secrets:", error);
+    } catch {
+      console.error("KOAN Plus: MFA read failed");
     }
     return null;
   }, []);
@@ -1862,6 +2211,7 @@ const Settings = memo(function Settings({
       const secrets = await readSavedMfaSecrets();
       applyAuthSettings(next);
       setSavedSecrets(secrets);
+      setMfaSecretsLoaded(true);
       onAuthSettingsChange(next);
       return secrets;
     } catch (error) {
@@ -1885,7 +2235,10 @@ const Settings = memo(function Settings({
     applyAuthSettings(initialSettings);
     let active = true;
     void readSavedMfaSecrets().then((secrets) => {
-      if (active && appliedAuthSettings.current === initialSettings) setSavedSecrets(secrets);
+      if (active && appliedAuthSettings.current === initialSettings) {
+        setSavedSecrets(secrets);
+        setMfaSecretsLoaded(true);
+      }
     });
     return () => {
       active = false;
@@ -1920,19 +2273,21 @@ const Settings = memo(function Settings({
   const maskedCancelCode = savedSecrets?.temporaryCancelCode ? "••••••••" : "";
   const check = useCredentialCheck(settings.configured ? "保存" : "次へ");
   const { ready, confirmLabel } = check;
-  const canConfirm = !saving && !check.active && Boolean(id.trim() && password);
+  const editGeneration = editingCredentials ? editRecord?.editGeneration : undefined;
+  const savedGeneration = !id.trim() ? editGeneration : undefined;
+  const canConfirm = !saving && !check.active && Boolean((id.trim() || savedGeneration) && password);
   const canFinishSetup = ready && canConfirm && (!mfaEnabled || (mfaConsent && Boolean(hasSavedMfa || totpSecret.trim())));
   const credentialFields = (
     <>
       <div className="settings-grid">
         <label>
-          <span>大阪大学個人ID</span>
+          <span>{t("大阪大学個人ID")}</span>
           <input autoComplete="username" disabled={saving || check.active}
-            placeholder={settings.configured ? "保存済み: " + settings.idHint : ""}
+            placeholder={editGeneration ? t("保存済みのIDを使用") + " · " + editRecord?.idHint : ""}
             onChange={event => { check.reset(); setId(event.target.value); }} value={id} />
         </label>
         <label>
-          <span>パスワード</span>
+          <span>{t("パスワード")}</span>
           <input autoComplete="current-password" type="password" disabled={saving || check.active}
             onChange={event => { check.reset(); setPassword(event.target.value); }} value={password} />
         </label>
@@ -1940,17 +2295,17 @@ const Settings = memo(function Settings({
       <div role="status" className="credential-check">{check.message}{check.diagnostic && <code> {check.diagnostic}</code>}</div>
     </>
   );
-  const canSaveManualTotp = !saving && settings.mfaEnabled && Boolean(totpSecret.trim());
+  const canSaveManualTotp = !saving && Boolean(totpSecret.trim());
 
   const refreshStorageUsage = () => setStorageUsage(getStorageUsage());
-  const managedStorageBytes = storageUsage?.entries.reduce(
-    (total, entry) => entry.managed ? total + entry.utf8Bytes : total, 0,
+  const cacheBytes = storageUsage?.entries.reduce(
+    (total, entry) => entry.cache ? total + entry.utf8Bytes : total, 0,
   ) ?? 0;
 
   const exportCache = () => {
     const result = exportCacheJson();
     if (!result.ok) {
-      setStatus(`キャッシュを書き出せませんでした: ${result.error.message}`);
+      setStatus({ key: "キャッシュを書き出せませんでした。", detail: result.error.message, localOnly: true });
       return;
     }
     try {
@@ -1963,24 +2318,22 @@ const Settings = memo(function Settings({
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
       refreshStorageUsage();
-      setStatus(`キャッシュを書き出しました（${formatStorageBytes(result.bytes)}）。認証情報は含まれていません。`);
+      setStatus({ key: "キャッシュを書き出しました。認証情報は含まれていません。", detail: formatStorageBytes(result.bytes) });
     } catch (error) {
-      setStatus(`キャッシュを書き出せませんでした: ${error instanceof Error ? error.message : String(error)}`);
+      setStatus({ key: "キャッシュを書き出せませんでした。", detail: error instanceof Error ? error.message : String(error), localOnly: true });
     }
   };
 
+  const selectedKeys = selectedCacheKeys(groups);
+  const selectedBytes = storageUsage?.entries.reduce((sum, item) =>
+    sum + (selectedKeys.includes(item.key) ? item.utf8Bytes : 0), 0) ?? 0;
   const clearCache = () => {
-    setCacheClearing(true);
-    const result = clearCacheStorage();
+    if (syncing || !groups.length) return;
+    const ok = resetCaches(groups);
     refreshStorageUsage();
     setShowCacheDeleteModal(false);
-    setCacheClearing(false);
-    if (!result.ok) {
-      setStatus(`キャッシュの削除に一部失敗しました（${result.failed.length}件）。表示中のデータは保持されています。`);
-      return;
-    }
-    setStatus(`キャッシュを${result.removed.length}件削除しました。認証情報・テーマ・同意は保持されます。`);
-    window.setTimeout(() => window.location.reload(), 150);
+    setToast(ok);
+    setStatus(ok ? "" : "一部のデータを削除できませんでした。");
   };
 
   const startAutoCollect = async () => {
@@ -2061,7 +2414,7 @@ const Settings = memo(function Settings({
                 setStatus("二段階認証の登録を保存しました。今後はこの端末で6桁コードを生成できます。");
                 setMfaWizardStep("qr");
                 void reconnectAfterMfa().catch((e: Error) => {
-                  setStatus(`二段階認証の登録は保存しました。ログイン状態の確認を完了できませんでした: ${e.message}`);
+                  setStatus({ key: "二段階認証の登録は保存しました。ログイン状態の確認を完了できませんでした。", detail: e.message, localOnly: true });
                 });
                 return;
               }
@@ -2072,7 +2425,7 @@ const Settings = memo(function Settings({
               setSaving(false);
               setMfaWizardStep("consent");
               setShowMfaWizardModal(false);
-              setStatus(`MFA登録の完了状態を確認できませんでした: ${e.message}`);
+              setStatus({ key: "MFA登録の完了状態を確認できませんでした。", detail: e.message, localOnly: true });
             });
           }
         };
@@ -2127,7 +2480,7 @@ const Settings = memo(function Settings({
 
   const handleStartRegister = async () => {
     if (!await requestAuthenticationInfoPermission()) {
-      setStatus("MFA自動登録を使用するには認証情報の利用許可が必要です。Firefoxの許可を確認してください。");
+      setStatus("Firefoxで認証情報の利用を許可してから再確認してください。");
       setShowMfaWizardModal(false);
       return;
     }
@@ -2158,13 +2511,13 @@ const Settings = memo(function Settings({
       if (!active) return;
       const uri = `otpauth://totp/osaka-u?secret=${savedTotpSecret}&issuer=osaka-u`;
       return qrCode.toCanvas(canvas, uri, { width: 200, margin: 2 });
-    }).catch((error) => {
-      if (active) console.error("Failed to generate QR code:", error);
+    }).catch(() => {
+      if (active) console.error("KOAN Plus: QR generation failed");
     });
     return () => { active = false; };
   }, [showMfaWizardModal, mfaWizardStep, savedTotpSecret]);
 
-  const run = async (task: () => Promise<AuthSettings>, success: string) => {
+  const run = async (task: () => Promise<AuthSettings>, success: Message) => {
     setSaving(true);
     try {
       const next = await task();
@@ -2178,6 +2531,7 @@ const Settings = memo(function Settings({
       setSetupStarted(false);
       setSavedSecrets(await readSavedMfaSecrets());
       setStatus(success);
+      return next;
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     } finally {
@@ -2185,20 +2539,22 @@ const Settings = memo(function Settings({
     }
   };
 
-  const save = async () => {
+  const save = async (scanAfterSave = false) => {
     // The check requested consent. The vault verifies it again before writing.
     if (!ready || !canConfirm) return;
-    await run(
+    const saved = await run(
       () => saveAuthSettings({
         enabled: true,
         id: id.trim(),
+        ...(editGeneration && { editGeneration }),
         password,
-        totpSecret,
+        totpSecret: editingCredentials ? "" : totpSecret,
         mfaConsent,
         mfaEnabled: mfaEnabled && Boolean(hasSavedMfa || totpSecret.trim()),
       }),
       "端末内に暗号化して保存しました。",
     );
+    if (saved && scanAfterSave) setTransferOpen(true);
   };
 
   const toggleAutoLogin = async (enabled: boolean) => {
@@ -2209,10 +2565,9 @@ const Settings = memo(function Settings({
       return;
     }
     if (enabled && !await requestAuthenticationInfoPermission()) {
-      setStatus("自動ログインを使用するには認証情報の利用許可が必要です。Firefoxの許可を確認してください。");
+      setStatus("Firefoxで認証情報の利用を許可してから再確認してください。");
       return;
     }
-    setSettings({ ...settings, enabled });
     void run(
       () => saveAuthSettings({
         enabled,
@@ -2226,31 +2581,20 @@ const Settings = memo(function Settings({
     );
   };
 
-  const toggleMfa = (enabled: boolean) => {
-    setSettings({ ...settings, mfaEnabled: enabled });
-    setMfaEnabled(enabled);
-    setMfaConsent(enabled);
-    if (!enabled) {
-      setTotpSecret("");
-      void run(
-        () => saveAuthSettings({
-          enabled: settings.enabled,
-          id: "",
-          password: "",
-          totpSecret: "",
-          mfaConsent: settings.mfaEnabled,
-          mfaEnabled: false,
-        }),
-        "二段階認証を停止しました。",
-      );
-    } else {
-      setStatus(hasSavedMfa ? "二段階認証を使用できます。" : "二段階認証情報を登録してください。");
+  const toggleMfa = async (enabled: boolean) => {
+    if (enabled && !await requestAuthenticationInfoPermission()) {
+      setStatus("認証情報の利用許可を確認してください。");
+      return;
     }
+    await run(() => saveAuthSettings({
+      enabled: settings.enabled, id: "", password: "", totpSecret: "",
+      mfaConsent: true, mfaEnabled: enabled, mfaOnly: true,
+    }), enabled ? "二段階認証を有効にしました。" : "二段階認証を停止しました。");
   };
 
   const saveManualTotp = async () => {
     if (!await requestAuthenticationInfoPermission()) {
-      setStatus("MFAを使用するには認証情報の利用許可が必要です。Firefoxの許可を確認してください。");
+      setStatus("Firefoxで認証情報の利用を許可してから再確認してください。");
       return;
     }
     await run(
@@ -2259,6 +2603,7 @@ const Settings = memo(function Settings({
         id: "",
         password: "",
         totpSecret,
+        mfaOnly: true,
         mfaConsent: true,
         mfaEnabled: true,
       }),
@@ -2279,7 +2624,7 @@ const Settings = memo(function Settings({
     setStatus("");
   };
 
-  const copyValue = async (value: string, message: string) => {
+  const copyValue = async (value: string, message: Message) => {
     try {
       await navigator.clipboard.writeText(value);
       setMfaCopyStatus(message);
@@ -2324,25 +2669,47 @@ const Settings = memo(function Settings({
     }, "保存済みの二段階認証情報を削除しました。");
   };
 
+  if (transferOpen) {
+    return <div className="transfer-shell">
+      <MfaTransfer onCancel={() => setTransferOpen(false)} onSaved={next => {
+        setTransferOpen(false);
+        void run(async () => next, "ぽけはんの二段階認証を登録しました。");
+      }} />
+    </div>;
+  }
+
   return (
     <div className="settings-page">
       <div className="settings-container">
-        {/* 左カラム：操作系 */}
-        <div className="settings-main">
-          {initialSettings === undefined ? null : !settings.configured ? (
+        <header className="preferences-title"><h1 aria-hidden="true">{t("設定")}</h1><img src={settingsDevice} alt="" /></header>
+        <PaneTabs prefix="settings" label={t("設定の種類")} className="preferences-nav"
+          tabs={[
+            { id: "auth", label: "ログインと認証", icon: shieldIcon },
+            { id: "data", label: "データ管理", icon: folderIcon, className: "storage-management-summary" },
+          ] as const}
+          selected={dataOpen ? "data" : "auth"} onSelect={id => {
+            if (id === "data") refreshStorageUsage();
+            setStatus("");
+            setDataOpen(id === "data");
+          }} />
+        <div className="settings-main" role="tabpanel" id="settings-panel-auth" aria-labelledby="settings-tab-auth" hidden={dataOpen}>
+          {initialSettings === undefined || (initialSettings && !mfaSecretsLoaded) ? (
+            <div className="auth-pending" role="status" aria-label={t("KOAN Plus を読み込んでいます…")} />
+          ) : <>
+          {!settings.configured ? (
             !setupStarted ? <>
               <section className="section settings-card settings-entry">
-                <div className="setting-title"><h2>自動ログイン</h2><span className="setting-state">未設定</span></div>
-                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">設定する</button>
+                <div className="setting-title"><h2>{t("自動ログイン")}</h2><span className="setting-state">{t("未設定")}</span></div>
+                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">{t("設定する")}</button>
               </section>
               <section className="section settings-card settings-entry">
-                <div className="setting-title"><h2>二段階認証</h2><span className="setting-state">{hasSavedMfa ? "登録済み" : "未登録"}</span></div>
-                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">ログイン情報から設定</button>
+                <div className="setting-title"><h2>{t("二段階認証")}</h2><span className="setting-state">{hasSavedMfa ? t("登録済み") : t("未登録")}</span></div>
+                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">{t("ログイン情報から設定")}</button>
               </section>
             </> : (
               <section className="section settings-card setup-card">
-                  <div className="wizard-steps" aria-label="初回設定の進行状況">
-                    {["ログイン情報", "二段階認証", "確認"].map((label, index) => (
+                  <div className="wizard-steps" aria-label={t("初回設定の進行状況")}>
+                    {[t("ログイン情報"), t("二段階認証"), t("確認")].map((label, index) => (
                       <span
                         aria-current={setupStep === index + 1 ? "step" : undefined}
                         className={setupStep === index + 1 ? "active" : ""}
@@ -2365,8 +2732,8 @@ const Settings = memo(function Settings({
                     >
                       <div className="section-heading compact">
                         <div>
-                          <h2>ログイン情報</h2>
-                          <p>大阪大学個人IDとパスワードを入力してください。</p>
+                          <h2>{t("ログイン情報")}</h2>
+                          <p>{t("大阪大学個人IDとパスワードを入力してください。")}</p>
                         </div>
                       </div>
                       {credentialFields}
@@ -2375,7 +2742,7 @@ const Settings = memo(function Settings({
                           {confirmLabel}
                         </button>
                         <button className="secondary-action" disabled={saving} onClick={cancelCredentialEdit} type="button">
-                          キャンセル
+                          {t("キャンセル")}
                         </button>
                       </div>
                     </form>
@@ -2385,34 +2752,36 @@ const Settings = memo(function Settings({
                     <div className="settings-form-block">
                       <div className="section-heading compact">
                         <div>
-                          <h2>二段階認証</h2>
-                          <p>6桁コードをこの端末で自動生成する場合のみ登録します。</p>
+                          <h2>{t("二段階認証")}</h2>
+                          <p>{t("6桁コードをこの端末で自動生成する場合のみ登録します。")}</p>
+                          {!hasSavedMfa && !mfaEnabled && <PokehanInfo />}
                         </div>
                       </div>
+                      {!hasSavedMfa && !mfaEnabled && <button className="primary-action" disabled={!canConfirm || !ready}
+                        onClick={() => void save(true)}>{t("ログイン情報を保存してぽけはんのQRコードを読み取る")}</button>}
                       <label className="mfa-consent">
                         <input checked={mfaEnabled} onChange={(event) => {
                           setMfaEnabled(event.target.checked);
                           setMfaConsent(event.target.checked);
                           if (!event.target.checked) setTotpSecret("");
                         }} type="checkbox" />
-                        <span>この端末への保存と二段階認証の自動入力に同意する</span>
+                        <span>{t("この端末への保存と二段階認証の自動入力に同意する")}</span>
                       </label>
                       {mfaEnabled && (
-                        <details className="settings-details-accordion setup-details-accordion">
-                          <summary>詳細オプション</summary>
+                        <Disclosure className="setup-details-accordion" title={t("詳細オプション")}>
                           <div className="manual-totp-panel setup-manual-totp">
                             <label>
-                              <span>手動入力用キー</span>
+                              <span>{t("手動入力用キー")}</span>
                               <input
                                 autoComplete="one-time-code"
                                 onChange={(event) => setTotpSecret(event.target.value)}
-                                placeholder="例: JBSWY3DPEHPK3PXP"
+                                placeholder={t("例: JBSWY3DPEHPK3PXP")}
                                 type="password"
                                 value={totpSecret}
                               />
                             </label>
                           </div>
-                        </details>
+                        </Disclosure>
                       )}
                       <div className="settings-actions">
                         <button className="secondary-action" disabled={!mfaConsent || saving} onClick={() => {
@@ -2421,13 +2790,13 @@ const Settings = memo(function Settings({
                           setMfaWizardStep("consent");
                           setShowMfaWizardModal(true);
                         }} type="button">
-                          二段階認証を自動登録する
+                          {t("二段階認証を自動登録する")}
                         </button>
                         <button className="primary-action" onClick={() => setSetupStep(3)} type="button">
-                          {hasSavedMfa ? "確認へ" : "スキップして確認へ"}
+                          {hasSavedMfa ? t("確認へ") : t("スキップして確認へ")}
                         </button>
                         <button className="secondary-action" onClick={() => setSetupStep(1)} type="button">
-                          戻る
+                          {t("戻る")}
                         </button>
                       </div>
                     </div>
@@ -2437,30 +2806,30 @@ const Settings = memo(function Settings({
                     <div className="settings-form-block">
                       <div className="section-heading compact">
                         <div>
-                          <h2>確認</h2>
-                          <p>保存すると、自動ログインが有効になります。</p>
+                          <h2>{t("確認")}</h2>
+                          <p>{t("保存すると、自動ログインが有効になります。")}</p>
                         </div>
                       </div>
                       <dl className="settings-state-list">
                         <div>
-                          <dt>大阪大学個人ID</dt>
-                          <dd>{id ? `${id.slice(0, 2)}${"*".repeat(Math.max(2, id.length - 4))}${id.slice(-2)}` : "未入力"}</dd>
+                          <dt>{t("大阪大学個人ID")}</dt>
+                          <dd>{id ? `${id.slice(0, 2)}${"*".repeat(Math.max(2, id.length - 4))}${id.slice(-2)}` : t("未入力")}</dd>
                         </div>
                         <div>
-                          <dt>パスワード</dt>
-                          <dd>{check.phase === "complete" ? "確認済み" : "未確認"}</dd>
+                          <dt>{t("パスワード")}</dt>
+                          <dd>{check.phase === "complete" ? t("確認済み") : t("未確認")}</dd>
                         </div>
                         <div>
-                          <dt>二段階認証</dt>
-                          <dd>{hasSavedMfa ? "登録済み" : "未登録"}</dd>
+                          <dt>{t("二段階認証")}</dt>
+                          <dd>{hasSavedMfa ? t("登録済み") : t("未登録")}</dd>
                         </div>
                       </dl>
                       <div className="settings-actions">
-                        <button className="primary-action" disabled={!canFinishSetup} onClick={save} type="button">
-                          {saving ? "保存中..." : "保存して有効化"}
+                        <button className="primary-action" disabled={!canFinishSetup} onClick={() => void save()} type="button">
+                          {saving ? t("保存中...") : t("保存して有効化")}
                         </button>
                         <button className="secondary-action" disabled={saving} onClick={() => setSetupStep(2)} type="button">
-                          戻る
+                          {t("戻る")}
                         </button>
                       </div>
                     </div>
@@ -2470,15 +2839,15 @@ const Settings = memo(function Settings({
           ) : (
             <>
               {/* 自動ログインセクション */}
-              <section className="section settings-card">
+              <section className="section settings-card auth-card">
                 <label className="section-heading toggle-heading">
                   <div>
-                    <div className="setting-title"><h2>自動ログイン</h2><span className="setting-state">{settings.enabled ? "有効" : "無効"}</span></div>
-                    <p>画面を開いている間、自動で同期します。</p>
+                    <div className="setting-title"><h2>{t("自動ログイン")}</h2></div>
+                    <p>{t("KOAN Plus を開いている間、KOAN と CLE を自動で同期します。")}</p>
                   </div>
                   <div className="switch">
                     <input
-                      aria-label="自動ログインを有効にする"
+                      aria-label={t("自動ログインを有効にする")}
                       checked={settings.enabled}
                       disabled={saving || check.active}
                       onChange={(event) => toggleAutoLogin(event.target.checked)}
@@ -2492,10 +2861,11 @@ const Settings = memo(function Settings({
                   <hr className="settings-divider" />
                   {!editingCredentials ? (
                     <div className="saved-id-row">
-                      <span className="setting-state">ログイン情報：保存済み</span>
-                      <button className="secondary-action" onClick={() => setEditingCredentials(true)} type="button">
-                        ログイン情報を変更
-                      </button>
+                      <span>{t("個人ID・パスワード")}　<span className="setting-state">{t("保存済み")}</span></span>
+                      <div className="settings-actions">
+                      <button className="secondary-action" aria-label={t("ログイン情報を変更")} disabled={saving} onClick={beginCredentialEdit} type="button">{t("変更")}</button>
+                      <button className="secondary-action" aria-label={t("認証情報を削除")} title={t("認証情報を削除")} disabled={saving || check.active} onClick={confirmDelete}>•••</button>
+                      </div>
                     </div>
                   ) : (
                     <form
@@ -2504,21 +2874,21 @@ const Settings = memo(function Settings({
                         event.preventDefault();
                         if (!canConfirm) return;
                         if (ready) void save();
-                        else void check.start(id, password);
+                        else void check.start(id, password, false, savedGeneration);
                       }}
                     >
                       {credentialFields}
                       <div className="settings-actions-row">
                         <div className="settings-actions">
                           <button className="primary-action credential-submit" disabled={!canConfirm} type="submit">
-                            {saving ? "保存中…" : confirmLabel}
+                            {saving ? t("保存中…") : confirmLabel}
                           </button>
                           <button className="secondary-action" disabled={saving} onClick={cancelCredentialEdit} type="button">
-                            キャンセル
+                            {t("キャンセル")}
                           </button>
                         </div>
                         <button className="danger-text-action" disabled={saving || check.active} onClick={confirmDelete} type="button">
-                          認証情報を削除
+                          {t("認証情報を削除")}
                         </button>
                       </div>
                     </form>
@@ -2526,219 +2896,198 @@ const Settings = memo(function Settings({
                 </div>
               </section>
 
-              {/* 二段階認証セクション */}
-              <section className="section settings-card">
+              <section className="section settings-card auth-card mfa-card">
                 <label className="section-heading toggle-heading">
                   <div>
-                    <div className="setting-title"><h2>二段階認証</h2><span className="setting-state">{settings.mfaEnabled ? (hasSavedMfa ? "有効・登録済み" : "未登録") : (hasSavedMfa ? "無効・登録済み" : "無効・未登録")}</span></div>
-                    <p>ログインに使う6桁コードをこの端末で生成します。</p>
+                    <div className="setting-title"><h2>{t("二段階認証")}</h2>{!hasSavedMfa && <span className="setting-state">{t("未登録")}</span>}</div>
+                    <p>{hasSavedMfa ? t("ログインに使う6桁のコードをこの端末で生成します。") : t("ぽけはんで設定済みなら、同じ認証コードをこのPCでも使えます。")}</p>
+                    {!hasSavedMfa && <PokehanInfo />}
                   </div>
-                  <div className="switch">
-                    <input
-                      aria-label="二段階認証を有効にする"
-                      checked={settings.mfaEnabled}
-                      disabled={saving || check.active}
-                      onChange={(event) => toggleMfa(event.target.checked)}
-                      type="checkbox"
-                    />
-                    <span className="slider"></span>
-                  </div>
+                  {hasSavedMfa && <div className="switch">
+                    <input aria-label={t("二段階認証を有効にする")} checked={settings.mfaEnabled}
+                      disabled={saving || check.active} onChange={event => void toggleMfa(event.target.checked)} type="checkbox" />
+                    <span className="slider" />
+                  </div>}
                 </label>
-
-                {settings.mfaEnabled && <div className="settings-toggle-details">
-                  <hr className="settings-divider" />
-                  
-                  {!hasSavedMfa && (
-                    <div className="mfa-status-info unconfigured">
-                      <span className="mfa-badge disabled">未登録</span>
-                      <p className="mfa-status-desc">自動ログインで使うには、二段階認証の登録が必要です。</p>
-                    </div>
-                  )}
-
-                  <div className="settings-actions-row">
-                    <div className="settings-actions">
-                      <button className={hasSavedMfa ? "secondary-action" : "primary-action"} disabled={saving || !settings.mfaEnabled} onClick={() => {
-                        setMfaConsentChecked1(false);
-                        setMfaConsentChecked2(false);
-                        setMfaWizardStep("consent");
-                        setShowMfaWizardModal(true);
-                      }} type="button">
-                        {hasSavedMfa ? "再設定" : "二段階認証を自動登録する"}
-                      </button>
-                      {hasSavedMfa && (
-                        <button className="secondary-action" onClick={() => {
-                          setMfaWizardStep("qr");
-                          setShowMfaWizardModal(true);
-                        }} type="button">
-                          登録情報・QRコードを表示
-                        </button>
-                      )}
-                    </div>
-                    {hasSavedMfa && (
-                      <button className="danger-text-action" disabled={saving} onClick={confirmMfaDelete} type="button">
-                        登録情報を削除
-                      </button>
-                    )}
+                {hasSavedMfa && <div className="settings-toggle-details saved-id-row">
+                  <span>{t("認証アプリ")}　<span className="setting-state">{t("登録済み")}</span></span>
+                  <div className="settings-actions">
+                    <button className="secondary-action" onClick={() => {
+                      setMfaWizardStep("qr");
+                      setShowMfaWizardModal(true);
+                    }}>{t("登録情報・QRコードを表示")}</button>
+                    <button className="secondary-action manage-mfa" aria-expanded={manageMfa}
+                      onClick={() => setManageMfa(!manageMfa)}>{t("管理")}</button>
                   </div>
-
-                  <details className="settings-details-accordion">
-                    <summary>詳細オプション</summary>
-                    <div className="manual-totp-panel">
-                      <label>
-                        <span>手動入力用キー</span>
-                        <input
-                          autoComplete="one-time-code"
-                          onChange={(event) => setTotpSecret(event.target.value)}
-                          placeholder={hasSavedMfa ? "登録済み（変更時のみ入力）" : "例: JBSWY3DPEHPK3PXP"}
-                          type="password"
-                          value={totpSecret}
-                        />
-                      </label>
-                      <button className="secondary-action" disabled={!canSaveManualTotp} onClick={saveManualTotp} type="button">
-                        手動入力で保存
-                      </button>
-                    </div>
-                  </details>
                 </div>}
+                <Collapsible open={mfaSecretsLoaded && (!hasSavedMfa || manageMfa)} ready={mfaSecretsLoaded}>
+                  <div className="settings-toggle-details">
+                    <div className="settings-actions-row">
+                      <div className="settings-actions">
+                        {!hasSavedMfa && <button className="primary-action" disabled={saving || check.active || editingCredentials}
+                          onClick={() => setTransferOpen(true)}>{t("ぽけはんのQRコードを読み取る")}</button>}
+                        <button className="secondary-action" disabled={saving || check.active} onClick={() => {
+                          setMfaConsentChecked1(false);
+                          setMfaConsentChecked2(false);
+                          setMfaWizardStep("consent");
+                          setShowMfaWizardModal(true);
+                        }}>{hasSavedMfa ? t("再設定") : t("新しく登録する")}</button>
+                      </div>
+                      {hasSavedMfa && <button className="danger-text-action" disabled={saving} onClick={confirmMfaDelete}>{t("登録情報を削除")}</button>}
+                    </div>
+                    <Disclosure title={t("手動入力")}>
+                      <div className="manual-totp-panel">
+                        <label>
+                          <span>{t("手動入力用キー")}</span>
+                          <input
+                            autoComplete="one-time-code"
+                            onChange={(event) => setTotpSecret(event.target.value)}
+                            placeholder={hasSavedMfa ? t("登録済み（変更時のみ入力）") : t("例: JBSWY3DPEHPK3PXP")}
+                            type="password"
+                            value={totpSecret}
+                          />
+                        </label>
+                        <button className="secondary-action" disabled={!canSaveManualTotp} onClick={saveManualTotp} type="button">
+                          {t("手動入力で保存")}
+                        </button>
+                      </div>
+                    </Disclosure>
+                  </div>
+                </Collapsible>
               </section>
             </>
           )}
-          <details className="section settings-card storage-management-card" onToggle={(event) => {
-            if (event.currentTarget.open) refreshStorageUsage();
-          }}>
-            <summary className="storage-management-summary"><h2>データ管理</h2><span>キャッシュ・バックアップ</span></summary>
-            <div className="storage-management-body">
-              <dl className="storage-usage-summary">
-                <div>
-                  <dt>管理対象の使用量</dt>
-                  <dd>{formatStorageBytes(managedStorageBytes)}</dd>
-                </div>
-                <div>
-                  <dt>全体の使用量</dt>
-                  <dd>{storageUsage?.ok ? formatStorageBytes(storageUsage.totalUtf8Bytes) : "確認できません"}</dd>
-                </div>
-              </dl>
-              {storageUsage?.ok === false && (
-                <p className="storage-management-error" role="alert">
-                  保存領域を確認できません。{storageUsage.error?.message || "ブラウザの設定を確認してください。"}
-                </p>
-              )}
-              <p className="storage-management-note">
-                書き出しにはKOAN/CLEのキャッシュだけが含まれ、認証情報・テーマ・同意情報は含まれません。キャッシュ削除後もそれらは保持されます。
-              </p>
-              <div className="storage-management-actions">
-                <button className="secondary-action" disabled={!storageUsage?.ok} onClick={exportCache} type="button">
-                  キャッシュを書き出す
-                </button>
-                <button className="danger-text-action" disabled={cacheClearing} onClick={() => setShowCacheDeleteModal(true)} type="button">
-                  キャッシュを削除
-                </button>
-              </div>
-              <button className="subtle-action storage-refresh-action" onClick={refreshStorageUsage} type="button">
-                使用量を再確認
-              </button>
-            </div>
-          </details>
-          {(status || initialSettingsError) && (
-            <p className="settings-status" aria-live="polite" role="status">
-              {status || initialSettingsError}
-            </p>
-          )}
-        </div>
-
-        {/* 右カラム：必要なときに確認する補足 */}
-        <div className="settings-sidebar">
-          <section className="section settings-card how-it-works-card">
-            <div className="section-heading">
-              <div>
-                <h2>認証情報の扱い</h2>
-              </div>
-            </div>
-            <p className="settings-privacy-summary">認証情報はこのPC内のみに保存します。</p>
-            <details className="settings-details-accordion credential-details">
-              <summary>保存と利用について</summary>
+          <section className="privacy-hint">
+            <strong>{t("認証情報はこのPCにのみ保存されます")}</strong>
+            <p>{t("共用PCでは登録せず、PCを手放す前に登録情報を削除してください。")}</p>
+            <Disclosure className="credential-details" title={t("保存と利用について")}>
               <div className="credential-safety-body">
               <dl className="credential-safety-list">
                 <div>
-                  <dt>保存場所</dt>
-                  <dd>個人ID・パスワード・二段階認証情報は、このPC内のみに保存します。</dd>
+                  <dt>{t("保存場所")}</dt>
+                  <dd>{t("個人ID・パスワード・二段階認証情報は、このPC内のみに保存します。")}</dd>
                 </div>
                 <div>
-                  <dt>使用範囲</dt>
-                  <dd>阪大のログイン入力と6桁コード生成のみに使用します。</dd>
+                  <dt>{t("使用範囲")}</dt>
+                  <dd>{t("阪大のログイン入力と6桁コード生成のみに使用します。")}</dd>
                 </div>
                 <div>
-                  <dt>利用する端末</dt>
-                  <dd>個人のPCのみで利用し、共用PCでは登録しないでください。</dd>
+                  <dt>{t("利用する端末")}</dt>
+                  <dd>{t("個人のPCのみで利用し、共用PCでは登録しないでください。")}</dd>
                 </div>
               </dl>
               <p className="credential-safety-note">
-                PCを手放す前に登録情報を削除してください。
+                {t("PCを手放す前に登録情報を削除してください。")}
               </p>
               </div>
-            </details>
+            </Disclosure>
           </section>
-          <OfficialLinks />
+          <DisplayLanguageSetting />
+          </>}
         </div>
+        <div className="settings-main" role="tabpanel" id="settings-panel-data" aria-labelledby="settings-tab-data" hidden={!dataOpen}>
+          <section className="section settings-card storage-management-card">
+            <div className="settings-actions-row">
+              <h2>{t("この端末の使用量")}</h2>
+              <button className="secondary-action" onClick={refreshStorageUsage}>{t("使用量を再確認")}</button>
+            </div>
+            {storageUsage?.ok ? <>
+              <strong className="storage-total">{t("合計")}　{formatStorageBytes(storageUsage.totalUtf8Bytes)}</strong>
+              <meter aria-label={t("キャッシュの割合")} max={storageUsage.totalUtf8Bytes || 1} value={cacheBytes} />
+              <div className="storage-key">
+                <span>{t("KOAN・CLE のキャッシュ")}　{formatStorageBytes(cacheBytes)}</span>
+                <span>{t("その他")}　{formatStorageBytes(storageUsage.totalUtf8Bytes - cacheBytes)}</span>
+              </div>
+            </> : <p role="alert">{t("保存領域を確認できません。")}{language === "ja" && storageUsage?.error?.message}</p>}
+          </section>
+          <section className="section settings-card cache-actions">
+            <div className="settings-actions-row">
+              <div><h2>{t("キャッシュを書き出す")}</h2><p>{t("KOAN・CLE の取得データだけをファイルに保存します。")}</p></div>
+              <button className="secondary-action" aria-label={t("キャッシュを書き出す")} disabled={!storageUsage?.ok} onClick={exportCache}>{t("書き出す")}</button>
+            </div>
+            <div className="settings-actions-row">
+              <div><h2>{t("キャッシュを削除")}</h2><p>{t("削除するデータを選択できます。")}</p></div>
+              <button className="secondary-action" aria-label={t("キャッシュを削除")} onClick={() => { refreshStorageUsage(); setGroups([...cacheGroups]); setShowCacheDeleteModal(true); }}>{t("削除…")}</button>
+            </div>
+          </section>
+          <p>{t("認証情報・テーマ・利用規約への同意は、書き出しと削除の対象外です。")}</p>
+        </div>
+          {(status || initialSettingsError) && (
+            <p className="settings-status" aria-live="polite" role="status">
+              {typeof status === "string"
+                ? diagnostic(status || initialSettingsError, "操作を完了できませんでした。もう一度お試しください。")
+                : <>{t(status.key)}{(!status.localOnly || language === "ja") && ` (${status.detail})`}</>}
+            </p>
+          )}
+
+
+        <OfficialLinks />
       </div>
 
       {/* Delete Confirmation Modal */}
-      {showDeleteModal && (
+      <DialogPresence>{showDeleteModal && (
         <Modal labelledBy="delete-credentials-title" onDismiss={() => setShowDeleteModal(false)}>
-          <h3 className="modal-title" id="delete-credentials-title">認証情報を削除しますか</h3>
-          <p className="modal-text">次の情報をこの端末から削除します。この操作は取り消せません。</p>
+          <h3 className="modal-title" id="delete-credentials-title">{t("認証情報を削除しますか")}</h3>
+          <p className="modal-text">{t("次の情報をこの端末から削除します。この操作は取り消せません。")}</p>
           <ul className="modal-delete-list">
-            <li>大阪大学個人ID</li>
-            <li>パスワード</li>
+            <li>{t("大阪大学個人ID")}</li>
+            <li>{t("パスワード")}</li>
           </ul>
-          <p className="modal-note">※登録済みの二段階認証情報は維持されます。</p>
+          <p className="modal-note">{t("※登録済みの二段階認証情報は維持されます。")}</p>
           <div className="modal-actions">
             <button className="modal-btn cancel" onClick={() => setShowDeleteModal(false)} type="button">
-              キャンセル
+              {t("キャンセル")}
             </button>
             <button className="modal-btn confirm" onClick={removeSavedCredentials} type="button">
-              削除する
+              {t("削除する")}
             </button>
           </div>
         </Modal>
-      )}
+      )}</DialogPresence>
 
       {/* MFA Delete Confirmation Modal */}
-      {showMfaDeleteModal && (
+      <DialogPresence>{showMfaDeleteModal && (
         <Modal labelledBy="delete-mfa-title" onDismiss={() => setShowMfaDeleteModal(false)}>
-          <h3 className="modal-title" id="delete-mfa-title">二段階認証情報を削除しますか</h3>
-          <p className="modal-text">登録されている二段階認証情報（手動入力キー、一時解除コード）をこの端末から削除します。この操作は取り消せません。</p>
+          <h3 className="modal-title" id="delete-mfa-title">{t("二段階認証情報を削除しますか")}</h3>
+          <p className="modal-text">{t("登録されている二段階認証情報（手動入力キー、一時解除コード）をこの端末から削除します。この操作は取り消せません。")}</p>
           <div className="modal-actions">
             <button className="modal-btn cancel" onClick={() => setShowMfaDeleteModal(false)} type="button">
-              キャンセル
+              {t("キャンセル")}
             </button>
             <button className="modal-btn confirm" onClick={removeSavedMfa} type="button">
-              削除する
+              {t("削除する")}
             </button>
           </div>
         </Modal>
-      )}
+      )}</DialogPresence>
 
-      {showCacheDeleteModal && (
+      {toast && <div className="cache-toast" role="status">{t("選択したデータを削除しました。")}</div>}
+      <DialogPresence>{showCacheDeleteModal && (
         <Modal labelledBy="delete-cache-title" onDismiss={() => setShowCacheDeleteModal(false)}>
-          <h3 className="modal-title" id="delete-cache-title">キャッシュを削除して再読み込みしますか</h3>
-          <p className="modal-text">
-            KOAN/CLEの取得データ、成績、資料一覧、更新履歴をこの端末から削除し、画面を再読み込みします。必要なデータは次回更新時に再取得できます。
-          </p>
-          <p className="modal-note">認証情報・二段階認証情報・テーマ・利用規約への同意は削除されません。</p>
+          <h3 className="modal-title" id="delete-cache-title">{t("削除するデータを選択")}</h3>
+          <div className="cache-options">
+            {cacheGroups.map(group => <label key={group}>
+              <input type="checkbox" checked={groups.includes(group)} onChange={event =>
+                setGroups(event.target.checked ? [...groups, group] : groups.filter(item => item !== group))} />
+              {group === "koan" || group === "cle" ? groupLabels[group] : t(groupLabels[group])}
+            </label>)}
+          </div>
+          <p className="modal-text">{t("合計")}　{formatStorageBytes(selectedBytes)}</p>
+          {syncing && <p role="status">{t("更新が終わるまでお待ちください。")}</p>}
+          <p className="modal-note">{t("認証情報・二段階認証情報・テーマ・利用規約への同意は削除されません。")}</p>
           <div className="modal-actions">
-            <button className="modal-btn cancel" onClick={() => setShowCacheDeleteModal(false)} type="button">
-              キャンセル
+            <button data-initial-focus className="modal-btn cancel" onClick={() => setShowCacheDeleteModal(false)} type="button">
+              {t("キャンセル")}
             </button>
-            <button className="modal-btn confirm" disabled={cacheClearing} onClick={clearCache} type="button">
-              {cacheClearing ? "削除中…" : "削除して再読み込み"}
+            <button className="modal-btn confirm" disabled={syncing || !groups.length} onClick={clearCache} type="button">
+              {t("選択したデータを削除")}
             </button>
           </div>
         </Modal>
-      )}
+      )}</DialogPresence>
 
       {/* MFA Wizard Modal */}
-      {showMfaWizardModal && (mfaWizardStep !== "qr" || Boolean(savedSecrets?.totpSecret)) && (
+      <DialogPresence>{showMfaWizardModal && (mfaWizardStep !== "qr" || Boolean(savedSecrets?.totpSecret)) && (
         <Modal
           className="mfa-wizard-modal"
           labelledBy={`mfa-wizard-title-${mfaWizardStep}`}
@@ -2746,152 +3095,118 @@ const Settings = memo(function Settings({
           overlayClassName="mfa-wizard-overlay"
         >
             <div className="mfa-wizard-viewport">
-              <div className={`mfa-wizard-track step-${mfaWizardStep}`}>
-                
-                {/* Step 1: Consent */}
-                <div className="mfa-wizard-slide mfa-consent-slide">
-                  <header className="mfa-consent-header">
-                    <h3 className="modal-title" id="mfa-wizard-title-consent" tabIndex={-1}>二段階認証を自動登録します</h3>
-                    <p>開始前に2点ご確認ください。</p>
-                  </header>
+              <div className="mfa-wizard-track">
+                {mfaWizardStep === "consent" && (
+                  <div className="mfa-wizard-slide mfa-consent-slide">
+                    <header className="mfa-consent-header">
+                      <h3 className="modal-title" id="mfa-wizard-title-consent" tabIndex={-1}>{t("二段階認証を自動登録します")}</h3>
+                      <p>{t("開始前に2点ご確認ください。")}</p>
+                    </header>
 
-                  <div className="mfa-consent-body">
-                    <div className="consent-notice">
-                      <span className="consent-notice-number">1</span>
-                      <div>
-                        <h4>現在の認証コードは使えなくなります</h4>
-                        <p>登録すると既存の認証アプリの設定が更新されます。完了後に表示されるQRコードを再読み込みしてください。</p>
-                      </div>
-                    </div>
-
-                    <div className="consent-notice">
-                      <span className="consent-notice-number">2</span>
-                      <div>
-                        <h4>認証情報をこの端末に保存します</h4>
-                        <p>外部には送信せずこの端末内のみに保存します。共用PCでは登録しないでください。</p>
-                      </div>
-                    </div>
-
-                    <div className="consent-checkboxes">
-                      <label className="consent-checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={mfaConsentChecked1}
-                          onChange={(e) => setMfaConsentChecked1(e.target.checked)}
-                        />
-                        <span>認証アプリの再登録が必要であることを理解しました</span>
-                      </label>
-                      <label className="consent-checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={mfaConsentChecked2}
-                          onChange={(e) => setMfaConsentChecked2(e.target.checked)}
-                        />
-                        <span>端末内保存のリスクを理解しました</span>
-                      </label>
-                    </div>
-                  </div>
-
-                  <footer className="modal-actions mfa-consent-footer">
-                    <button className="modal-btn cancel" onClick={closeMfaWizard} type="button">
-                      キャンセル
-                    </button>
-                    <button
-                      className="modal-btn primary"
-                      disabled={!mfaConsentChecked1 || !mfaConsentChecked2}
-                      onClick={handleStartRegister}
-                      type="button"
-                    >
-                      登録を開始
-                    </button>
-                  </footer>
-                </div>
-
-                {/* Step 2: Registering (Loading) */}
-                <div className="mfa-wizard-slide">
-                  <div className="mfa-wizard-loading-content" role="status" aria-live="polite">
-                    <div className="spinner-wrapper">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon spinner">
-                        <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
-                      </svg>
-                    </div>
-                    <h3 className="modal-title loading-title" id="mfa-wizard-title-registering" tabIndex={-1}>二段階認証を登録中…</h3>
-                    <p className="modal-text loading-text">
-                      {mfaRegistrationTimedOut
-                        ? "処理が長引いています。前面のタブを確認するか、閉じて再試行してください。"
-                        : "自動で登録を進めています。完了まで数秒お待ちください。"}
-                    </p>
-                    {mfaRegistrationTimedOut && (
-                      <button className="modal-btn cancel" onClick={closeMfaWizard} type="button">
-                        閉じて再試行
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Step 3: QR Code & Secrets */}
-                <div className="mfa-wizard-slide step-qr-slide">
-                  <h3 className="modal-title" id="mfa-wizard-title-qr" tabIndex={-1}>登録情報・QRコード</h3>
-                  <p className="modal-text qr-instruction-text">
-                    認証アプリでQRコードを読み込んでください（手動登録は右のキーを使用）。
-                  </p>
-                  <div className="mfa-qr-layout-container">
-                    <div className="mfa-qr-left-col">
-                      <div className="qr-box">
-                        <canvas
-                          aria-label="二段階認証登録用QRコード。読み取れない場合は手動入力用キーを使用してください。"
-                          role="img"
-                          ref={qrCanvasRef}
-                        />
-                      </div>
-                    </div>
-                    <div className="mfa-qr-right-col">
-                      <div className="mfa-secret-panel modal-secret-panel">
-                        <div className="secret-row">
-                          <span className="secret-label">手動入力用キー</span>
-                          <code className="secret-code">{showMfaSecret ? savedSecrets?.totpSecret : maskedTotpSecret}</code>
-                          <div className="secret-actions">
-                            <button
-                              aria-label={showMfaSecret ? "手動入力用キーを隠す" : "手動入力用キーを表示"}
-                              className="icon-action"
-                              onClick={() => setShowMfaSecret(!showMfaSecret)}
-                              title={showMfaSecret ? "隠す" : "表示"}
-                              type="button"
-                            >
-                              {showMfaSecret ? (
-                                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon">
-                                  <path d="m15 18-.722-3.25"/>
-                                  <path d="M2 8a10.645 10.645 0 0 0 20 0"/>
-                                  <path d="m20 15-1.726-2.05"/>
-                                  <path d="m4 15 1.726-2.05"/>
-                                  <path d="m9 18 .722-3.25"/>
-                                </svg>
-                              ) : (
-                                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon">
-                                  <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/>
-                                  <circle cx="12" cy="12" r="3"/>
-                                </svg>
-                              )}
-                            </button>
-                            <button aria-label="手動入力用キーをコピー" className="subtle-action" disabled={!savedSecrets?.totpSecret} onClick={() => savedSecrets?.totpSecret && void copyValue(savedSecrets.totpSecret, "手動入力用キーをコピーしました。")} type="button">
-                              コピー
-                            </button>
-                          </div>
+                    <div className="mfa-consent-body">
+                      <div className="consent-notice">
+                        <span className="consent-notice-number">1</span>
+                        <div>
+                          <h4>{t("現在の認証コードは使えなくなります")}</h4>
+                          <p>{t("登録すると既存の認証アプリの設定が更新されます。完了後に表示されるQRコードを再読み込みしてください。")}</p>
                         </div>
+                      </div>
 
-                        {savedSecrets?.temporaryCancelCode && (
+                      <div className="consent-notice">
+                        <span className="consent-notice-number">2</span>
+                        <div>
+                          <h4>{t("認証情報をこの端末に保存します")}</h4>
+                          <p>{t("外部には送信せずこの端末内のみに保存します。共用PCでは登録しないでください。")}</p>
+                        </div>
+                      </div>
+
+                      <div className="consent-checkboxes">
+                        <label className="consent-checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={mfaConsentChecked1}
+                            onChange={(e) => setMfaConsentChecked1(e.target.checked)}
+                          />
+                          <span>{t("認証アプリの再登録が必要であることを理解しました")}</span>
+                        </label>
+                        <label className="consent-checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={mfaConsentChecked2}
+                            onChange={(e) => setMfaConsentChecked2(e.target.checked)}
+                          />
+                          <span>{t("端末内保存のリスクを理解しました")}</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <footer className="modal-actions mfa-consent-footer">
+                      <button className="modal-btn cancel" onClick={closeMfaWizard} type="button">
+                        {t("キャンセル")}
+                      </button>
+                      <button
+                        className="modal-btn primary"
+                        disabled={!mfaConsentChecked1 || !mfaConsentChecked2}
+                        onClick={handleStartRegister}
+                        type="button"
+                      >
+                        {t("登録を開始")}
+                      </button>
+                    </footer>
+                  </div>
+                )}
+                {mfaWizardStep === "registering" && (
+                  <div className="mfa-wizard-slide">
+                    <div className="mfa-wizard-loading-content" role="status" aria-live="polite">
+                      <div className="spinner-wrapper">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon spinner">
+                          <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
+                        </svg>
+                      </div>
+                      <h3 className="modal-title loading-title" id="mfa-wizard-title-registering" tabIndex={-1}>{t("二段階認証を登録中…")}</h3>
+                      <p className="modal-text loading-text">
+                        {mfaRegistrationTimedOut
+                          ? t("処理が長引いています。前面のタブを確認するか、閉じて再試行してください。")
+                          : t("自動で登録を進めています。完了まで数秒お待ちください。")}
+                      </p>
+                      {mfaRegistrationTimedOut && (
+                        <button className="modal-btn cancel" onClick={closeMfaWizard} type="button">
+                          {t("閉じて再試行")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {mfaWizardStep === "qr" && (
+                  <div className="mfa-wizard-slide step-qr-slide">
+                    <h3 className="modal-title" id="mfa-wizard-title-qr" tabIndex={-1}>{t("登録情報・QRコード")}</h3>
+                    <p className="modal-text qr-instruction-text">
+                      {t("認証アプリでQRコードを読み込んでください（手動登録は右のキーを使用）。")}
+                    </p>
+                    <div className="mfa-qr-layout-container">
+                      <div className="mfa-qr-left-col">
+                        <div className="qr-box">
+                          <canvas
+                            aria-label={t("二段階認証登録用QRコード。読み取れない場合は手動入力用キーを使用してください。")}
+                            role="img"
+                            ref={qrCanvasRef}
+                          />
+                        </div>
+                      </div>
+                      <div className="mfa-qr-right-col">
+                        <div className="mfa-secret-panel modal-secret-panel">
                           <div className="secret-row">
-                            <span className="secret-label">一時解除コード</span>
-                            <code className="secret-code">{showCancelCode ? savedSecrets.temporaryCancelCode : maskedCancelCode}</code>
+                            <span className="secret-label">{t("手動入力用キー")}</span>
+                            <code className="secret-code">{showMfaSecret ? savedSecrets?.totpSecret : maskedTotpSecret}</code>
                             <div className="secret-actions">
                               <button
-                                aria-label={showCancelCode ? "一時解除コードを隠す" : "一時解除コードを表示"}
+                                aria-label={showMfaSecret ? t("手動入力用キーを隠す") : t("手動入力用キーを表示")}
                                 className="icon-action"
-                                onClick={() => setShowCancelCode(!showCancelCode)}
-                                title={showCancelCode ? "隠す" : "表示"}
+                                onClick={() => setShowMfaSecret(!showMfaSecret)}
+                                title={showMfaSecret ? t("隠す") : t("表示")}
                                 type="button"
                               >
-                                {showCancelCode ? (
+                                {showMfaSecret ? (
                                   <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon">
                                     <path d="m15 18-.722-3.25"/>
                                     <path d="M2 8a10.645 10.645 0 0 0 20 0"/>
@@ -2906,90 +3221,98 @@ const Settings = memo(function Settings({
                                   </svg>
                                 )}
                               </button>
-                              <button aria-label="一時解除コードをコピー" className="subtle-action" onClick={() => void copyValue(savedSecrets.temporaryCancelCode, "一時解除コードをコピーしました。")} type="button">
-                                コピー
+                              <button aria-label={t("手動入力用キーをコピー")} className="subtle-action" disabled={!savedSecrets?.totpSecret} onClick={() => savedSecrets?.totpSecret && void copyValue(savedSecrets.totpSecret, "手動入力用キーをコピーしました。")} type="button">
+                                {t("コピー")}
                               </button>
                             </div>
                           </div>
-                        )}
+
+                          {savedSecrets?.temporaryCancelCode && (
+                            <div className="secret-row">
+                              <span className="secret-label">{t("一時解除コード")}</span>
+                              <code className="secret-code">{showCancelCode ? savedSecrets.temporaryCancelCode : maskedCancelCode}</code>
+                              <div className="secret-actions">
+                                <button
+                                  aria-label={showCancelCode ? t("一時解除コードを隠す") : t("一時解除コードを表示")}
+                                  className="icon-action"
+                                  onClick={() => setShowCancelCode(!showCancelCode)}
+                                  title={showCancelCode ? t("隠す") : t("表示")}
+                                  type="button"
+                                >
+                                  {showCancelCode ? (
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon">
+                                      <path d="m15 18-.722-3.25"/>
+                                      <path d="M2 8a10.645 10.645 0 0 0 20 0"/>
+                                      <path d="m20 15-1.726-2.05"/>
+                                      <path d="m4 15 1.726-2.05"/>
+                                      <path d="m9 18 .722-3.25"/>
+                                    </svg>
+                                  ) : (
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide-icon">
+                                      <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/>
+                                      <circle cx="12" cy="12" r="3"/>
+                                    </svg>
+                                  )}
+                                </button>
+                                <button aria-label={t("一時解除コードをコピー")} className="subtle-action" onClick={() => void copyValue(savedSecrets.temporaryCancelCode, "一時解除コードをコピーしました。")} type="button">
+                                  {t("コピー")}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
+                    <div className="modal-actions qr-actions">
+                      <p className="mfa-copy-status" role="status" aria-live="polite">{mfaCopyStatus && t(mfaCopyStatus)}</p>
+                      <button
+                        className="modal-btn cancel"
+                        onClick={closeMfaWizard}
+                        type="button"
+                      >
+                        {t("閉じる")}
+                      </button>
+                    </div>
                   </div>
-                  <div className="modal-actions qr-actions">
-                    <p className="mfa-copy-status" role="status" aria-live="polite">{mfaCopyStatus}</p>
-                    <button
-                      className="modal-btn cancel"
-                      onClick={closeMfaWizard}
-                      type="button"
-                    >
-                      閉じる
-                    </button>
-                  </div>
-                </div>
-
+                )}
               </div>
             </div>
         </Modal>
-      )}
+      )}</DialogPresence>
     </div>
 
   );
 });
 
-function fmtDue(value: string | null) {
-  return value ? dueFormatter.format(new Date(value)) : "期限なし";
-}
-
-const taskDateFormat = new Intl.DateTimeFormat("ja-JP", {
-  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-});
-
 function TaskDue({ task, now }: { task: CleTask; now: number }) {
+  const { t, dates } = useLocale();
   const due = taskDeadline(task);
-  if (due === null) return <span className="task-due">{task.dueAt ? "期限不明" : "期限なし"}</span>;
+  if (due === null) return <span className="task-due">{task.dueAt ? t("期限不明") : t("期限なし")}</span>;
   // Submitted work needs no deadline warning.
-  const timing = taskGroup(task, now) === "done" ? ""
-    : due < now ? "期限超過" : dateKey(new Date(due)) === dateKey(new Date(now)) ? "今日" : "";
+  const group = taskGroup(task, now);
+  const timing = group === "done" ? ""
+    : group === "overdue" ? t("期限超過") : dateKey(new Date(due)) === dateKey(new Date(now)) ? t("今日") : "";
   return <time className={`task-due${timing ? " task-due-attention" : ""}`} dateTime={task.dueAt!}>
-    {taskDateFormat.format(due)}
+    {dates.time.format(due)}
     {timing && <small>{timing}</small>}
   </time>;
 }
 
-function TaskStatus({ task }: { task: CleTask }) {
-  return <span className="task-submission">
-    {taskStatus(task)}
+function TaskStatus({ task, now }: { task: CleTask; now: number }) {
+  const { t, msg, dates } = useLocale();
+  const status = taskStatus(task, now);
+  return <span className="task-submission" data-status={status}>
+    {t(status)}
+    {status === "公開前" && task.release?.start != null && <small>{dates.time.format(task.release.start)}</small>}
     {task.status === "採点済み" && task.score !== undefined &&
-      <small>{task.possibleScore !== undefined ? `${task.score}/${task.possibleScore}` : `${task.score}点`}</small>}
+      <small>{task.possibleScore !== undefined ? `${task.score}/${task.possibleScore}` : msg.points(task.score)}</small>}
   </span>;
 }
 
-const COURSE_CODE_PREFIX = /^[^:]+:\s*\d+\s*/;
-const COURSE_NAME_SEPARATOR = /\s*\/\s*/;
-const COURSE_NAME_ANNOTATION = /\s*【[^】]*】/g;
-const COURSE_NAME_SLOT = /\s+[月火水木金土日]\d+\s*$/;
 const CANCELLED_COURSE = /【取消】|取消/;
-const CANCELLED_PREFIX = /^【取消】/;
-const COURSE_NAME_SPACES = /[ 　]+/g;
 const CLE_TIMETABLE_CODE = /^\d{4}-\d{2}-(\d{6})-/;
-const COURSE_SLOT = /([月火水木金土日])\s*(\d+)/g;
 
-function courseDisplayName(value: string) {
-  const withoutCode = value.replace(COURSE_CODE_PREFIX, "");
-  const japanese = withoutCode.split(COURSE_NAME_SEPARATOR)[0];
-  return japanese
-    .replace(COURSE_NAME_ANNOTATION, "")
-    .replace(COURSE_NAME_SLOT, "")
-    .trim() || value;
-}
-
-function normalizeCourseTitle(value: string) {
-  return courseDisplayName(value)
-    .replace(CANCELLED_PREFIX, "")
-    .replace(COURSE_NAME_ANNOTATION, "")
-    .replace(COURSE_NAME_SPACES, "")
-    .toLowerCase();
-}
+const CourseNames = createContext(buildCourseNames([]));
 
 function timetableCodeFromCleDisplay(value: string) {
   return value.match(CLE_TIMETABLE_CODE)?.[1] || "";
@@ -3056,27 +3379,14 @@ function createCourseTitleMatcher<T>(items: T[], titleOf: (item: T) => string) {
 }
 
 function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[] {
-  const cleByCode = new Map<string, CleCourse>();
-  const cleCodeByCourseId = new Map<string, string>();
-  const findCleCourses = createCourseTitleMatcher(cleData.courses, (course) => course.name);
-  for (const course of cleData.courses) {
-    const code = course.timetableCode || timetableCodeFromCleDisplay(course.displayId);
-    if (!code) continue;
-    cleByCode.set(code, course);
-    cleCodeByCourseId.set(course.courseId, code);
-  }
-
+  const resolveCourse = createCleCourseResolver(cleData.courses);
+  const knownCleIds = new Set(cleData.courses.map(course => course.courseId));
   const summaries: CourseSummary[] = [];
   const summariesByCode = new Map<string, CourseSummary[]>();
   const summariesByCleId = new Map<string, CourseSummary[]>();
   for (const koan of data.courses) {
     if (CANCELLED_COURSE.test(koan.title)) continue;
-    const matched = cleByCode.get(koan.code);
-    const cleCourse = matched?.available === true ? matched : findCleCourses(koan.title).find(
-      (course) => matched
-        ? course.available === true && course.courseId !== matched.courseId
-        : course.available !== false,
-    ) ?? matched;
+    const cleCourse = resolveCourse(koan, "detail");
     const summary: CourseSummary = {
       code: koan.code, koan, cleCourse,
       tasks: [], messages: [], announcements: [], notices: [], changes: [],
@@ -3092,11 +3402,16 @@ function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[]
   ) => {
     for (const item of items) {
       const byId = summariesByCleId.get(item.courseId);
-      const code = cleCodeByCourseId.get(item.courseId) || timetableCodeFromCleDisplay(item.courseName);
-      const byCodeOrTitle = code ? summariesByCode.get(code) : findSummaries(item.courseName);
-      for (const summary of byId ?? []) collection(summary).push(item);
-      for (const summary of byCodeOrTitle ?? []) {
-        if (summary.cleCourse?.courseId !== item.courseId) collection(summary).push(item);
+      if (byId) {
+        for (const summary of byId) collection(summary).push(item);
+        continue;
+      }
+      // A stale or unavailable section must not reattach its links by code or title.
+      if (knownCleIds.has(item.courseId)) continue;
+      const code = timetableCodeFromCleDisplay(item.courseName);
+      const candidates = code ? summariesByCode.get(code) : findSummaries(item.courseName);
+      for (const summary of candidates ?? []) {
+        if (!summary.cleCourse) collection(summary).push(item);
       }
     }
   };
@@ -3104,10 +3419,15 @@ function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[]
   assignCleItems(cleData.messages, (summary) => summary.messages);
   assignCleItems(cleData.announcements ?? [], (summary) => summary.announcements);
   for (const change of data.changes) {
-    for (const summary of findSummaries(change.course)) summary.changes.push(change);
+    const exact = findSummaries(change.course).filter(summary => sameSubject(summary.koan.title, change.course));
+    const candidates = exact.length <= 1 ? exact : exact.filter(summary =>
+      courseSlots(summary.koan).some(slot => slot.period === periodNumber(change.period) &&
+        slot.day === weekdayForChange(change.date)));
+    if (candidates.length === 1) candidates[0].changes.push(change);
   }
   for (const notice of data.notices) {
-    for (const summary of findSummaries(notice.title)) summary.notices.push(notice);
+    if (noticeCategory(notice.genre) !== "course") continue;
+    for (const summary of courseNoticeTargets(notice, findSummaries)) summary.notices.push(notice);
   }
 
   for (const summary of summaries) {
@@ -3121,160 +3441,25 @@ function buildCourseSummaries(data: KoanData, cleData: CleData): CourseSummary[]
 const timetableDays = ["月", "火", "水", "木", "金", "土"] as const;
 const timetablePeriods = ["1", "2", "3", "4", "5", "6"];
 
-function courseSlots(course: CourseRegistration) {
-  const slots = [...course.period.matchAll(COURSE_SLOT)]
-    .map((match) => ({ day: match[1], period: match[2] }));
-  if (slots.length) return slots;
-  const period = periodNumber(course.period);
-  return course.day && period ? [{ day: course.day, period }] : [];
-}
-
-function courseSlotLabel(course: CourseRegistration) {
+function courseSlotLabel(course: CourseRegistration, { t, msg }: ReturnType<typeof useLocale>) {
   const slots = courseSlots(course);
-  if (slots.length) return slots.map((slot) => `${slot.day}曜${slot.period}限`).join("・");
+  if (slots.length) return msg.slots(slots.map(({ day, period }) => {
+    const weekday = [...timetableDays, "日" as const].find(value => value === day);
+    return msg.slot(weekday ? t(weekday) : day, period);
+  }));
   return [course.day, course.period].filter(Boolean).join(" ");
 }
 
-function courseTeacherRoom(value: string) {
-  const normalized = value.replace(/\s*\/\s*/g, " / ").replace(/\s+/g, " ").trim();
-  if (!normalized) return { teacher: "未取得", room: "未取得" };
-  const slashParts = normalized.split(" / ").map((part) => part.trim()).filter(Boolean);
-  if (slashParts.length >= 2) {
-    return { teacher: slashParts[0], room: slashParts.slice(1).join(" / ") };
-  }
-  const roomKeyword = /(法経|講義室|教室|研究室|演習室|セミナー室|レバレジーズ|オンライン|未定|豊中|吹田|箕面)/;
-  const keywordIndex = normalized.search(roomKeyword);
-  if (keywordIndex > 0) {
-    return {
-      teacher: normalized.slice(0, keywordIndex).trim(),
-      room: normalized.slice(keywordIndex).trim(),
-    };
-  }
-  return { teacher: normalized, room: "未取得" };
+function outsideReason(course: CourseRegistration) {
+  if (course.isIntensive) return "集中講義";
+  const slots = courseSlots(course);
+  if (!slots.length) return "曜日時限未定";
+  return slots.some(slot => slot.day === "日") ? "日曜授業" : "時間割外";
 }
 
-type EmptyStateIconName =
-  | "calendar"
-  | "book-open"
-  | "check-circle"
-  | "message-square"
-  | "info"
-  | "sparkles"
-  | "mail-open"
-  | "inbox"
-  | "calendar-check"
-  | "search"
-  | "graduation-cap"
-  | "spinner";
-
-function EmptyStateIcon({ name }: { name: EmptyStateIconName }) {
-  const attrs = {
-    xmlns: "http://www.w3.org/2000/svg",
-    width: "24",
-    height: "24",
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    className: `lucide-icon ${name === "spinner" ? "spinner" : ""}`,
-  } as const;
-
-  switch (name) {
-    case "calendar":
-      return (
-        <svg {...attrs}>
-          <path d="M8 2v4" />
-          <path d="M16 2v4" />
-          <rect width="18" height="18" x="3" y="4" rx="2" />
-          <path d="M3 10h18" />
-        </svg>
-      );
-    case "book-open":
-      return (
-        <svg {...attrs}>
-          <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
-          <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
-        </svg>
-      );
-    case "check-circle":
-      return (
-        <svg {...attrs}>
-          <circle cx="12" cy="12" r="10" />
-          <path d="m9 12 2 2 4-4" />
-        </svg>
-      );
-    case "message-square":
-      return (
-        <svg {...attrs}>
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-        </svg>
-      );
-    case "info":
-      return (
-        <svg {...attrs}>
-          <circle cx="12" cy="12" r="10" />
-          <path d="M12 16v-4" />
-          <path d="M12 8h.01" />
-        </svg>
-      );
-    case "sparkles":
-      return (
-        <svg {...attrs}>
-          <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275Z" />
-          <path d="m5 3 1 2.5L8.5 6 6 7 5 9.5 4 7 1.5 6 4 5Z" />
-          <path d="m19 17 1 2.5 2.5.5-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1Z" />
-        </svg>
-      );
-    case "mail-open":
-      return (
-        <svg {...attrs}>
-          <path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z" />
-          <path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" />
-        </svg>
-      );
-    case "inbox":
-      return (
-        <svg {...attrs}>
-          <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
-          <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-        </svg>
-      );
-    case "calendar-check":
-      return (
-        <svg {...attrs}>
-          <path d="M8 2v4" />
-          <path d="M16 2v4" />
-          <rect width="18" height="18" x="3" y="4" rx="2" />
-          <path d="M3 10h18" />
-          <path d="m9 16 2 2 4-4" />
-        </svg>
-      );
-    case "search":
-      return (
-        <svg {...attrs}>
-          <circle cx="11" cy="11" r="8" />
-          <path d="m21 21-4.3-4.3" />
-        </svg>
-      );
-    case "graduation-cap":
-      return (
-        <svg {...attrs}>
-          <path d="M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z" />
-          <path d="M6 12v5c0 2 2 3 6 3s6-1 6-3v-5" />
-          <path d="M21.5 12v6" />
-        </svg>
-      );
-    case "spinner":
-      return (
-        <svg {...attrs}>
-          <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-        </svg>
-      );
-    default:
-      return null;
-  }
+function FetchAction({ onClick, label }: { onClick: () => void; label?: string }) {
+  const { t } = useLocale();
+  return <button className="desktop-outline-button" type="button" onClick={onClick}>{label ?? t("再試行")}</button>;
 }
 
 function EmptyState({
@@ -3286,7 +3471,7 @@ function EmptyState({
   action,
   headingLevel = 3,
 }: {
-  icon: EmptyStateIconName;
+  icon: IllustrationName | "spinner";
   title: string;
   description?: string;
   variant?: "normal" | "subtle" | "rail" | "dashboard";
@@ -3294,11 +3479,12 @@ function EmptyState({
   action?: ReactNode;
   headingLevel?: 2 | 3 | 4;
 }) {
+  const { t } = useLocale();
   const TitleTag = headingLevel === 2 ? "h2" : headingLevel === 4 ? "h4" : "h3";
   if (icon === "spinner") return (
-    <div className={`loading-placeholder ${variant} ${className}`} role="status" aria-live="polite">
+    <div ref={loadingRef} className={`loading-placeholder ${variant} ${className}`} role="status" aria-live="polite">
       <TitleTag className="empty-state-title">{title}</TitleTag>
-      <p className="empty-state-desc">{description || "画面を切り替えても取得は続きます。"}</p>
+      <p className="empty-state-desc">{description || t("画面を切り替えても取得は続きます。")}</p>
       <div className="skeleton-list" aria-hidden="true">
         {[0, 1, 2].map((row) => <div className="skeleton-row" key={row}><i /><div><i /><i /></div></div>)}
       </div>
@@ -3307,7 +3493,7 @@ function EmptyState({
   return (
     <div className={`empty-state ${variant} ${className}`}>
       <div className="empty-state-icon" aria-hidden="true">
-        <EmptyStateIcon name={icon} />
+        <EmptyIllustration name={icon} />
       </div>
       <div className="empty-state-content">
         <TitleTag className="empty-state-title">{title}</TitleTag>
@@ -3326,6 +3512,7 @@ function SourceStatus({
   loading,
   error,
   stale = false,
+  partial,
   onRetry,
 }: {
   source: string;
@@ -3335,9 +3522,10 @@ function SourceStatus({
   loading: boolean;
   error: boolean;
   stale?: boolean;
+  partial: boolean;
   onRetry?: () => void;
 }) {
-  const partial = isPartialStatus(status);
+  const { t, msg, dates, diagnostic } = useLocale();
   const state = loading
     ? "loading"
     : error
@@ -3350,24 +3538,22 @@ function SourceStatus({
             ? "stale"
             : "fresh";
   const message = loading
-    ? status === CLE_WAITING_FOR_KOAN ? status
-      : loaded ? "保存済みを表示中 · 最新情報を確認しています" : "初回のデータを取得しています"
+    ? status === CLE_WAITING_FOR_KOAN ? t(CLE_WAITING_FOR_KOAN)
+      : loaded ? t("保存済みを表示中 · 最新情報を確認しています") : t("初回のデータを取得しています")
     : error
-      ? status || "取得に失敗しました"
+      ? diagnostic(status, "取得に失敗しました") || t("取得に失敗しました")
       : partial
-        ? status
+        ? diagnostic(status, "一部の情報を取得できませんでした")
         : !loaded
-          ? "未取得"
-          : stale
-            ? `保存済み / 最終成功 ${fmtTime(updatedAt)}`
-            : `最終成功 ${fmtTime(updatedAt)}`;
+          ? t("未取得")
+          : msg.success(updatedAt ? dates.time.format(new Date(updatedAt)) : t("未取得"), stale);
   return (
     <div className={`source-status source-status-${state}`}>
       <span className="source-status-name">{source}</span>
       <span className="source-status-message" role={error ? "alert" : "status"}>{message}</span>
       {(error || partial || !loaded) && onRetry && (
         <button type="button" onClick={onRetry} disabled={loading}>
-          {error || partial ? "再試行" : "取得"}
+          {error || partial ? t("再試行") : t("取得")}
         </button>
       )}
     </div>
@@ -3377,14 +3563,18 @@ function SourceStatus({
 type SelectCourse = (code: string, trigger: HTMLButtonElement) => void;
 
 const CoursesPage = memo(function CoursesPage({
-  courses, state, onSelectCode, selectedCode, detail,
+  courses, state, onRetry, onSelectCode, selectedCode, detail,
 }: {
   courses: CourseSummary[];
   state: CollectionState;
+  onRetry: () => void;
   onSelectCode: SelectCourse;
   selectedCode?: string;
   detail: ReactNode;
 }) {
+  const locale = useLocale();
+  const { t } = locale;
+  const courseDisplayName = useContext(CourseNames);
   const { scheduled, irregular } = useMemo(() => {
     const scheduled: CourseSummary[] = [];
     const irregular: CourseSummary[] = [];
@@ -3397,28 +3587,31 @@ const CoursesPage = memo(function CoursesPage({
   }, [courses]);
   if (!courses.length) return <EmptyState
     icon={state.loading ? "spinner" : state.issue ? "info" : "calendar"}
-    title={state.loading ? "授業情報を取得しています" : state.issue ? "授業情報を確認できていません" :
-      state.loaded ? "授業情報がありません" : "授業情報はまだ取得していません"}
-    description={state.issue ? "ヘッダーの同期の詳細を確認してください。" :
-      !state.loaded && !state.loading ? "右上の更新ボタンから授業情報を取得できます。" : undefined}
+    title={state.loading ? t("授業情報を取得しています") : state.issue ? t("授業情報を確認できていません") :
+      state.loaded ? t("授業情報がありません") : t("授業情報はまだ取得していません")}
+    description={state.issue && !state.loading ? t("ヘッダーの同期の詳細を確認してください。") : undefined}
+    action={(state.issue || !state.loaded) && <FetchAction onClick={onRetry} label={state.issue ? undefined : t("授業情報を取得")} />}
     headingLevel={2}
   />;
   return (
     <div className={`weekly-layout${detail ? " has-course" : ""}`}>
-      <div className="weekly-grid-pane" aria-label="週間時間割の表示領域" tabIndex={0}>
+      <div className="weekly-grid-pane" aria-label={t("週間時間割の表示領域")} tabIndex={0}>
         <CourseTimetable courses={scheduled} onSelect={onSelectCode} selectedCode={selectedCode} />
       </div>
       <div className="weekly-side">
         {detail}
         {(!detail || irregular.length > 0) && (
-          <section className="outside-courses" aria-label="時間割外の科目">
-            <h2>{detail ? "時間割外" : "集中講義・曜日未定"}</h2>
-            {!irregular.length && <EmptyState icon="book-open" title="時間割外の科目はありません" variant="subtle" />}
+          <section className="outside-courses" aria-label={t("時間割外の科目")}>
+            <h2>{t("時間割外の科目")}</h2>
+            {!irregular.length && <EmptyState icon="book-open" variant="rail"
+              title={t("時間割外の科目はありません")}
+              description={t("集中講義や曜日未定の科目があると、ここに表示されます。")}
+            />}
             {irregular.map((course) => (
               <button key={course.code} type="button" className="outside-course row-action"
                 aria-pressed={selectedCode === course.code}
                 onClick={(event) => onSelectCode(course.code, event.currentTarget)}>
-                <span><strong>{course.koan.title}</strong><small>{courseSlotLabel(course.koan) || "曜日時限未定"}</small></span>
+                <span><strong>{courseDisplayName(course.koan.title)}</strong><small>{[t(outsideReason(course.koan)), courseSlotLabel(course.koan, locale)].filter(Boolean).join(" · ")}</small></span>
                 <span aria-hidden="true">›</span>
               </button>
             ))}
@@ -3436,6 +3629,8 @@ const CourseTimetable = memo(function CourseTimetable({
   onSelect: SelectCourse;
   selectedCode?: string;
 }) {
+  const { t, msg } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
   const slots = useMemo(() => {
     const result = new Map<string, CourseSummary[]>();
     for (const course of courses) {
@@ -3448,21 +3643,21 @@ const CourseTimetable = memo(function CourseTimetable({
     return result;
   }, [courses]);
   return (
-    <div className="weekly-grid" role="table" aria-label="授業時間割">
+    <div className="weekly-grid" role="table" aria-label={t("授業時間割")}>
       <div className="weekly-grid-heading" role="row">
-        <div role="columnheader" aria-label="時限" />
-        {timetableDays.map((day) => <div role="columnheader" key={day}>{day}</div>)}
+        <div role="columnheader" aria-label={t("時限")} />
+        {timetableDays.map((day) => <div role="columnheader" key={day}>{t(day)}</div>)}
       </div>
       {timetablePeriods.map((period) => (
         <div className="weekly-grid-period" role="row" key={period}>
-          <div role="rowheader">{period}限</div>
+          <div role="rowheader">{msg.period(period)}</div>
           {timetableDays.map((day) => (
             <div className="weekly-grid-cell" role="cell" key={day}>
               {slots.get(day + period)?.map((course) => {
-                const room = courseTeacherRoom(course.koan.teacherAndRoom).room;
+                const room = courseTeacherRoom(course.koan).room;
                 return <button key={course.code} type="button" className="weekly-course-button"
-                  aria-label={`${course.koan.title}、${day}曜${period}限、教室${room}`}
-                  aria-pressed={course.code === selectedCode} title={course.koan.title}
+                  aria-label={msg.classLabel(courseDisplayName(course.koan.title), msg.slot(t(day), period), room === "未取得" ? t("未取得") : room)}
+                  aria-pressed={course.code === selectedCode}
                   onClick={(event) => onSelect(course.code, event.currentTarget)}>
                   <strong>{courseDisplayName(course.koan.title)}</strong>
                   {room !== "未取得" && <small>{room}</small>}
@@ -3480,17 +3675,25 @@ const courseTabs = [
   { id: "tasks", label: "課題" }, { id: "communications", label: "連絡" }, { id: "materials", label: "資料" },
 ] as const;
 
-function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, label }: {
+function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, label, className = "pane-tabs" }: {
+  className?: string;
   prefix: string;
-  tabs: ReadonlyArray<{ id: Id; label: string; count?: number | string }>;
+  tabs: ReadonlyArray<{ id: Id; label: Message; count?: number | string; icon?: string; className?: string }>;
   selected: Id;
   onSelect: (id: Id) => void;
   label: string;
 }) {
-  return <div className="pane-tabs" role="tablist" aria-label={label}>
+  const { t } = useLocale();
+  const tabList = useSelectionIndicator<HTMLDivElement>(selected);
+  useLayoutEffect(() => {
+    if (tabList.current?.contains(document.activeElement)) {
+      tabList.current.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    }
+  }, [selected]);
+  return <div ref={tabList} className={className} role="tablist" aria-label={label}>
     {tabs.map((tab, index) => <button key={tab.id} id={`${prefix}-tab-${tab.id}`}
-      role="tab" type="button" aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1}
-      aria-label={tab.count === undefined ? undefined : `${tab.label} ${tab.count === "—" ? "件数未確認" : tab.count}`}
+      role="tab" type="button" className={tab.className} aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1}
+      aria-label={tab.count === undefined ? undefined : `${t(tab.label)} ${tab.count === "—" ? t("件数未確認") : tab.count}`}
       aria-controls={`${prefix}-panel-${tab.id}`} onClick={() => onSelect(tab.id)}
       onKeyDown={(event) => {
         let next = index;
@@ -3503,16 +3706,16 @@ function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, label }
         onSelect(tabs[next].id);
         document.getElementById(`${prefix}-tab-${tabs[next].id}`)?.focus();
       }}
-    >{tab.label}{tab.count !== undefined && <small>{tab.count}</small>}</button>)}
+    >{tab.icon && <img src={tab.icon} alt="" />}{t(tab.label)}{tab.count !== undefined && <small>{tab.count}</small>}</button>)}
   </div>;
 }
 
 const CourseDetail = memo(function CourseDetail({
-  course, weekly, snapshotNotices, tasksState, communicationStates, onRetry, onClose, onOpenNotice, onOpenAnnouncement,
+  course, seen, snapshotNotices, tasksState, communicationStates, onRetry, onClose, onOpenNotice, onOpenAnnouncement,
   onOpenMaterials, materials, materialsPanel, materialsBusy,
 }: {
   course: CourseSummary;
-  weekly: boolean;
+  seen: FirstSeen;
   snapshotNotices: Notice[];
   tasksState: CollectionState;
   communicationStates: CollectionState[];
@@ -3525,20 +3728,27 @@ const CourseDetail = memo(function CourseDetail({
   materialsPanel: ReactNode;
   materialsBusy: boolean;
 }) {
-  const now = useVisibleClock();
-  const teacherRoom = useMemo(() => courseTeacherRoom(course.koan.teacherAndRoom), [course.koan.teacherAndRoom]);
+  const locale = useLocale();
+  const { translateLabel, t } = locale;
+  const now = useVisibleClock(course.tasks, seen);
+  const teacherRoom = useMemo(() => courseTeacherRoom(course.koan), [course.koan]);
   const items = useMemo(() => communicationItems(course.notices, course.announcements, course.messages),
     [course.notices, course.announcements, course.messages]);
-  const [tab, setTab] = useState<typeof courseTabs[number]["id"]>(() => {
+  const { state: { courseTab }, navigate } = useContext(NavigationContext)!;
+  const [initialTab] = useState<typeof courseTabs[number]["id"]>(() => {
     if (course.tasks.length) return "tasks";
     if (items.length) return "communications";
     return materials?.materials.length ? "materials" : "tasks";
   });
+  const tab = courseTab ?? initialTab;
   const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => heading.current?.focus(), []);
+  useEffect(() => heading.current?.focus({ preventScroll: true }), []);
   const currentChanges = useMemo(() => upcomingChanges(course.changes, now), [course.changes, now]);
-  const otherChanges = course.changes.filter((change) => !currentChanges.includes(change));
-  const orderedTasks = useMemo(() => selectTasks(course.tasks, { now }), [course.tasks, now]);
+  const otherChanges = useMemo(() => {
+    const current = new Set(currentChanges);
+    return course.changes.filter(change => !current.has(change));
+  }, [course.changes, currentChanges]);
+  const orderedTasks = useMemo(() => selectTasks(course.tasks, { now, seen }), [course.tasks, now, seen]);
   const tasksKnown = collectionReady(tasksState) && Boolean(course.cleCourse);
   const communicationsKnown = communicationStates.every(collectionReady) && Boolean(course.cleCourse);
   const counts = {
@@ -3546,49 +3756,46 @@ const CourseDetail = memo(function CourseDetail({
     communications: items.length || (communicationsKnown ? 0 : "—"),
     materials: materials && (materials.complete !== false || materials.materials.length) ? materials.materials.length : "—",
   };
-  const links = (
-    <div className="desktop-course-links">
-      {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE ↗</AuthenticatedLink>}
-      {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>シラバス ↗</AuthenticatedLink>}
-    </div>
-  );
   return (
     <section className="desktop-course-detail" aria-labelledby="selected-course-title">
       <div className="desktop-course-header">
-        {weekly && <div className="course-toolbar">
-          <button type="button" className="course-back" aria-label="授業詳細を閉じる" title="授業詳細を閉じる" onClick={onClose}>
+        <div className="course-toolbar">
+          <button type="button" className="course-back" aria-label={t("授業詳細を閉じる")} title={t("授業詳細を閉じる")} onClick={onClose}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M20 12H4m7-7-7 7 7 7" />
             </svg>
           </button>
-          {links}
-        </div>}
+          <div className="desktop-course-links">
+            {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE ↗</AuthenticatedLink>}
+            {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>{t("シラバス ↗")}</AuthenticatedLink>}
+          </div>
+        </div>
         <div className="pane-heading">
-          <h2 id="selected-course-title" tabIndex={-1} ref={heading}>{courseDisplayName(course.koan.title)}</h2>
-          {!weekly && <button type="button" className="desktop-outline-button" onClick={onClose}>閉じる</button>}
+          <h2 id="selected-course-title" tabIndex={-1} ref={heading}>{course.koan.title}</h2>
         </div>
         <div className="desktop-course-meta">
           <dl>
-            <div><dt>教室</dt><dd>{teacherRoom.room}</dd></div>
-            <div><dt>曜日・時限</dt><dd>{courseSlotLabel(course.koan) || "未定"}</dd></div>
-            <div><dt>教員</dt><dd>{teacherRoom.teacher}</dd></div>
+            <div><dt>{t("教室")}</dt><dd>{teacherRoom.room === "未取得" ? t("未取得") : teacherRoom.room}</dd></div>
+            <div><dt>{t("曜日・時限")}</dt><dd>{courseSlotLabel(course.koan, locale) || t("未定")}</dd></div>
+            <div><dt>{t("教員")}</dt><dd>{teacherRoom.teacher === "未取得" ? t("未取得") : teacherRoom.teacher}</dd></div>
           </dl>
-          {!weekly && links}
         </div>
-        {!!currentChanges.length && <div className="course-current-changes" aria-label="直近の休講・変更">
-          {currentChanges.map((change, i) => <p key={i}><strong>{change.type}</strong><span>{changeDescription(change)}</span></p>)}
+        {!!currentChanges.length && <div className="course-current-changes" aria-label={t("直近の休講・変更")}>
+          {currentChanges.map((change, i) => <p key={i}><strong>{translateLabel(change.type)}</strong><span>{changeDescription(change, locale)}</span></p>)}
         </div>}
-        {!!otherChanges.length && <details className="course-change-history">
-          <summary>その他の変更・履歴 {otherChanges.length}件</summary>
-          {otherChanges.map((change, i) => <p key={i}><strong>{change.type}</strong> {changeDescription(change)}</p>)}
-        </details>}
+        {!!otherChanges.length && <Disclosure className="course-change-history"
+          title={<>{t("その他の変更・履歴")} {locale.msg.count(otherChanges.length)}</>}>
+          {otherChanges.map((change, i) => <p key={i}><strong>{translateLabel(change.type)}</strong> {changeDescription(change, locale)}</p>)}
+        </Disclosure>}
       </div>
-      <PaneTabs prefix="course" label="授業情報" selected={tab}
+      <PaneTabs prefix="course" label={t("授業情報")} selected={tab}
         tabs={courseTabs.map((item) => ({ ...item, count: counts[item.id] }))}
         onSelect={(next) => {
-          setTab(next);
-          if (next === "materials" && next !== tab && !materialsBusy &&
+          if (next === tab) return;
+          if (!courseTab) navigate({ courseTab: tab }, "replace");
+          navigate({ courseTab: next });
+          if (next === "materials" && !materialsBusy &&
             (!materialsPanel || (materials && !isMaterialCacheFresh(materials)))) onOpenMaterials();
         }} />
       {courseTabs.map((item) => <div key={item.id} role="tabpanel" id={`course-panel-${item.id}`}
@@ -3597,52 +3804,165 @@ const CourseDetail = memo(function CourseDetail({
           <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!orderedTasks.length} />
           {orderedTasks.map((task) => <CleTaskRow task={task} now={now} key={`${task.courseId}:${task.id}`} />)}
           {!orderedTasks.length && (tasksKnown || collectionReady(tasksState)) &&
-            <EmptyState icon={tasksKnown ? "check-circle" : "info"} variant="subtle" title={tasksKnown ? "課題はありません" : "CLEの対応する授業が未確認です"} />}
+            <EmptyState icon={tasksKnown ? "check-circle" : "info"} variant="subtle" title={tasksKnown ? t("課題はありません") : t("CLEの対応する授業が未確認です")} />}
         </> : item.id === "communications" ? <>
           <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
           <CommunicationList items={items} snapshotNotices={snapshotNotices}
             onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
           {!items.length && communicationStates.every(collectionReady) &&
-            <EmptyState icon={communicationsKnown ? "mail-open" : "info"} variant="subtle" title={communicationsKnown ? "連絡はありません" : "CLEの対応する授業が未確認です"} />}
+            <EmptyState icon={communicationsKnown ? "mail-open" : "info"} variant="subtle" title={communicationsKnown ? t("連絡はありません") : t("CLEの対応する授業が未確認です")} />}
         </> : course.cleCourse ? materialsPanel || <EmptyState icon="book-open" variant="subtle" className="materials-idle"
-          title={materialsBusy ? "別の授業の資料を保存中です。" : "資料はまだ取得していません。"}
-          action={<button type="button" disabled={materialsBusy} onClick={onOpenMaterials}>資料を取得</button>}
-        /> : <EmptyState icon="info" title="CLEの対応する授業が未確認です" variant="subtle" />)}
+          title={materialsBusy ? t("別の授業の資料を保存中です。") : t("資料はまだ取得していません。")}
+          action={<button type="button" disabled={materialsBusy} onClick={onOpenMaterials}>{t("資料を取得")}</button>}
+        /> : <EmptyState icon="info" title={t("CLEの対応する授業が未確認です")} variant="subtle" />)}
       </div>)}
     </section>
   );
 });
 
-function changeDescription(change: ChangeItem) {
-  const date = change.date === "今週" ? "今週（日付未確定）" : change.date || "日付未確認";
-  return [date, change.period && `${change.period.replace(/限$/, "")}限`].filter(Boolean).join(" ");
+function changeDescription(change: ChangeItem, { t, msg }: ReturnType<typeof useLocale>) {
+  const date = change.date === "今週" ? t("今週（日付未確定）") : change.date || t("日付未確認");
+  return [date, change.period && msg.period(change.period.replace(/限$/, ""))].filter(Boolean).join(" ");
 }
 
-function CourseMaterialsContent({ list, loading, error, downloadingId, batchProgress, onDownload, onDownloadAll, onRefresh }: {
+function CourseMaterialsContent({ list, loading, error, feedback, active, busy, onDownload, onDownloadAll, onRefresh }: {
   list: CleMaterialList | null;
   loading: boolean;
   error: string;
-  downloadingId: string;
-  batchProgress: string;
+  busy: boolean;
+  feedback?: DownloadFeedback;
+  active: { id?: string; count?: number } | null;
   onDownload: (material: CleMaterial) => void;
-  onDownloadAll: () => void;
+  onDownloadAll: (retry: boolean, ids?: Set<string>) => void;
   onRefresh: () => void;
 }) {
-  const busy = !!(downloadingId || batchProgress);
+  const { t, msg, dates, diagnostic } = useLocale();
+  const toolbar = useRef<HTMLDivElement>(null);
+  const failure = useRef<HTMLParagraphElement>(null);
+  const previousFeedback = useRef(feedback);
+  const [started, setStarted] = useState<string>();
+  useLayoutEffect(() => {
+    const bar = toolbar.current!;
+    const panel = bar.closest<HTMLElement>(".course-scroll-panel")!;
+    // Leave room for a file row even when translated actions wrap onto another line.
+    const measure = () => {
+      const height = bar.offsetHeight;
+      const sticky = panel.clientHeight >= Math.max(220, height + 96);
+      bar.classList.toggle("is-sticky", sticky);
+      panel.style.scrollPaddingTop = sticky ? `${height + 4}px` : "";
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    observer.observe(panel);
+    measure();
+    return () => {
+      observer.disconnect();
+      panel.style.scrollPaddingTop = "";
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (feedback !== previousFeedback.current && feedback?.lastFailure) {
+      failure.current?.scrollIntoView({ block: "nearest" });
+    }
+    const id = feedback !== previousFeedback.current ? feedback?.lastStarted : undefined;
+    previousFeedback.current = feedback;
+    setStarted(id);
+    if (!id) return;
+    const timeout = window.setTimeout(() => setStarted(undefined), 1600);
+    return () => window.clearTimeout(timeout);
+  }, [feedback, active]);
+  const batch = active?.count ? undefined : feedback?.batch;
+  const canRetry = batch && list?.materials.some(material => batch.failedPaths.has(material.id));
+  const preview = loading && list && !list.updatedAt;
+  const [query, setQuery] = useState("");
+  const [unstarted, setUnstarted] = useState(false);
+  const [selection, setSelection] = useState(new Set<string>());
+  const starts = useMemo(() => list?.ownerHash ? materialStarts() : new Set<string>(), [list, feedback]);
+  const hasStarted = (item: CleMaterial) => {
+    const key = materialVersion(list!, item);
+    return starts.has(key) || feedback?.startedKeys?.has(key);
+  };
+  const terms = searchTerms(query);
+  const visible = list?.materials.filter(item => matchesSearch(terms, item, item.title, item.fileName, ...item.folderPath)
+    && (!unstarted || !hasStarted(item))) ?? [];
+  const selected = visible.filter(item => selection.has(materialVersion(list!, item)));
+  const targets = selected.length ? selected : visible;
+  const filtered = !!(terms.length || unstarted || selected.length);
+  const bytes = targets.reduce((sum, item) => sum + item.size, 0);
+  const size = targets.some(item => !item.size) ? t("容量不明") : formatFileSize(bytes);
+  const now = Date.now();
   return <div className="course-materials">
-    <div className="materials-toolbar">
-      <small>{list ? `${list.materials.length}件 / 取得 ${fmtTime(list.updatedAt)}` : "この授業の資料だけを取得します"}</small>
-      <button type="button" disabled={loading || busy} onClick={onRefresh}>再取得</button>
+    <div className="materials-toolbar" ref={toolbar}>
+      <small role={preview ? "status" : undefined}>
+        {preview ? msg.loadingMaterials(list.materials.length) : list?.updatedAt
+          ? msg.materials(list.materials.length, dates.time.format(new Date(list.updatedAt)))
+          : t("この授業の資料だけを取得します")}
+      </small>
+      {!!list?.materials.length && <div className="material-filters">
+        <input type="search" aria-label={t("資料を検索")} placeholder={t("資料を検索")} value={query}
+          onChange={event => { setQuery(event.target.value); setSelection(new Set()); }} />
+        <label><input type="checkbox" checked={unstarted}
+          onChange={event => { setUnstarted(event.target.checked); setSelection(new Set()); }} />{t("開始履歴なし")}</label>
+      </div>}
+      <div className="materials-actions">
+        <button type="button" disabled={loading || busy} onClick={onRefresh}>{t("再取得")}</button>
+        {!!list?.materials.length && (
+          <>
+            <small>{msg.count(targets.length)}{targets.length > 0 && " · " + size}</small>
+            <button type="button" className="materials-download-all" aria-busy={!!active?.count}
+              aria-label={filtered ? t("対象をダウンロード") + " " + msg.count(targets.length) : msg.download(list.materials.length)}
+              disabled={loading || busy || !targets.length}
+              onClick={() => onDownloadAll(false, new Set(targets.map(item => item.id)))}>
+              {active?.count ? msg.downloading(String(active.count)) : filtered ? t("対象をダウンロード") : t("すべてダウンロード")}
+            </button>
+          </>
+        )}
+      </div>
+      {batch && <div className="materials-result">
+        <span role={batch.uncertain || batch.failedPaths.size ? "alert" : "status"}>
+          {batch.uncertain ? t("開始状況が不明です。再試行前にダウンロード履歴を確認してください。")
+            : <>{t("ダウンロード開始")} {msg.count(batch.started)}</>}
+          {!!batch.failedPaths.size && <> · {t("失敗")} {msg.count(batch.failedPaths.size)}</>}
+        </span>
+        {canRetry && <button type="button" disabled={loading || busy}
+          onClick={() => onDownloadAll(true)}>{t("失敗分だけ再試行")}</button>}
+      </div>}
     </div>
-    {loading && (list ? <p className="materials-refresh-status" role="status">保存済みの一覧を表示しながら更新しています…</p>
-      : <EmptyState icon="spinner" title="CLEから資料を読み込んでいます…" variant="subtle" />)}
-    {error && <p className="materials-error" role="alert">{error}</p>}
-    {list?.materials.map((material) => <div className="material-row" key={material.id}>
-      <div className="material-info"><strong>{material.title}</strong><span>{material.fileName}</span><small>{[material.folderPath.join(" / "), material.addedAt ? `追加 ${fmtTime(material.addedAt)}` : "", formatFileSize(material.size)].filter(Boolean).join(" / ")}</small></div>
-      <button type="button" aria-label={materialDownloadLabel(material)} disabled={busy} onClick={() => onDownload(material)}>{downloadingId === material.id ? "取得中…" : "保存"}</button>
-    </div>)}
-    {!loading && !error && list && !list.materials.length && <EmptyState icon="book-open" title="ダウンロードできる資料はありません" variant="subtle" />}
-    {!!list?.materials.length && <div className="materials-batch-actions"><button type="button" aria-label={`${list.materials.length}件の資料をすべてダウンロード`} disabled={loading || busy} onClick={onDownloadAll}>{batchProgress ? `一括取得中 ${batchProgress}` : "すべてダウンロード"}</button></div>}
+    {loading && !preview && (list ? <p className="materials-refresh-status" role="status">{t("保存済みの一覧を表示しながら更新しています…")}</p>
+      : <EmptyState icon="spinner" title={t("CLEから資料を読み込んでいます…")} variant="subtle" />)}
+    {error && <p className="materials-error" role="alert">{diagnostic(error, "操作を完了できませんでした。もう一度お試しください。")}</p>}
+    {!!list?.materials.length && !visible.length && <p role="status">{t("該当する資料はありません")}</p>}
+    {visible.map((material) => {
+      const version = materialVersion(list!, material);
+      const age = now - Date.parse(material.addedAt);
+      const failureMessage = feedback?.errors.get(material.id);
+      const failed = typeof failureMessage === "string";
+      const pending = active?.id === material.id;
+      const name = msg.file(materialDisplayName(material));
+      return <div className="material-row" key={material.id}>
+        <input type="checkbox" aria-label={t("選択") + " " + material.fileName} checked={selection.has(version)}
+          disabled={busy || loading} onChange={event => {
+            const next = new Set(selection);
+            if (event.target.checked) next.add(version);
+            else next.delete(version);
+            setSelection(next);
+          }} />
+        <div className="material-info"><strong>{hasStarted(material) ? <em>{t("開始済み")}</em>
+          : age >= 0 && age < 7 * 86400000 ? <em>NEW</em> : null}{material.title}</strong><span>{material.fileName}</span><small>{[material.folderPath.join(" / "), Number.isFinite(age) ? msg.added(dates.time.format(new Date(material.addedAt))) : "", formatFileSize(material.size)].filter(Boolean).join(" / ")}</small></div>
+        <button type="button" aria-busy={pending} data-started={started === material.id || undefined}
+          data-busy-label={t("取得中…")} aria-label={failed ? `${t("再試行")} · ${name}` : name}
+          disabled={busy} onClick={() => onDownload(material)}>
+          <span>{pending ? t("取得中…") : failed ? t("再試行") : t("保存")}</span>
+        </button>
+        {started === material.id && <span className="sr-only" role="status">{t("ダウンロード開始")}</span>}
+        {failureMessage !== undefined && <p className="materials-error" ref={feedback?.lastFailure === material.id ? failure : null}
+          role={feedback?.lastFailure === material.id ? "alert" : undefined}>
+          {failureMessage === null ? t("開始状況が不明です。再試行前にダウンロード履歴を確認してください。")
+            : failureMessage ? diagnostic(failureMessage, "操作を完了できませんでした。もう一度お試しください。") : t("失敗")}
+        </p>}
+      </div>;
+    })}
+    {!loading && !error && list && !list.materials.length && <EmptyState icon="book-open" title={t("ダウンロードできる資料はありません")} variant="subtle" />}
   </div>;
 }
 
@@ -3653,37 +3973,45 @@ function collectionReady(state: CollectionState) {
 }
 
 function CollectionFeedback({ states, onRetry, hasContent = false }: { states: CollectionState[]; onRetry: () => void; hasContent?: boolean }) {
+  const { t, msg } = useLocale();
   // The header owns refresh status when cached content is already visible.
   if (hasContent && states.every((state) => state.loaded)) return null;
   const pending = states.filter((state) => !collectionReady(state));
   if (!pending.length) return null;
   const busy = pending.some((state) => state.loading);
   const failed = pending.some((state) => state.issue && !state.loading);
-  const names = pending.map(state => state.name).join("・");
-  const title = names + (busy ? "を確認しています" : failed ? "を確認できていません" : "はまだ取得していません");
+  const names = pending.map(state => state.name);
+  const title = msg.collection(names, busy, failed);
   if (busy && !hasContent) return <EmptyState icon="spinner" variant="subtle" title={title}
-    description="完了すると、この場所に表示します。" />;
+    description={t("完了すると、この場所に表示します。")} />;
   return (
     <div className="collection-feedback" role="status">
       <EmptyState icon="info" variant="subtle" title={title}
         description={hasContent
-          ? busy ? "取得済みの情報を表示しながら更新しています。" : "取得済みの情報を表示しています。最新の状態は確認できていません。"
-          : "情報を取得して、最新の状態を確認してください。"}
-        action={!busy && <button type="button" onClick={onRetry} aria-label={names + (failed ? "を再取得" : "を取得")}>
-          {failed ? "再試行" : "取得する"}
+          ? busy ? t("取得済みの情報を表示しながら更新しています。") : t("取得済みの情報を表示しています。最新の状態は確認できていません。")
+          : t("情報を取得して、最新の状態を確認してください。")}
+        action={!busy && <button className="desktop-outline-button" type="button" onClick={onRetry} aria-label={msg.load(names, failed)}>
+          {failed ? t("再試行") : t("取得する")}
         </button>} />
     </div>
   );
 }
 
-function useVisibleClock(seen?: FirstSeen) {
+function useVisibleClock(tasks: CleTask[], seen: FirstSeen) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     let timer: number | undefined;
     const tick = () => {
       const time = Date.now();
       setNow(time);
-      timer = window.setTimeout(tick, 60_000 - time % 60_000);
+      // Wake at the next minute or an earlier task boundary, even for second-level deadlines.
+      let next = time + 60_000 - time % 60_000;
+      for (const task of tasks) {
+        for (const boundary of [taskDeadline(task), task.release?.start, task.release?.end]) {
+          if (boundary != null && boundary > time && boundary < next) next = boundary;
+        }
+      }
+      timer = window.setTimeout(tick, next - time);
     };
     const update = () => {
       window.clearTimeout(timer);
@@ -3696,7 +4024,7 @@ function useVisibleClock(seen?: FirstSeen) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [seen]);
+  }, [tasks, seen]);
   return now;
 }
 
@@ -3704,19 +4032,15 @@ function japanTime(timestamp: number) {
   return new Date(timestamp + 9 * 60 * 60_000).toISOString();
 }
 
-// 大阪大学 2026年度学生便覧「授業時間帯」では3〜6限が通常より30分遅い。
-const regularEnds = ["10:20", "12:00", "14:30", "16:10", "17:50", "19:30"];
-const ends2026 = ["10:20", "12:00", "15:00", "16:40", "18:20", "20:00"];
-
 function periodFinished(period: string, today: string, time: string) {
-  const slot = period.normalize("NFKC").trim().match(/^(?:第)?([1-6])(?:時限|限)?$/);
-  if (!slot) return false;
-  const ends = today >= "2026-04-01" && today < "2027-04-01" ? ends2026 : regularEnds;
-  return time >= ends[Number(slot[1]) - 1];
+  const times = periodTimes(period, today);
+  return !!times && time >= times[1];
 }
 
+const contactScopes = { all: "すべて", course: "授業連絡", personal: "個別連絡" } as const;
+
 const Dashboard = memo(function Dashboard({
-  cleData, data, tasksState, surveyState, scheduleState, futureScheduleState, communicationStates, courses,
+  cleData, data, tasksState, surveyState, scheduleState, futureScheduleState, communicationStates, noticeState, courses,
   onRetry, onShowNotices, onShowTasks, onShowUndated, seen, onOpenNotice, onOpenAnnouncement, onSelectCourse,
   selectedCode, detail,
 }: {
@@ -3726,6 +4050,7 @@ const Dashboard = memo(function Dashboard({
   surveyState: CollectionState;
   scheduleState: CollectionState;
   futureScheduleState: CollectionState;
+  noticeState: CollectionState;
   communicationStates: CollectionState[];
   courses: CourseSummary[];
   onRetry: () => void;
@@ -3739,18 +4064,22 @@ const Dashboard = memo(function Dashboard({
   selectedCode?: string;
   detail: ReactNode;
 }) {
-  const now = useVisibleClock(seen);
+  const { translateLabel, t, msg, dates } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
+  const now = useVisibleClock(cleData.tasks, seen);
   const localTime = japanTime(now);
   const today = localTime.slice(0, 10);
   const time = localTime.slice(11, 16);
-  const [choice, setChoice] = useState<{ today: string; date: string }>();
+  const { state: { choice, contactScope, showCommunications }, navigate, close } = useContext(NavigationContext)!;
   const scheduleTimestamp = Date.parse(data.scheduleUpdatedAt || data.lightUpdatedAt || "");
   const portalDate = Number.isFinite(scheduleTimestamp) ? japanTime(scheduleTimestamp).slice(0, 10) : "";
+  const selectedByUser = choice?.today === today;
+  const manualDate = selectedByUser ? choice.date : "";
   const nextClass = useMemo(() => {
     const dated = /^\d{4}-\d{2}-\d{2}$/;
     let next = "";
     const candidate = (date: string, period: string) =>
-      dated.test(date) && date >= today && (!next || date < next) &&
+      dated.test(date) && date >= today && date > manualDate && (!next || date < next) &&
       (date !== today || !periodFinished(period, today, time));
     for (const item of data.schedule) {
       const date = item.date || portalDate;
@@ -3763,15 +4092,39 @@ const Dashboard = memo(function Dashboard({
       if (type === "補講" && candidate(date, period)) next = date;
     }
     return next;
-  }, [today, time, portalDate, data.schedule, data.changes]);
-  const selectedDate = choice?.today === today ? choice.date : nextClass || today;
+  }, [today, time, manualDate, portalDate, data.schedule, data.changes]);
+  const selectedDate = manualDate || nextClass || today;
+  const weekRef = useSelectionIndicator<HTMLDivElement>(selectedDate, selectedByUser);
   const selected = dateFromKey(selectedDate);
   const weekStart = addDays(selected, -((selected.getDay() + 6) % 7));
   const week = Array.from({ length: 7 }, (_, index) => addDays(weekStart, index));
   const outsideWeek = (key: string) => key < dateKey(weekStart) || key > dateKey(week[6]);
-  const chooseToday = () => setChoice({ today, date: today });
+  const chooseDate = (date: string) => {
+    if (date === selectedDate) return;
+    if (choice?.today !== today) navigate({ choice: { today, date: selectedDate } }, "replace");
+    navigate({ choice: { today, date } });
+  };
   const jumpDate = outsideWeek(today) ? today : nextClass && outsideWeek(nextClass) ? nextClass : "";
-  const schedule = data.schedule.filter((item) => (item.date || portalDate) === selectedDate);
+  const days = useMemo(() => {
+    const start = dateFromKey(selectedDate);
+    const monday = addDays(start, -((start.getDay() + 6) % 7));
+    // Cover the week picker and seven days beyond the selected date.
+    const result = new Map<string, { schedule: ScheduleItem[]; changes: ChangeItem[]; hasClass: boolean }>();
+    for (let i = 0; i < 14; i++) {
+      const key = dateKey(addDays(monday, i));
+      const schedule = data.schedule.filter(item => (item.date || portalDate) === key);
+      const changes = data.changes.filter(item => changeMatchesDate(item, key));
+      const hasClass = schedule.some(item => (!item.kind || item.kind === "course") &&
+        !changes.some(change => change.type === "休講" && matchesScheduleChange(item, change))) ||
+        changes.some(change => change.type === "補講");
+      result.set(key, { schedule, changes, hasClass });
+    }
+    return result;
+  }, [selectedDate, portalDate, data.schedule, data.changes]);
+  const { schedule, changes } = days.get(selectedDate)!;
+  const through = dateKey(addDays(selected, 7));
+  const following = [...days].filter(([key, day]) => key > selectedDate && key <= through &&
+    (day.hasClass || day.changes.length > 0)).slice(0, 3);
   const onlyPortalSchedule = data.schedule.length > 0 && data.schedule.every((item) => !item.date);
   const month = selectedDate.slice(0, 7);
   const currentMonth = today.slice(0, 7);
@@ -3779,109 +4132,165 @@ const Dashboard = memo(function Dashboard({
   const dayState = month > currentMonth ? futureScheduleState : scheduleState;
   const dayKnown = dayState.loaded && !beforeCurrentMonth &&
     (!onlyPortalSchedule || selectedDate === portalDate);
-  const changes = data.changes.filter((item) => changeMatchesDate(item, selectedDate));
   const tentativeChanges = selectedDate === today ? data.changes.filter((item) => item.date === "今週") : [];
-  const [showCommunications, setShowCommunications] = useState(false);
   const communicationsTrigger = useRef<HTMLButtonElement>(null);
   const communicationsHeading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => {
-    if (showCommunications) communicationsHeading.current?.focus();
+  const wasShowingCommunications = useRef(false);
+  useLayoutEffect(() => {
+    if (showCommunications) communicationsHeading.current?.focus({ preventScroll: true });
+    else if (wasShowingCommunications.current) communicationsTrigger.current?.focus({ preventScroll: true });
+    wasShowingCommunications.current = showCommunications;
   }, [showCommunications]);
   const closeCommunications = () => {
-    setShowCommunications(false);
-    requestAnimationFrame(() => communicationsTrigger.current?.focus());
+    close(state => state.showCommunications);
   };
-  const { items, preview: communicationPreview } = useMemo(
-    () => homeCommunicationFeed(data.notices, cleData.announcements || [], cleData.messages),
-    [data.notices, cleData.announcements, cleData.messages],
-  );
+  const { items, preview } = useMemo(() => {
+    const ids = registeredCleIds(cleData.courses, courses.map(course => course.koan));
+    const related = new Set(courses.flatMap(course => course.notices));
+    return homeCommunicationFeed(
+      data.notices,
+      (cleData.announcements ?? []).filter(item => ids.has(item.courseId)),
+      cleData.messages.filter(item => ids.has(item.courseId)),
+      related,
+    );
+  }, [courses, data.notices, cleData.courses, cleData.announcements, cleData.messages]);
+  const personalCount = items.filter(isPersonalContact).length;
+  const ready = communicationStates.every(collectionReady);
+  const counts = {
+    all: items.length || (ready ? 0 : "—"),
+    course: items.length - personalCount || (ready ? 0 : "—"),
+    personal: personalCount || (collectionReady(noticeState) ? 0 : "—"),
+  };
+  const filteredItems = contactScope === "all" ? items
+    : items.filter(item => isPersonalContact(item) === (contactScope === "personal"));
+  const filteredStates = contactScope === "personal" ? [noticeState] : communicationStates;
   const undated = useMemo(() => cleData.tasks.filter(task => taskGroup(task, now) === "undated"), [cleData.tasks, now]);
   const fresh = undated.filter(task => isNewUndated(task, seen, now)).length;
-  const previewTasks = useMemo(() => selectTasks(cleData.tasks.filter((task) =>
-    taskGroup(task, now) !== "done"), { now }).slice(0, 3), [cleData.tasks, now]);
+  const pendingTasks = useMemo(() => homeTasks(cleData.tasks, now, seen), [cleData.tasks, now, seen]);
   const surveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
+  const content = useRef<HTMLDivElement>(null);
+  const contactResults = useRef<HTMLDivElement>(null);
+  useResultReveal(contactResults, contactScope);
+  const [height, setHeight] = useState(0);
+  useLayoutEffect(() => {
+    const pane = content.current!;
+    const measure = () => setHeight(pane.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
+  const { taskCount, contactCount } = previewCounts(height, pendingTasks.length, items.length);
+  const previewTasks = pendingTasks.slice(0, taskCount);
+  // The reserved KOAN or CLE item may come from outside the first three.
+  const communicationPreview = useMemo(() => [
+    ...preview, ...items.filter(item => !preview.includes(item)),
+  ].slice(0, contactCount), [preview, items, contactCount]);
+  const dayHeading = (key: string) => <h2 className="daily-heading">
+    <time dateTime={key}>{dates.scheduleHeading(dateFromKey(key))}</time>
+    {key === today && <small>{t("今日")}</small>}
+  </h2>;
   return (
     <>
-      <aside className="home-schedule" aria-label="日別時間割">
-        {jumpDate && <div className="schedule-week-label">
-          <strong>{selected.getFullYear()}年{selected.getMonth() + 1}月</strong>
-          <button className="text-action" type="button" onClick={jumpDate === today ? chooseToday : () => setChoice(undefined)}>
-            {jumpDate === today ? "今日に戻る" : "次の授業日へ"}
-          </button>
-        </div>}
-        <div className="home-week" role="group" aria-label="表示する日">
+      <aside className="home-schedule" aria-label={t("日別時間割")}>
+        <div className="schedule-week-label">
+          <strong>{dates.month.format(selected)}</strong>
+          {jumpDate && <button className="text-action" type="button" onClick={() => chooseDate(jumpDate)}>
+            {jumpDate === today ? t("今日に戻る") : t("次の授業日へ")}
+          </button>}
+        </div>
+        <div ref={weekRef} className="home-week" role="group" aria-label={t("表示する日")}>
           {week.map((day) => {
             const key = dateKey(day);
             return <button key={key} type="button" aria-pressed={key === selectedDate}
-              aria-label={fullDateFormat.format(day)} onClick={() => setChoice({ today, date: key })}>
-              <span>{weekdays[day.getDay()]}</span><strong>{day.getDate()}</strong>
+              data-class={days.get(key)?.hasClass} aria-label={dates.full.format(day)} onClick={() => chooseDate(key)}>
+              <span>{dates.weekday.format(day)}</span><strong>{day.getDate()}</strong>
             </button>;
           })}
         </div>
-        <div className="daily-schedule">
+        <div className="daily-schedule" data-selected={selectedByUser || undefined} key={selectedDate}>
+          {dayHeading(selectedDate)}
           {beforeCurrentMonth
-            ? !schedule.length && <div role="status"><EmptyState icon="calendar" title="この日の時間割は保存されていません" variant="rail" /></div>
+            ? !schedule.length && <div role="status"><EmptyState icon="calendar" title={t("この日の時間割は保存されていません")} variant="rail" /></div>
             : <CollectionFeedback states={[{ ...dayState, loaded: dayKnown }]} onRetry={onRetry} hasContent={!!schedule.length} />}
-          <DailyClasses schedule={schedule} changes={changes} courses={courses}
+          <DailyClasses date={selectedDate} schedule={schedule} changes={changes} courses={courses}
             selectedCode={selectedCode} onSelectCourse={onSelectCourse} />
           {!schedule.length && !changes.length && collectionReady({ ...dayState, loaded: dayKnown }) &&
-            <EmptyState icon="calendar" title="選択した日の授業はありません" variant="rail"
-              description={nextClass ? undefined : "日付を選ぶと、その日の時間割を確認できます。"}
+            <EmptyState icon="calendar" title={t("選択した日の授業はありません")} variant="rail"
+              description={nextClass ? undefined : t("日付を選ぶと、その日の時間割を確認できます。")}
               action={nextClass && !outsideWeek(nextClass) && <button className="text-action" type="button"
-                onClick={() => setChoice(undefined)}>次の授業日へ（{fullDateFormat.format(dateFromKey(nextClass))}）</button>} />}
+                onClick={() => chooseDate(nextClass)}>{msg.nextClass(dates.full.format(dateFromKey(nextClass)))}</button>} />}
           {!!tentativeChanges.length && <div className="daily-tentative">
-            <h2>今週（日付未確定）</h2>
-            {tentativeChanges.map((item, index) => <p key={index}><strong>{item.type}</strong> {item.course}</p>)}
+            <h2>{t("今週（日付未確定）")}</h2>
+            {tentativeChanges.map((item, index) => <p key={index}><strong>{translateLabel(item.type)}</strong> {courseDisplayName(item.course)}</p>)}
           </div>}
+          {following.map(([key, day]) => <div className="following-day" key={key}>
+            {dayHeading(key)}
+            <DailyClasses date={key} schedule={day.schedule} changes={day.changes} courses={courses}
+              selectedCode={selectedCode} onSelectCourse={onSelectCourse} />
+          </div>)}
         </div>
       </aside>
-      <div className="home-content">
+      <div className="home-content" ref={content}>
         {detail || (showCommunications ? <section className="home-communications-all" aria-labelledby="all-communications-title">
           <div className="pane-heading home-pane-heading">
-            <h2 tabIndex={-1} id="all-communications-title" ref={communicationsHeading}>連絡一覧</h2>
+            <div><h2 tabIndex={-1} id="all-communications-title" ref={communicationsHeading}>{t("連絡一覧")}</h2><span>{t("今期の授業・個別連絡")}</span></div>
             <div className="pane-actions">
-              <button className="text-action" type="button" onClick={onShowNotices}>掲示タブ ›</button>
-              <button className="desktop-outline-button" type="button" onClick={closeCommunications}>閉じる</button>
+              <button className="text-action" type="button" onClick={onShowNotices}>{t("掲示タブ ›")}</button>
+              <button className="desktop-outline-button" type="button" onClick={closeCommunications}>{t("閉じる")}</button>
             </div>
           </div>
-          <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
-          <CommunicationList items={items} snapshotNotices={data.notices}
-            onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
-          {!items.length && communicationStates.every(collectionReady) && <EmptyState icon="mail-open" title="連絡はありません" variant="dashboard" />}
+          <div className="task-status-tabs contact-filters" role="group" aria-label={t("連絡の種類")}>
+            {(Object.keys(contactScopes) as (keyof typeof contactScopes)[]).map(scope =>
+              <button key={scope} type="button" aria-pressed={contactScope === scope}
+                aria-controls="contact-results" data-empty={counts[scope] === 0} onClick={() => {
+                  if (contactScope === scope) return;
+                  navigate({ contactScope: scope });
+                  if (content.current) content.current.scrollTop = 0;
+                }}>
+                {t(contactScopes[scope])}<b>{counts[scope]}</b>
+              </button>)}
+          </div>
+          <div id="contact-results" ref={contactResults}>
+            <CollectionFeedback states={filteredStates} onRetry={onRetry} hasContent={!!filteredItems.length} />
+            <CommunicationList items={filteredItems} snapshotNotices={data.notices}
+              onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
+            {!filteredItems.length && filteredStates.every(collectionReady) && <EmptyState icon="mail-open" title={t("連絡はありません")} variant="dashboard" />}
+          </div>
         </section> : <>
           <section className="next-actions" aria-labelledby="home-tasks-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-tasks-title">課題</h2><span>全科目</span></div>
-              <button className="text-action" type="button" onClick={onShowTasks}>課題一覧 ›</button>
+              <div><h2 id="home-tasks-title">{t("課題")}</h2><span>{t("全科目")}</span></div>
+              <button className="text-action" type="button" onClick={onShowTasks}>{t("課題一覧 ›")}</button>
             </div>
             <CollectionFeedback states={[tasksState]} onRetry={onRetry} hasContent={!!previewTasks.length} />
             {previewTasks.map((task) => <CleTaskRow task={task} now={now} showCourse key={`${task.courseId}:${task.id}`} />)}
             {undated.length > 0 && <button className="row-action undated-link" type="button" onClick={onShowUndated}>
-              期限なし {undated.length}件{fresh > 0 && `（新着${fresh}）`} ›
+              {msg.undated(undated.length, fresh)} ›
             </button>}
             {!previewTasks.length && collectionReady(tasksState) && <EmptyState icon="check-circle" variant="dashboard"
-              title={cleData.tasks.length ? "提出が必要な課題はありません" : "課題はありません"}
-              description={cleData.tasks.length ? "提出済み・採点済みの課題は課題一覧で確認できます" : undefined} />}
+              title={cleData.tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
+              description={cleData.tasks.length ? t("提出済み・採点済みの課題は課題一覧で確認できます") : undefined} />}
           </section>
           <section aria-labelledby="home-communications-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-communications-title">連絡</h2><span>全科目・大学</span></div>
+              <div><h2 id="home-communications-title">{t("連絡")}</h2><span>{t("今期の授業・個別連絡")}</span></div>
               <button className="text-action" type="button" ref={communicationsTrigger}
-                onClick={() => setShowCommunications(true)}>連絡一覧 ›</button>
+                onClick={() => navigate({ showCommunications: true })}>{t("連絡一覧 ›")}</button>
             </div>
             <CollectionFeedback states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
             <CommunicationList items={communicationPreview} snapshotNotices={data.notices}
               onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
-            {!items.length && communicationStates.every(collectionReady) && <EmptyState icon="mail-open" title="連絡はありません" variant="dashboard" />}
+            {!items.length && communicationStates.every(collectionReady) && <EmptyState icon="mail-open" title={t("連絡はありません")} variant="dashboard" />}
           </section>
           {(surveys.length > 0 || !collectionReady(surveyState)) && <section aria-labelledby="home-surveys-title">
-            <div className="pane-heading home-pane-heading"><h2 id="home-surveys-title">アンケート</h2></div>
+            <div className="pane-heading home-pane-heading"><h2 id="home-surveys-title">{t("アンケート")}</h2></div>
             <CollectionFeedback states={[surveyState]} onRetry={onRetry} hasContent={!!surveys.length} />
             {surveys.map((survey, index) => <AuthenticatedLink className="desktop-list-row compact-task-row" href={SURVEYS_URL}
               key={`${survey.title}-${survey.courseName}-${index}`}>
-              <span className="row-subject"><strong>{survey.title}</strong><small>{survey.courseName || "全学"}</small></span>
-              <time dateTime={survey.endAt || undefined}>{fmtDue(survey.endAt)}</time>
-              <DestinationIcon label="アンケート一覧" />
+              <span className="row-subject"><strong>{survey.title}</strong><small>{survey.courseName ? courseDisplayName(survey.courseName) : t("全学")}</small></span>
+              <time dateTime={survey.endAt || undefined}>{survey.endAt ? dates.due.format(new Date(survey.endAt)) : t("期限なし")}</time>
+              <DestinationIcon label={t("アンケート一覧")} />
             </AuthenticatedLink>)}
           </section>}
         </>)}
@@ -3890,49 +4299,52 @@ const Dashboard = memo(function Dashboard({
   );
 });
 
-const weekdays = ["日", "月", "火", "水", "木", "金", "土"];
-const fullDateFormat = new Intl.DateTimeFormat("ja-JP", { month: "long", day: "numeric", weekday: "long" });
-const compactDateFormat = new Intl.DateTimeFormat("ja-JP", { month: "numeric", day: "numeric" });
 const SURVEY_ACTION_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 
 function actionableSurveys(surveys: KoanSurvey[], now: number) {
-  return surveys
-    .filter((survey) => {
-      if (survey.completed || !survey.endAt) return false;
-      if (survey.status && !/受付|回答|実施/.test(survey.status)) return false;
-      const endAt = Date.parse(survey.endAt);
-      return endAt >= now && endAt - now <= SURVEY_ACTION_WINDOW_MS;
-    })
-    .sort((left, right) => Date.parse(left.endAt!) - Date.parse(right.endAt!));
+  const pending = [];
+  for (const survey of surveys) {
+    if (survey.completed || !survey.endAt || (survey.status && !isOpenSurvey(survey.status))) continue;
+    const end = Date.parse(survey.endAt);
+    if (end >= now && end - now <= SURVEY_ACTION_WINDOW_MS) pending.push({ survey, end });
+  }
+  return pending.sort((a, b) => a.end - b.end).map(item => item.survey);
 }
 
-function DailyClasses({ schedule, changes, courses, selectedCode, onSelectCourse }: {
+const DailyClasses = memo(function DailyClasses({ date, schedule, changes, courses, selectedCode, onSelectCourse }: {
+  date: string;
   schedule: ScheduleItem[];
   changes: ChangeItem[];
   courses: CourseSummary[];
   selectedCode?: string;
   onSelectCourse: SelectCourse;
 }) {
+  const courseDisplayName = useContext(CourseNames);
+  const { translateLabel, t, msg } = useLocale();
   const findCourses = useMemo(() => createCourseTitleMatcher(courses, (course) => course.koan.title), [courses]);
-  const ordered = [...schedule].sort((a, b) => Number(periodNumber(a.period) || 0) - Number(periodNumber(b.period) || 0));
-  const entries = ordered.map((item) => ({
-    title: item.title,
-    period: item.period,
-    room: item.room,
-    changes: changes.filter((change) => matchesScheduleChange(item, change)).map((change) => change.type),
-    tag: item.kind === "holiday" ? "休日" : "予定",
-    course: !item.kind || item.kind === "course" ? findCourses(item.title)[0] : undefined,
-  }));
-  for (const change of changes.filter((item) => !schedule.some((entry) => matchesScheduleChange(entry, item)))) {
-    entries.push({ title: change.course, period: change.period, room: "", changes: [change.type], tag: "",
-      course: findCourses(change.course)[0] });
-  }
-  return entries.map(({ title, period, room, changes, tag, course }, index) => {
+  const entries = useMemo(() => {
+    const entries = schedule.map((item) => ({
+      title: !item.kind || item.kind === "course" ? courseDisplayName(item.title) : item.title,
+      period: item.period,
+      room: item.room,
+      hours: !item.kind || item.kind === "course" ? periodTimes(item.period, date) : undefined,
+      changes: changes.filter((change) => matchesScheduleChange(item, change)).map((change) => change.type),
+      tag: item.kind === "holiday" ? t("休日") : t("予定"),
+      course: !item.kind || item.kind === "course" ? findCourses(item.title)[0] : undefined,
+    }));
+    for (const change of changes.filter((item) => !schedule.some((entry) => matchesScheduleChange(entry, item)))) {
+      entries.push({ title: courseDisplayName(change.course), period: change.period, room: "", changes: [change.type], tag: "",
+        hours: periodTimes(change.period, date), course: findCourses(change.course)[0] });
+    }
+    entries.sort((a, b) => Number(periodNumber(a.period) || 0) - Number(periodNumber(b.period) || 0));
+    return entries;
+  }, [schedule, changes, courseDisplayName, date, t, findCourses]);
+  return entries.map(({ title, period, room, hours, changes, tag, course }, index) => {
     const label = periodNumber(period);
     const content = <>
-      <strong className="daily-period">{label ? `${label}限` : period || tag}</strong>
+      <strong className="daily-period">{label ? msg.period(label) : period || tag}</strong>
       <span className="row-subject"><strong>{title}</strong>
-        {(room || changes.length > 0) && <small>{room}{changes.map((change, i) => <em key={i}>{change}</em>)}</small>}
+        {(hours || room || changes.length > 0) && <small>{hours && <span className="daily-hours">{hours.join(" – ")}</span>}{room}{changes.map((change, i) => <em key={i}>{translateLabel(change)}</em>)}</small>}
       </span>
       {course && <span className="daily-chevron" aria-hidden="true">›</span>}
     </>;
@@ -3940,16 +4352,18 @@ function DailyClasses({ schedule, changes, courses, selectedCode, onSelectCourse
       aria-pressed={selectedCode === course.code} onClick={(event) => onSelectCourse(course.code, event.currentTarget)}>{content}</button>
       : <div className="daily-row" key={index}>{content}</div>;
   });
-}
+});
 
 function CleTaskRow({ task, now, showCourse = false }: { task: CleTask; now: number; showCourse?: boolean }) {
+  const { t } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
   return <AuthenticatedLink className="desktop-list-row compact-task-row" href={cleTaskUrl(task)}>
     <span className="row-subject"><strong>{task.title}</strong><small>
       {showCourse && <>{courseDisplayName(task.courseName)} <span aria-hidden="true"> · </span></>}
-      <TaskStatus task={task} />
+      <TaskStatus task={task} now={now} />
     </small></span>
     <TaskDue task={task} now={now} />
-    <DestinationIcon label="CLEの科目別の成績・課題" />
+    <DestinationIcon label={t("CLEの科目別の成績・課題")} />
   </AuthenticatedLink>;
 }
 
@@ -3965,6 +4379,7 @@ function SearchField({ label, query, onChange }: {
   query: string;
   onChange: (value: string) => void;
 }) {
+  const { t } = useLocale();
   const search = useRef<HTMLInputElement>(null);
   const clear = () => {
     onChange("");
@@ -3982,147 +4397,149 @@ function SearchField({ label, query, onChange }: {
           clear();
         }
       }} />
-    {query && <button type="button" aria-label="検索語を消去" onClick={clear}>×</button>}
+    {query && <button type="button" aria-label={t("検索語を消去")} onClick={clear}>×</button>}
   </div>;
 }
 
-const taskOrders: ReadonlyArray<readonly [TaskOrder, string]> = [
-  ["priority", "優先順"], ["earliest", "締切の早い順"], ["latest", "締切の遅い順"],
-];
 const taskLabels = {
   all: "すべて（未提出）", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", done: "提出済み・採点済み",
-};
-const defaultTaskOptions = { query: "", order: "priority" as TaskOrder, filter: "all" as TaskFilter };
+} as const;
+const defaultTaskOptions = { query: "", status: "all" as TaskStatusFilter, courseId: null as string | null };
 
-function shortDeadline(time: number, now: number) {
+function shortDeadline(time: number, now: number, today: string) {
   if (!Number.isFinite(time)) return "";
   const date = new Date(time);
-  return dateKey(date) === dateKey(new Date(now)) ? "今日" : `${date.getMonth() + 1}/${date.getDate()}`;
+  return dateKey(date) === dateKey(new Date(now)) ? today : `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-function TasksPage({ tasks, state, onRetry, filters, seen, courses, onSelectCourse }: {
+const TasksPage = memo(function TasksPage({ tasks, state, onRetry, seen, courses, onSelectCourse }: {
   tasks: CleTask[]; state: CollectionState; onRetry: () => void;
-  filters: { current: typeof defaultTaskOptions };
   seen: FirstSeen; courses: CourseSummary[]; onSelectCourse: SelectCourse;
 }) {
-  const [options, setOptions] = useState(filters.current);
-  const now = useVisibleClock(seen);
-  const { query, order, filter } = options;
-  const filtered = searchTerms(query).length > 0 || filter !== "all";
+  const { t, msg } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
+  const { state: { tasks: options }, navigate } = useContext(NavigationContext)!;
+  const now = useVisibleClock(tasks, seen);
+  const { status, courseId } = options;
+  const [query, setQuery] = useState(options.query);
+  useLayoutEffect(() => setQuery(options.query), [options]);
   const deferredQuery = useDeferredValue(query);
-  const { summary, courses: items, course, selected, results, sections } = useMemo(() =>
-    taskList(tasks, { query: deferredQuery, order, filter, now, seen }, courseDisplayName),
-    [tasks, deferredQuery, order, filter, now, seen]);
-  const courseId = course && typeof filter === "object" ? filter.courseId : undefined;
-  const detail = courseId && (courses.find(item => item.cleCourse?.courseId === courseId)
+  const filtered = searchTerms(deferredQuery).length > 0 || status !== "all" || courseId !== null;
+  const { allSummary, summary, courses: items, course, results, sections } = useMemo(() =>
+    taskList(tasks, { query: deferredQuery, status, courseId, now, seen }, courseDisplayName),
+    [tasks, deferredQuery, status, courseId, now, seen, courseDisplayName]);
+  const taskSections = useMemo(() => sections.map(({ group, rows }) => <section className="task-section" key={group ?? "flat"}>
+    {group && <h3>{t(taskLabels[group])} {rows.length}</h3>}
+    {rows.map(task => <AuthenticatedLink key={taskKey(task)} className="task-row"
+      data-group={taskGroup(task, now)} href={cleTaskUrl(task)}>
+      <span className="row-subject">
+        <strong>{isNewUndated(task, seen, now) && <span className="fresh" aria-label={t("新着")}>● </span>}{task.title}</strong>
+        {!course && <small>{courseDisplayName(task.courseName)}</small>}
+      </span>
+      <TaskStatus task={task} now={now} />
+      <TaskDue task={task} now={now} />
+      <DestinationIcon label={t("CLEの科目別の成績・課題")} />
+    </AuthenticatedLink>)}
+  </section>),
+    [sections, t, now, seen, course, courseDisplayName]);
+  const detail = course && (courses.find(item => item.cleCourse?.courseId === courseId)
     ?? courses.find(item => item.tasks.some(task => task.courseId === courseId)));
-  const columns = course ? 3 : 4;
   const known = collectionReady(state) || tasks.length > 0;
   const noMatches = !results.length && filtered && (state.loaded || tasks.length > 0);
-  const onOptionsChange = (next: typeof defaultTaskOptions) => {
-    filters.current = next;
-    setOptions(next);
-  };
+  const countFor = (item: typeof summary, filter = status) =>
+    filter === "all" ? item.count : item.groups[filter].length;
+  // The default task view excludes completed work. Keep a done-only search reachable.
+  const resetStatus = allSummary.count ? "all" : "done";
+  const resetCount = countFor(allSummary, resetStatus);
   const scroller = useRef<HTMLDivElement>(null);
-  const toolbar = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  useResultReveal(scroller, courseId, status);
+  const onOptionsChange = (next: typeof defaultTaskOptions) => {
+    const changed = next.status !== status || next.courseId !== courseId;
+    if (!changed && next.query === query) return;
+    setQuery(next.query);
+    navigate({ tasks: next }, changed ? "push" : "replace", changed ? 0 : 180);
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [query, order, filter]);
-  const reset = () => {
-    onOptionsChange(defaultTaskOptions);
-    if (scroller.current) scroller.current.scrollTop = 0;
-    toolbar.current?.querySelector("input")?.focus();
   };
   return (
-    <section className="all-tasks" aria-label="全科目の課題">
-      <div className="desktop-toolbar" ref={toolbar}>
-        <SearchField label="課題名・科目名で検索" query={query}
-          onChange={(value) => onOptionsChange({ ...options, query: value })} />
-        <div className="toolbar-actions">
-          <label className="toolbar-select">並べ替え
-            <select aria-label="並べ替え" value={order}
-              onChange={(event) => onOptionsChange({ ...options, order: event.target.value as TaskOrder })}>
-              {taskOrders.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </label>
-          {(collectionReady(state) || results.length > 0) && <output aria-live="polite">{results.length} 件</output>}
-          <button type="button" className="text-action" onClick={reset}>条件をリセット</button>
-        </div>
-      </div>
+    <section className="all-tasks" aria-label={t("全科目の課題")}>
       <div className="group-panes">
         <div className="group-list task-sidebar">
-          <section aria-labelledby="task-status-title">
-            <h2 id="task-status-title">状況</h2>
-            {(Object.keys(taskLabels) as (keyof typeof taskLabels)[]).map(key => {
-              const count = key === "all" ? summary.count : summary.groups[key].length;
-              const hint = key === "upcoming" ? shortDeadline(summary.next, now)
-                : key === "overdue" ? shortDeadline(summary.recent, now)
-                : key === "undated" && summary.fresh ? `● 新着${summary.fresh}` : "";
-              return <button key={key} type="button" className="row-action task-option"
-                aria-pressed={!course && selected === key} aria-controls="task-detail" data-empty={!count}
-                onClick={() => onOptionsChange({ ...options, filter: key })}>
-                <strong>{taskLabels[key]}</strong>
-                <small className={key === "undated" ? "fresh" : ""}>{hint}</small>
-                <b>{known ? count : "—"}</b>
+          <h2 id="task-course-title">{t("授業")}</h2>
+          <button type="button" className="row-action task-option" aria-pressed={!courseId} aria-controls="task-detail"
+            onClick={() => onOptionsChange({ ...options, query, courseId: null })}>
+            <strong>{t("すべての授業")}</strong><b>{known ? countFor(allSummary) : "—"}</b>
+          </button>
+          <section className="task-courses" aria-labelledby="task-course-title">
+            {items.map(item => {
+              const count = countFor(item);
+              const fresh = (status === "all" || status === "undated") && item.fresh > 0;
+              const hint = status === "all" || status === "upcoming"
+                ? shortDeadline(item.next, now, t("今日")) ||
+                  (count && item.groups.overdue.length === count ? t("超過") : "")
+                : "";
+              return <button key={item.courseId} type="button" className="row-action task-option"
+                aria-pressed={courseId === item.courseId} aria-controls="task-detail" data-empty={!count}
+                onClick={() => onOptionsChange({ ...options, query, courseId: item.courseId })}>
+                <span className="row-subject"><strong>{item.name}</strong>
+                  {(hint || fresh) && <small>
+                    {fresh && <span className="fresh" aria-label={t("新着あり")}>● </span>}{hint}
+                  </small>}
+                </span>
+                <b>{count}</b>
               </button>;
             })}
           </section>
-          <h2 id="task-course-title">授業</h2>
-          <section className="task-courses" aria-labelledby="task-course-title">
-            {items.map(item => <button key={item.courseId} type="button" className="row-action task-option"
-              aria-pressed={courseId === item.courseId} aria-controls="task-detail" data-empty={!item.count}
-              onClick={() => onOptionsChange({ ...options, filter: { courseId: item.courseId } })}>
-              <span className="row-subject"><strong>{item.name}</strong>
-                <small>{item.fresh > 0 && <em aria-label="新着あり">● </em>}
-                  {shortDeadline(item.next, now) || (item.groups.overdue.length ? "超過" : "なし")}</small>
-              </span>
-              <b>{item.count}</b><span aria-hidden="true">›</span>
-            </button>)}
-          </section>
         </div>
         <div className="task-detail" id="task-detail">
-          <div className="pane-heading grade-detail-heading">
-            <div><h2>{course?.name ?? taskLabels[selected]}</h2><span>{!known ? "—件" : course ? `未提出 ${course.count}件${course.groups.done.length ? `・提出済み ${course.groups.done.length}件` : ""}` : `${results.length}件`}</span></div>
-            {detail && <button type="button" className="text-action"
-              onClick={event => onSelectCourse(detail.code, event.currentTarget)}>授業詳細を開く ›</button>}
+          <div className="pane-heading">
+            <div>
+              <h2>{course?.name ?? t("すべての授業")}</h2>
+              <span aria-live="polite">{!known ? t("—件") : course
+                ? msg.pending(summary.count, summary.groups.done.length)
+                : msg.count(results.length)}</span>
+            </div>
+            <div className="task-heading-actions">
+              {detail && <button type="button" className="text-action"
+                onClick={event => onSelectCourse(detail.code, event.currentTarget)}>{t("授業詳細を開く ›")}</button>}
+              <SearchField label={t("課題名・科目名で検索")} query={query}
+                onChange={(value) => onOptionsChange({ ...options, query: value })} />
+            </div>
           </div>
-          <div className="task-table-scroll" ref={scroller} tabIndex={0} aria-label="課題一覧の表示領域">
-            <table className="desktop-task-table">
-              <caption className="sr-only">課題一覧</caption>
-              <colgroup><col />{!course && <col className="task-course-col" />}<col className="task-due-col" />
-                <col className="task-state-col" /></colgroup>
-              <thead><tr><th scope="col">課題名</th>{!course && <th scope="col">科目</th>}<th scope="col">締切</th>
-                <th scope="col">提出状況</th></tr></thead>
-              {(!collectionReady(state) && !(state.loaded && results.length > 0)) && <tbody><tr><td colSpan={columns}>
-                <CollectionFeedback states={[state]} onRetry={onRetry} hasContent={!!results.length} />
-              </td></tr></tbody>}
-              {sections.map(({ group, rows }) => <tbody key={group ?? "flat"}>
-                {group && <tr><th scope="rowgroup" colSpan={columns}>{taskLabels[group]} {rows.length}</th></tr>}
-                {rows.map((task) => {
-                  const href = cleTaskUrl(task);
-                  return <tr key={taskKey(task)} className={taskGroup(task, now) === "overdue" ? "overdue" : ""}>
-                    <th scope="row"><AuthenticatedLink className="task-title-link" href={href}>
-                      {isNewUndated(task, seen, now) && <span className="fresh" aria-label="新着">● </span>}{task.title}<DestinationIcon label="CLEの科目別の成績・課題" />
-                    </AuthenticatedLink></th>
-                    {!course && <td>{courseDisplayName(task.courseName)}</td>}
-                    <td><TaskDue task={task} now={now} /></td>
-                    <td><TaskStatus task={task} /></td>
-                  </tr>;
-                })}
-              </tbody>)}
-            </table>
+          <div className="task-status-tabs" role="group" aria-label={t("状況")}>
+            {(Object.keys(taskLabels) as TaskStatusFilter[]).map(key => {
+              const count = countFor(summary, key);
+              return <button key={key} type="button" aria-pressed={status === key} aria-controls="task-detail"
+                data-empty={!count} onClick={() => onOptionsChange({ ...options, query, status: key })}>
+                {t(taskLabels[key])}<b>{known ? count : "—"}</b>
+                {key === "undated" && summary.fresh > 0 && <span className="fresh">● {t("新着")}{summary.fresh}</span>}
+              </button>;
+            })}
+          </div>
+          <div className="task-list-scroll" ref={scroller} tabIndex={0} role="region" aria-label={t("課題一覧の表示領域")}>
+            {!collectionReady(state) && !(state.loaded && results.length > 0) &&
+              <CollectionFeedback states={[state]} onRetry={onRetry} hasContent={!!results.length} />}
+            {taskSections}
             {!results.length && (noMatches || collectionReady(state)) && <EmptyState
               icon={noMatches ? "search" : "check-circle"} headingLevel={2}
-              title={noMatches ? "条件に一致する課題はありません" : tasks.length ? "提出が必要な課題はありません" : "課題はありません"}
-              description={noMatches && !collectionReady(state) ? "取得済みの課題を検索しました。" : undefined}
-              action={noMatches && <button className="desktop-outline-button" type="button" onClick={reset}>条件をリセット</button>}
+              title={noMatches ? t("条件に一致する課題はありません") : tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
+              description={noMatches && !collectionReady(state) ? t("取得済みの課題を検索しました。") : undefined}
+              action={noMatches ? resetCount > 0 && (
+                <button className="desktop-outline-button" type="button" onClick={() => {
+                  onOptionsChange({ query, courseId: null, status: resetStatus });
+                  scroller.current?.focus();
+                }}>{t("絞り込みを解除")}{resetStatus === "done" && ` · ${t(taskLabels.done)}`} ({msg.count(resetCount)})</button>
+              ) : tasks.length > 0 && <button className="desktop-outline-button" type="button"
+                    onClick={() => {
+                      onOptionsChange({ ...options, query, status: "done" });
+                      scroller.current?.focus();
+                    }}>{t("提出済み・採点済みを表示")}</button>}
             />}
           </div>
         </div>
       </div>
     </section>
   );
-}
+});
 
 function isImportantNotice(notice: Notice) {
   return isUniversityImportant(notice);
@@ -4133,11 +4550,15 @@ const gradeTabs = [
   { id: "categories", label: "科目区分" }, { id: "gpa", label: "学期 GPA" }, { id: "history", label: "履修成績" },
 ] as const;
 
-const Grades = memo(function Grades({ data, loading, status }: { data: GradeData | null; loading: boolean; status: string }) {
-  const [tab, setTab] = useState<typeof gradeTabs[number]["id"]>("categories");
-  const [selectedGroup, setSelectedGroup] = useState("");
+const Grades = memo(function Grades({ data, loading, error, onRetry }: { onRetry: () => void; data: GradeData | null; loading: boolean; error: boolean }) {
+  const { t, msg } = useLocale();
+  const { state: { gradeTab: tab, selectedGroup }, navigate } = useContext(NavigationContext)!;
+  const history = tab === "history" ? data?.history : undefined;
+  const courseDisplayName = useMemo(() => buildCourseNames(history?.map(item => item.course) ?? []), [history]);
+  const setTab = (gradeTab: NavigationState["gradeTab"]) => navigate({ gradeTab });
   const detailPane = useRef<HTMLDivElement>(null);
-  const termGpas = data?.termGpas;
+  useResultReveal(detailPane, selectedGroup);
+  const termGpas = tab === "gpa" ? data?.termGpas : undefined;
   const { gpaRows, gpaPoints, hasAmbiguousZero } = useMemo(() => {
     const rows = sortTermGpaRows(termGpas ?? []);
     return {
@@ -4146,13 +4567,12 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
       hasAmbiguousZero: rows.some(({ gpa }) => /^0+(?:\.0+)?$/.test(gpa.normalize("NFKC").trim())),
     };
   }, [termGpas]);
-  const error = Boolean(status && !loading && !status.includes("更新しました") &&
-    !status.includes("キャッシュ表示中") && !isPartialStatus(status));
   if (!data) return (
     <EmptyState
       icon={loading ? "spinner" : error ? "info" : "graduation-cap"}
-      title={loading ? "成績を取得しています" : error ? "成績を読み込めませんでした" : "成績はまだ取得していません"}
-      description={loading ? undefined : error ? "ヘッダーの同期の詳細を確認してください。" : "右上の更新ボタンからKOANの履修成績を読み込めます。"}
+      title={loading ? t("成績を取得しています") : error ? t("成績を読み込めませんでした") : t("成績はまだ取得していません")}
+      description={error ? t("ヘッダーの同期の詳細を確認してください。") : undefined}
+      action={<FetchAction onClick={onRetry} label={error ? undefined : t("成績を取得")} />}
       headingLevel={2}
       variant="normal"
     />
@@ -4161,27 +4581,28 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
   const group = data.groups.find((item) => item.name === selectedGroup) || data.groups[0];
   return (
     <div className="desktop-grades">
-      <section className="grade-metrics" aria-label="成績概要">
-        <div><span>修得単位数</span><strong>{data.creditsTotal ?? "不明"}</strong></div>
-        <div><span>通算 GPA</span><strong>{data.cumulativeGpa || "不明"}</strong></div>
-        <div><span>修得科目</span><strong>{data.courses.length}</strong></div>
-        <div><span>履修履歴</span><strong>{data.history.length}</strong></div>
+      <section className="grade-metrics" aria-label={t("成績概要")}>
+        <div><span>{t("修得単位数")}</span><strong>{data.creditsTotal ?? t("不明")}</strong></div>
+        <div><span>{t("通算 GPA")}</span><strong>{data.cumulativeGpa || t("不明")}</strong></div>
+        <div><span>{t("修得科目")}</span><strong>{data.courses.length}</strong></div>
+        <div><span>{t("履修履歴")}</span><strong>{data.history.length}</strong></div>
       </section>
-      <PaneTabs prefix="grades" tabs={gradeTabs} selected={tab} onSelect={setTab} label="成績の表示" />
-      <div role="tabpanel" id="grades-panel-categories" aria-labelledby="grades-tab-categories"
-        tabIndex={0} hidden={tab !== "categories"} className="grade-categories group-panes">
+      <PaneTabs prefix="grades" tabs={gradeTabs} selected={tab} onSelect={setTab} label={t("成績の表示")} />
+      {tab === "categories" && <div role="tabpanel" id="grades-panel-categories" aria-labelledby="grades-tab-categories"
+        tabIndex={0} className="grade-categories group-panes">
         <section className="grade-group-list group-list" aria-labelledby="grade-group-title">
-          <h2 id="grade-group-title">科目小区分</h2>
-          {!data.groups.length && <EmptyState icon="graduation-cap" title="表示できる科目区分はありません" variant="subtle" />}
+          <h2 id="grade-group-title">{t("科目小区分")}</h2>
+          {!data.groups.length && <EmptyState icon="graduation-cap" title={t("表示できる科目区分はありません")} variant="subtle" />}
           {data.groups.map((item) => (
             <button className="row-action grade-group-button" key={item.name}
               aria-pressed={item === group} aria-controls="grade-group-detail" type="button"
               onClick={() => {
-                setSelectedGroup(item.name);
+                if (item === group) return;
+                navigate({ selectedGroup: item.name });
                 if (detailPane.current) detailPane.current.scrollTop = 0;
               }}>
-              <span className="row-subject"><strong>{item.name}</strong><small>{item.courses.length}科目</small></span>
-              <span className="grade-group-credits"><b>{item.credits}</b> 単位</span>
+              <span className="row-subject"><strong>{item.name}</strong><small>{msg.courses(item.courses.length)}</small></span>
+              <span className="grade-group-credits"><b>{item.credits}</b> {t("単位")}</span>
               <span aria-hidden="true">›</span>
             </button>
           ))}
@@ -4189,53 +4610,57 @@ const Grades = memo(function Grades({ data, loading, status }: { data: GradeData
         <div className="grade-group-detail" id="grade-group-detail" ref={detailPane}>
           {group && <>
             <div className="pane-heading grade-detail-heading">
-              <h2>{group.name}</h2><span>修得 {group.courses.length}科目</span>
+              <h2>{group.name}</h2><span>{msg.passed(group.courses.length)}</span>
             </div>
-            {group.courses.length ? <GradeTable courses={group.courses} /> : <EmptyState icon="graduation-cap" title="所属科目はありません" variant="subtle" />}
+            {group.courses.length ? <GradeTable courses={group.courses} /> : <EmptyState icon="graduation-cap" title={t("所属科目はありません")} variant="subtle" />}
           </>}
         </div>
-      </div>
-      <div role="tabpanel" id="grades-panel-gpa" aria-labelledby="grades-tab-gpa" tabIndex={0}
-        hidden={tab !== "gpa"} className="grades-secondary-panel">
+      </div>}
+      {tab === "gpa" && <div role="tabpanel" id="grades-panel-gpa" aria-labelledby="grades-tab-gpa" tabIndex={0}
+        className="grades-secondary-panel">
         {gpaRows.length ? <div className="grade-gpa-grid">
-              <div className="section grade-section compact-section">
-                <div className="section-heading"><h2>学期 GPA</h2></div>
-                <table className="record-table">
-                  <caption className="sr-only">学期ごとの GPA</caption>
-                  <thead><tr><th scope="col">年度</th><th scope="col">学期</th><th scope="col">GPA</th></tr></thead>
+              <div className="grade-gpa-list">
+                <div className="pane-heading grade-detail-heading"><h2>{t("学期 GPA")}</h2></div>
+                <table className="desktop-grade-table grade-gpa-table">
+                  <caption className="sr-only">{t("学期ごとの GPA")}</caption>
+                  <thead><tr><th scope="col">{t("年度")}</th><th scope="col">{t("学期")}</th><th scope="col">GPA</th></tr></thead>
                   <tbody>
                     {gpaRows.map((item) => (
                       <tr key={item.key}>
-                        <td>{item.year}</td><td>{item.term}</td><td>{item.gpa.trim() || "未取得"}</td>
+                        <td>{item.year}</td><td>{msg.term(item.term)}</td><td>{item.gpa.trim() || t("未取得")}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
               <GpaTrend points={gpaPoints} hasAmbiguousZero={hasAmbiguousZero} />
-        </div> : <EmptyState icon="graduation-cap" title="学期 GPA はありません" variant="subtle" />}
-      </div>
-      <div role="tabpanel" id="grades-panel-history" aria-labelledby="grades-tab-history" tabIndex={0}
-        hidden={tab !== "history"} className="grades-secondary-panel">
-            {!data.history.length ? <EmptyState icon="graduation-cap" title="履修成績はありません" variant="subtle" /> : <div className="table-scroll">
-              <table className="record-table">
-                <caption className="sr-only">履修成績</caption>
-                <thead><tr><th scope="col">科目名</th><th scope="col">教員</th><th scope="col">年度</th><th scope="col">評語</th><th scope="col">合否</th></tr></thead>
+        </div> : <EmptyState icon="graduation-cap" title={t("学期 GPA はありません")} variant="subtle" />}
+      </div>}
+      {tab === "history" && <div role="tabpanel" id="grades-panel-history" aria-labelledby="grades-tab-history" tabIndex={0}
+        className="grades-secondary-panel">
+            {!data.history.length ? <EmptyState icon="graduation-cap" title={t("履修成績はありません")} variant="subtle" /> : <>
+              <div className="pane-heading grade-detail-heading">
+                <h2>{t("履修成績")}</h2><span>{msg.count(data.history.length)}</span>
+              </div>
+              <table className="desktop-grade-table grade-history-table">
+                <caption className="sr-only">{t("履修成績")}</caption>
+                <thead><tr><th scope="col">{t("科目名")}</th><th scope="col">{t("教員")}</th><th scope="col">{t("年度")}</th><th scope="col">{t("評語")}</th><th scope="col">{t("合否")}</th></tr></thead>
                 <tbody>
                   {data.history.map((item, index) => (
                     <tr key={`${item.code}-${index}`}>
-                      <td>{item.course}</td><td>{item.teacher}</td><td>{item.year}</td><td>{item.grade}</td><td>{item.pass}</td>
+                      <td>{courseDisplayName(item.course)}</td><td>{item.teacher}</td><td>{item.year}</td><td>{item.grade}</td><td>{item.pass}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </div>}
-      </div>
+            </>}
+      </div>}
     </div>
   );
 });
 
 const GpaTrend = memo(function GpaTrend({ points, hasAmbiguousZero }: { points: GpaTrendPoint[]; hasAmbiguousZero: boolean }) {
+  const { t, msg } = useLocale();
   const hasPoints = points.some((point) => point.value !== null);
 
   const width = Math.max(540, points.length * 86 + 84);
@@ -4248,10 +4673,10 @@ const GpaTrend = memo(function GpaTrend({ points, hasAmbiguousZero }: { points: 
   const y = (value: number) => margin.top + plotHeight - (plotHeight * value) / 4;
 
   return <section className="gpa-trend" aria-labelledby="gpa-trend-title">
-    <h2 id="gpa-trend-title">学期 GPA の推移</h2>
-    {hasAmbiguousZero && <p className="gpa-trend-note">0.00 は未算出と区別できないため、表にのみ表示します。</p>}
+    <div className="pane-heading grade-detail-heading"><h2 id="gpa-trend-title">{t("学期 GPA の推移")}</h2></div>
+    {hasAmbiguousZero && <p className="gpa-trend-note">{t("0.00 は未算出と区別できないため、表にのみ表示します。")}</p>}
     {hasPoints ? <div className="gpa-chart" tabIndex={0}>
-      <svg aria-label="学期ごとの公式 GPA の推移。各学期の値は表でも確認できます。" role="img"
+      <svg aria-label={t("学期ごとの公式 GPA の推移。各学期の値は表でも確認できます。")} role="img"
         viewBox={`0 0 ${width} ${height}`} style={{ minWidth: points.length > 5 ? width : 430 }}>
         {[0, 1, 2, 3, 4].map((tick) => (
           <g className="gpa-grid-line" key={tick}>
@@ -4265,42 +4690,47 @@ const GpaTrend = memo(function GpaTrend({ points, hasAmbiguousZero }: { points: 
             {point.value !== null && <>
               {previous && previous.value !== null && previous.semester + 1 === point.semester && <line className="gpa-term-line"
                 x1={x(index - 1)} y1={y(previous.value)} x2={x(index)} y2={y(point.value)} />}
-              <circle cx={x(index)} cy={y(point.value)} r="4"><title>{point.year} {point.term} {point.gpa}</title></circle>
+              <circle cx={x(index)} cy={y(point.value)} r="4"><title>{point.year} {msg.term(point.term)} {point.gpa}</title></circle>
               <text className="gpa-value" x={x(index)} y={y(point.value) - 12}>{point.gpa}</text>
             </>}
             <text className="gpa-label" x={x(index)} y={height - 30}>
               <tspan x={x(index)} dy="0">{point.year}</tspan>
-              <tspan x={x(index)} dy="15">{point.term}</tspan>
+              <tspan x={x(index)} dy="15">{msg.term(point.term)}</tspan>
             </text>
           </g>;
         })}
       </svg>
-    </div> : <EmptyState icon="graduation-cap" title="推移を表示できる値はありません。" variant="subtle" />}
+    </div> : <EmptyState icon="graduation-cap" title={t("推移を表示できる値はありません。")} variant="subtle" />}
   </section>;
 });
 
 const GradeTable = memo(function GradeTable({ courses }: { courses: GradeData["courses"] }) {
-  const categories = new Map<string, GradeData["courses"]>();
-  for (const course of courses) {
-    const category = course.majorCategory || "詳細区分未取得";
-    const entries = categories.get(category) || [];
-    entries.push(course);
-    categories.set(category, entries);
-  }
+  const { t, msg } = useLocale();
+  const courseDisplayName = useMemo(() => buildCourseNames(courses.map(item => item.course)), [courses]);
+  const categories = useMemo(() => {
+    const categories = new Map<string, GradeData["courses"]>();
+    for (const course of courses) {
+      const category = course.majorCategory || t("詳細区分未取得");
+      const entries = categories.get(category) || [];
+      entries.push(course);
+      categories.set(category, entries);
+    }
+    return categories;
+  }, [courses, t]);
   return <table className="desktop-grade-table">
-    <caption className="sr-only">科目小区分の成績一覧</caption>
+    <caption className="sr-only">{t("科目小区分の成績一覧")}</caption>
     <colgroup><col /><col className="grade-term-col" /><col className="grade-units-col" /><col className="grade-grade-col" /></colgroup>
-    <thead><tr><th scope="col">科目詳細区分・科目名</th><th scope="col">年度・学期</th>
-      <th scope="col">修得単位</th><th scope="col">評語</th></tr></thead>
+    <thead><tr><th scope="col">{t("科目詳細区分・科目名")}</th><th scope="col">{t("年度・学期")}</th>
+      <th scope="col">{t("修得単位")}</th><th scope="col">{t("評語")}</th></tr></thead>
     {[...categories].map(([name, entries]) => (
       <tbody key={name}>
         <tr className="grade-subcategory">
-          <th scope="rowgroup" colSpan={2}>{name} <small>{entries.length}科目</small></th>
-          <td><small>小計</small> <b>{entries.reduce((sum, course) => sum + course.credits, 0)}</b></td><td />
+          <th scope="rowgroup" colSpan={2}>{name} <small>{msg.courses(entries.length)}</small></th>
+          <td><small>{t("小計")}</small> <b>{entries.reduce((sum, course) => sum + course.credits, 0)}</b></td><td />
         </tr>
         {entries.map((course, index) => (
           <tr key={`${course.course}-${course.year}-${index}`}>
-            <th scope="row">{course.course}</th><td>{course.year} {course.term}</td>
+            <th scope="row">{courseDisplayName(course.course)}</th><td>{course.year} {msg.term(course.term)}</td>
             <td>{course.credits}</td><td>{course.grade || course.pass}</td>
           </tr>
         ))}
@@ -4327,51 +4757,37 @@ function dateFromKey(value: string) {
   return new Date(year, month - 1, day);
 }
 
-function periodNumber(value: string) {
-  return value.match(/\d+/)?.[0] || "";
-}
-
-function changeMatchesDate(change: ChangeItem, date: string) {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(change.date)) {
-    return change.date === date;
-  }
-  const match = change.date.match(/(\d{1,2})[\/月](\d{1,2})/);
-  if (!match) return false;
-  const [, month, day] = date.split("-");
-  return Number(month) === Number(match[1]) && Number(day) === Number(match[2]);
-}
-
-function matchesScheduleChange(schedule: ScheduleItem, change: ChangeItem) {
-  const sameDate = !schedule.date || changeMatchesDate(change, schedule.date);
-  const period = periodNumber(schedule.period);
-  const samePeriod = period && periodNumber(change.period) === period;
-  const sameCourse = change.course && (change.course.includes(schedule.title) || schedule.title.includes(change.course));
-  return sameDate && samePeriod && sameCourse;
-}
-
 const CommunicationList = memo(function CommunicationList({ items, snapshotNotices, onOpenNotice, onOpenAnnouncement }: {
   items: CommunicationItem[];
   snapshotNotices: Notice[];
   onOpenNotice: (notice: Notice) => void;
   onOpenAnnouncement: (ann: CleAnnouncement) => void;
 }) {
+  const { t, msg, dates } = useLocale();
+  const courseDisplayName = useContext(CourseNames);
   const noticeUrls = useMemo(() => getKnownNoticeUrls(
     items.flatMap((item) => item.kind === "notice" ? [item.notice] : []),
     snapshotNotices,
   ), [items, snapshotNotices]);
+  if (!items.length) return null;
   return <div className="desktop-communications">{items.map((item) => {
     if (item.kind === "notice") {
       const notice = item.notice;
       const important = isImportantNotice(notice);
+      const personal = isPersonalContact(item);
+      const source = notice.department || notice.author;
+      const label = item.unmatchedCourse ? t("その他の授業連絡") : personal ? t("個別連絡") : source || t("授業連絡");
       const url = noticeUrls.get(noticeKey(notice));
       return <NoticeButton key={item.key} notice={notice} snapshotNotices={snapshotNotices} onOpen={onOpenNotice}
         className="desktop-list-row communication-item row-action">
         <span className="row-subject"><strong>{notice.title}</strong>
-          <small>{important && <em title="大学の重要指定">重要</em>}{notice.department || notice.author || notice.genre}
-            {notice.unread && <span className="notice-flag">未読</span>}
+          <small>{important && <em title={t("大学の重要指定")}>{t("重要")}</em>}{label}
+            {item.unmatchedCourse && notice.course && ` · ${notice.course}`}
+            {personal && source && ` · ${source}`}
+            {notice.unread && <span className="notice-flag">{t("未読")}</span>}
           </small>
         </span>
-        <span className="communication-date">{item.timestamp > 0 && compactDateFormat.format(item.timestamp)}</span>
+        <span className="communication-date">{item.timestamp > 0 && dates.compact.format(item.timestamp)}</span>
         <NoticeDestination url={url} />
       </NoticeButton>;
     }
@@ -4379,32 +4795,39 @@ const CommunicationList = memo(function CommunicationList({ items, snapshotNotic
       const ann = item.announcement;
       return <button className="desktop-list-row communication-item row-action" key={item.key} type="button" onClick={() => onOpenAnnouncement(ann)}>
         <span className="row-subject"><strong>{ann.title}</strong><small>{courseDisplayName(ann.courseName)}</small></span>
-        <time className="communication-date" dateTime={ann.created}>{activityDateLabel(ann.created)}</time>
-        <DestinationIcon label="保存済みの本文を読む" external={false} />
+        <time className="communication-date" dateTime={ann.created}>{activityDateLabel(ann.created, Date.now(), dates)}</time>
+        <DestinationIcon label={t("保存済みの本文を読む")} external={false} />
       </button>;
     }
     const message = item.message;
     return <AuthenticatedLink className="desktop-list-row communication-item" key={item.key} href={cleMessageUrl(message.courseId)}>
       <span className="row-subject"><strong>{courseDisplayName(message.courseName)}</strong>
-        <small><em>未読メッセージ {message.unreadCount}件</em></small></span>
+        <small><em>{msg.unread(message.unreadCount)}</em></small></span>
       <span />
-      <DestinationIcon label="CLEメッセージ" />
+      <DestinationIcon label={t("CLEメッセージ")} />
     </AuthenticatedLink>;
   })}</div>;
 });
 
 function NoticeDestination({ url }: { url?: string }) {
-  return <><DestinationIcon label={url ? "KOANの個別掲示" : "KOANで掲示を検索"} /><NewTabNotice /></>;
+  const { t } = useLocale();
+  return <><DestinationIcon label={url ? t("KOANの個別掲示") : t("KOANで掲示を検索")} /><NewTabNotice /></>;
 }
 
-function NoticeButton({ notice, snapshotNotices, onOpen, onAvailabilityChange, className, children }: {
+function prepareBoardConnection() {
+  prepareAcademicConnection(BOARD_URL);
+}
+
+function NoticeButton({ index, notice, snapshotNotices, onOpen, onAvailabilityChange, className, children }: {
+  index?: number;
   notice: Notice;
   snapshotNotices: Notice[];
   onOpen: (notice: Notice) => void;
   className: string;
   children: ReactNode;
-  onAvailabilityChange?: () => void;
+  onAvailabilityChange?: (finished: boolean) => void;
 }) {
+  const { t } = useLocale();
   const [error, setError] = useState("");
   const [opening, setOpening] = useState(false);
   const pending = useRef(false);
@@ -4416,7 +4839,7 @@ function NoticeButton({ notice, snapshotNotices, onOpen, onAvailabilityChange, c
     // Keep browser activation for the popup while the requested notice is looked up.
     const tab = window.open(direct || "about:blank", "_blank");
     if (!tab) {
-      setError("新しいタブを開けませんでした。ブラウザのポップアップ設定を確認してください。");
+      setError(t("新しいタブを開けませんでした。ブラウザのポップアップ設定を確認してください。"));
       return;
     }
     tab.opener = null;
@@ -4428,12 +4851,14 @@ function NoticeButton({ notice, snapshotNotices, onOpen, onAvailabilityChange, c
     pending.current = true;
     setOpening(true);
     try {
-      tab.document.title = "掲示を開いています";
-      tab.document.body.textContent = "掲示のリンクを確認しています…";
-      await ensureKoanLogin();
-      if (tab.closed) return;
-      const resolving = resolveNoticeUrl(notice, snapshotNotices);
-      onAvailabilityChange?.();
+      showTabTransition(tab, t("掲示を開いています"), t("掲示のリンクを確認しています…"),
+        t("リンクが見つからない場合は、KOANの掲示一覧を開きます。"));
+      const resolving = resolveNoticeUrl(notice, snapshotNotices, async () => {
+        if (tab.closed) return false;
+        await ensureKoanLogin({ includePortalHtml: false });
+        return !tab.closed;
+      });
+      onAvailabilityChange?.(false);
       const resolved = await resolving;
       if (tab.closed) return;
       tab.location.replace(resolved || BOARD_URL);
@@ -4441,22 +4866,31 @@ function NoticeButton({ notice, snapshotNotices, onOpen, onAvailabilityChange, c
     } catch {
       if (!tab.closed) {
         tab.location.replace(BOARD_URL);
-        setError("個別掲示を確認できなかったため、掲示一覧を開きました。");
+        setError(t("個別掲示を確認できなかったため、掲示一覧を開きました。"));
       }
     } finally {
       pending.current = false;
       setOpening(false);
-      onAvailabilityChange?.();
+      onAvailabilityChange?.(true);
     }
   };
   return <>
-    <button className={className} type="button" aria-disabled={opening || undefined} onClick={open}>{children}</button>
-    {opening && <span className="sr-only" role="status">掲示のリンクを確認しています</span>}
+    <button onPointerEnter={prepareBoardConnection} onFocus={prepareBoardConnection} data-notice-index={index} className={className} type="button" aria-disabled={opening || undefined} onClick={open}>{children}</button>
+    {opening && <span className="sr-only" role="status">{t("掲示のリンクを確認しています")}</span>}
     {error && <p className="inline-error" role="alert">{error}</p>}
   </>;
 }
 
-type ReferenceFilters = { query: string; genre: string; scope: string };
+const noticeScopes = {
+  all: "すべて",
+  important: "重要",
+  attention: "要確認",
+  unread: "未読",
+  benefits: "特典・謝礼",
+} as const;
+type NoticeScope = keyof typeof noticeScopes;
+const scopeKeys = Object.keys(noticeScopes) as NoticeScope[];
+type ReferenceFilters = { query: string; genre: string; scope: NoticeScope };
 
 type ReferenceNotice = {
   notice: Notice;
@@ -4468,31 +4902,40 @@ type ReferenceNotice = {
 
 const ReferenceDesk = memo(function ReferenceDesk({
   allNotices,
-  filters,
   loading,
   error,
   partial,
   loaded,
   onOpen,
   onAvailabilityChange,
+  onRetry,
 }: {
   allNotices: Notice[];
-  filters: { current: ReferenceFilters };
   loading: boolean;
   error: string;
   partial: boolean;
   loaded: boolean;
   onOpen: (notice: Notice) => void;
   onAvailabilityChange: () => void;
+  onRetry: () => void;
 }) {
-  const [query, setQuery] = useState(filters.current.query);
-  const [genre, setGenre] = useState(filters.current.genre);
-  const [scope, setScope] = useState(filters.current.scope);
+  const { t, msg } = useLocale();
+  const { state: { reference: options }, navigate } = useContext(NavigationContext)!;
+  const { genre, scope } = options;
+  const [query, setQuery] = useState(options.query);
+  useLayoutEffect(() => setQuery(options.query), [options]);
   const deferredQuery = useDeferredValue(query);
-  const onQueryChange = (value: string) => { filters.current.query = value; setQuery(value); };
-  const onGenreChange = (value: string) => { filters.current.genre = value; setGenre(value); };
-  const onScopeChange = (value: string) => { filters.current.scope = value; setScope(value); };
-  const rankedNotices = useMemo(() => allNotices.map((notice) => ({
+  const scrollPane = useRef<HTMLElement>(null);
+  useResultReveal(scrollPane, genre, scope);
+  const update = (change: Partial<ReferenceFilters>) => {
+    const next = { ...options, query, ...change };
+    const changed = next.genre !== genre || next.scope !== scope;
+    if (!changed && next.query === query) return;
+    setQuery(next.query);
+    navigate({ reference: next }, changed ? "push" : "replace", changed ? 0 : 180);
+    if (scrollPane.current) scrollPane.current.scrollTop = 0;
+  };
+  const rankedNotices = useMemo(() => allNotices.filter(notice => noticeCategory(notice.genre) === "board").map((notice) => ({
     notice,
     key: noticeKey(notice),
     score: attentionScore(notice),
@@ -4500,138 +4943,172 @@ const ReferenceDesk = memo(function ReferenceDesk({
     benefit: noticeBenefit(notice),
     search: searchTerms([notice.title, notice.department, notice.author].join(" ")).join(" "),
   })).sort((a, b) => Number(b.important) - Number(a.important) || b.score - a.score), [allNotices]);
-  const notices = useMemo(() => {
+  const { notices, total, genreCounts, scopeCounts, matchesQuery } = useMemo(() => {
     const terms = searchTerms(deferredQuery);
-    return rankedNotices.filter(({ notice, score, important, benefit, search }) => {
-      if (genre && notice.genre !== genre) return false;
-      if (scope === "unread" && !notice.unread) return false;
-      if (scope === "important" && !important) return false;
-      if (scope === "attention" && score < 120) return false;
-      if (scope === "benefits" && !benefit) return false;
-      return terms.every((term) => search.includes(term));
-    });
+    const genreCounts = new Map(GENRES.filter(name => noticeCategory(name) === "board").map(name => [name, 0]));
+    let total = 0;
+    let matchesQuery = 0;
+    const scopeCounts = { all: 0, important: 0, attention: 0, unread: 0, benefits: 0 };
+    const notices: ReferenceNotice[] = [];
+    for (const item of rankedNotices) {
+      const category = item.notice.genre;
+      if (category && !genreCounts.has(category)) genreCounts.set(category, 0);
+      if (!terms.every(term => item.search.includes(term))) continue;
+      matchesQuery++;
+      const matches = {
+        all: true,
+        important: item.important,
+        attention: item.score >= 120,
+        unread: item.notice.unread,
+        benefits: Boolean(item.benefit),
+      };
+      // Each pane counts the other pane's selection, so alternatives remain visible.
+      if (matches[scope]) {
+        total++;
+        if (category) genreCounts.set(category, genreCounts.get(category)! + 1);
+      }
+      if (genre && genre !== category) continue;
+      for (const key of scopeKeys) if (matches[key]) scopeCounts[key]++;
+      if (matches[scope]) notices.push(item);
+    }
+    return { notices, total, genreCounts, scopeCounts, matchesQuery };
   }, [rankedNotices, deferredQuery, genre, scope]);
-  const filterMenu = useRef<HTMLDetailsElement>(null);
-  const scrollPane = useRef<HTMLElement>(null);
-  const toolbar = useRef<HTMLDivElement>(null);
-  const filterCount = Number(scope !== "all") + Number(Boolean(genre));
-  useEffect(() => {
-    if (scrollPane.current) scrollPane.current.scrollTop = 0;
-  }, [scope, genre, query]);
-  const clearFilters = () => {
-    onGenreChange("");
-    onScopeChange("all");
-  };
-  const reset = () => {
-    clearFilters();
-    onQueryChange("");
-    toolbar.current?.querySelector("input")?.focus();
-  };
+  const known = loaded || allNotices.length > 0;
+  const genreLabel = (name: string) => name ? (isBoardGenre(name) ? t(name) : name).normalize("NFKC") : t("全ジャンル");
+  const genreButton = (name: string, count: number) => (
+    <button key={name} type="button" className="row-action task-option" aria-pressed={genre === name}
+      aria-controls="notice-detail" data-empty={!count} onClick={() => update({ genre: name })}>
+      <strong>{genreLabel(name)}</strong><b>{known ? count : "—"}</b>
+    </button>
+  );
   return (
     <div className="reference-page">
-      <div className="desktop-toolbar" ref={toolbar}>
-        <SearchField label="掲示を検索" query={query} onChange={onQueryChange} />
-        <div className="toolbar-actions">
-          <details className="notice-filter" ref={filterMenu}
-            onBlur={(event) => {
-              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape" || !event.currentTarget.open) return;
-              event.preventDefault();
-              event.currentTarget.open = false;
-              event.currentTarget.querySelector("summary")?.focus();
-            }}>
-            <summary className={filterCount ? "has-filter" : undefined}>
-              絞り込み{filterCount > 0 && <span> {filterCount}件適用中</span>}
-            </summary>
-            <div className="notice-filter-panel">
-              <label className="toolbar-select">状態
-                <select aria-label="状態" value={scope} onChange={(event) => onScopeChange(event.target.value)}>
-                  <option value="all">すべて</option>
-                  <option value="important">重要</option>
-                  <option value="attention">要確認</option>
-                  <option value="unread">未読</option>
-                  <option value="benefits">特典・謝礼</option>
-                </select>
-              </label>
-              <label className="toolbar-select">ジャンル
-                <select aria-label="ジャンル" value={genre} onChange={(event) => onGenreChange(event.target.value)}>
-                  <option value="">全ジャンル</option>
-                  {GENRES.map((item) => <option key={item}>{item}</option>)}
-                </select>
-              </label>
-              <button className="desktop-outline-button" type="button" onClick={() => {
-                if (filterMenu.current) {
-                  filterMenu.current.open = false;
-                  filterMenu.current.querySelector("summary")?.focus();
-                }
-              }}>閉じる</button>
+      <div className="group-panes">
+        <section className="group-list task-sidebar" aria-labelledby="notice-genre-title">
+          <h2 id="notice-genre-title">{t("ジャンル")}</h2>
+          {genreButton("", total)}
+          <div className="notice-genres">
+            {Array.from(genreCounts, ([name, count]) => genreButton(name, count))}
+          </div>
+        </section>
+        <div className="task-detail" id="notice-detail">
+          <div className="pane-heading">
+            <div>
+              <h2>{genreLabel(genre)}</h2>
+              <span aria-live="polite">{known ? msg.count(notices.length) : t("—件")}</span>
             </div>
-          </details>
-          {filterCount > 0 && <button className="text-action" type="button" onClick={() => {
-            clearFilters();
-            filterMenu.current?.querySelector("summary")?.focus();
-          }}>絞り込みを解除</button>}
+            <div className="task-heading-actions">
+              <SearchField label={t("掲示を検索")} query={query} onChange={query => update({ query })} />
+            </div>
+          </div>
+          <div className="task-status-tabs" role="group" aria-label={t("状態")}>
+            {scopeKeys.map(key => (
+              <button key={key} type="button" aria-pressed={scope === key} aria-controls="notice-results"
+                data-empty={!scopeCounts[key]} onClick={() => update({ scope: key })}>
+                {t(noticeScopes[key])}<b>{known ? scopeCounts[key] : "—"}</b>
+              </button>
+            ))}
+          </div>
+          <section id="notice-results" className="notice-list-section" tabIndex={-1} aria-label={t("掲示一覧")} ref={scrollPane}>
+            <NoticeList
+              resetFilters={!notices.length && matchesQuery > 0 && (scope !== "all" || genre) ? (
+                <button type="button" className="desktop-outline-button" onClick={() => {
+                  update({ scope: "all", genre: "" });
+                  scrollPane.current?.focus();
+                }}>{t("絞り込みを解除")} ({msg.count(matchesQuery)})</button>
+              ) : null}
+              onRetry={onRetry}
+              allNotices={allNotices}
+              error={error}
+              partial={partial}
+              filtered={scope !== "all" || Boolean(genre) || searchTerms(deferredQuery).length > 0}
+              showGenre={!genre}
+              loaded={loaded}
+              loading={loading}
+              showReasons={scope === "attention"}
+              showBenefits={scope === "benefits"}
+              notices={notices}
+              onOpen={onOpen}
+              onAvailabilityChange={onAvailabilityChange}
+            />
+          </section>
         </div>
       </div>
-
-      <section className="notice-list-section" aria-label="掲示一覧" ref={scrollPane}>
-        <NoticeList
-          allNotices={allNotices}
-          error={error}
-          partial={partial}
-          filtered={filterCount > 0 || searchTerms(query).length > 0}
-          onReset={reset}
-          loaded={loaded}
-          loading={loading}
-          showReasons={scope === "attention"}
-          showBenefits={scope === "benefits"}
-          notices={notices}
-          onOpen={onOpen}
-          onAvailabilityChange={onAvailabilityChange}
-        />
-      </section>
     </div>
   );
 });
 
-function NoticeList({
+const NoticeList = memo(function NoticeList({
+  resetFilters,
   showBenefits,
   showReasons,
   allNotices,
   error,
   partial,
   filtered,
-  onReset,
+  showGenre,
   loaded,
   loading,
   notices,
   onOpen,
   onAvailabilityChange,
+  onRetry,
 }: {
+  resetFilters: ReactNode;
   showReasons: boolean;
   showBenefits: boolean;
   allNotices: Notice[];
   error: string;
   partial: boolean;
   filtered: boolean;
-  onReset: () => void;
+  showGenre: boolean;
   loaded: boolean;
   loading: boolean;
   notices: ReferenceNotice[];
   onOpen: (notice: Notice) => void;
   onAvailabilityChange: () => void;
+  onRetry: () => void;
 }) {
-  const urls = useMemo(() => getKnownNoticeUrls(notices.map(({ notice }) => notice), allNotices), [notices, allNotices]);
+  const { t, msg } = useLocale();
+  const { list, indices, offsets, bottom, enabled } = useNoticeWindow(notices);
+  const [urlVersion, setUrlVersion] = useState(0);
+  const urls = useMemo(() => getKnownNoticeUrls(allNotices), [allNotices, urlVersion]);
+  const refreshUrls = useCallback((finished: boolean) => {
+    if (finished) setUrlVersion(version => version + 1);
+    onAvailabilityChange();
+  }, [onAvailabilityChange]);
+
+  const rows = useMemo(() => indices.flatMap((index, position) => {
+    const { notice, key, score, important, benefit } = notices[index];
+    const url = urls.get(key);
+    const previousEnd = position ? indices[position - 1] + 1 : 0;
+    const gap = offsets[index] - offsets[previousEnd];
+    return [
+      gap > 0 && <div key={`gap-${index}`} aria-hidden="true" style={{ height: gap }} />,
+      <NoticeButton index={index} key={key} notice={notice} snapshotNotices={allNotices} onOpen={onOpen}
+        className="desktop-notice-row row-action" onAvailabilityChange={refreshUrls}>
+        <span className="row-subject">
+          <strong>{important && <em title={t("大学の重要指定")}>{t("重要")}</em>}{notice.title}</strong>
+          <small>{[notice.department, notice.author].filter(Boolean).join(" / ") || t("発信元未取得")}
+            {notice.unread && <span className="notice-flag">{t("未読")}</span>}
+            {notice.isNew && <span className="notice-flag">{t("新着")}</span>}
+          </small>
+          {showReasons && score >= 120 && <p className="notice-candidate-reason">{t("候補の理由：")}{noticeAttentionReason(notice, { t, msg })}</p>}
+          {showBenefits && benefit && <span className="notice-benefit-reason">{benefit.label}</span>}
+        </span>
+        {showGenre && <span className="notice-genre">{(isBoardGenre(notice.genre) ? t(notice.genre) : notice.genre).normalize("NFKC")}</span>}
+        <span className="notice-period">{notice.period || t("期間未取得")} <NoticeDestination url={url} /></span>
+      </NoticeButton>,
+    ];
+  }), [indices, notices, urls, offsets, allNotices, onOpen, refreshUrls, t, msg, showReasons, showBenefits, showGenre]);
 
   const noMatches = !notices.length && filtered && (loaded || allNotices.length > 0);
   const state = loading && !notices.length
     ? (
       <EmptyState
         icon="spinner"
-        title="掲示を取得しています"
-        description="画面を切り替えても取得は続きます。"
+        title={t("掲示を取得しています")}
+        description={t("画面を切り替えても取得は続きます。")}
         headingLevel={2}
         variant="normal"
       />
@@ -4640,8 +5117,9 @@ function NoticeList({
       ? (
         <EmptyState
           icon="info"
-          title="掲示を読み込めませんでした"
-          description="ヘッダーの同期の詳細を確認してください。"
+          title={t("掲示を読み込めませんでした")}
+          action={<FetchAction onClick={onRetry} />}
+          description={t("ヘッダーの同期の詳細を確認してください。")}
           headingLevel={2}
           variant="normal"
         />
@@ -4650,8 +5128,9 @@ function NoticeList({
         ? (
           <EmptyState
             icon="info"
-            title="掲示を一部取得できませんでした"
-            description="ヘッダーの同期の詳細を確認してください。"
+            title={t("掲示を一部取得できませんでした")}
+            action={<FetchAction onClick={onRetry} />}
+            description={t("ヘッダーの同期の詳細を確認してください。")}
             headingLevel={2}
             variant="normal"
           />
@@ -4660,8 +5139,8 @@ function NoticeList({
         ? (
           <EmptyState
             icon="inbox"
-            title="まだ取得していません"
-            description="右上の更新ボタンからKOANの掲示を読み込めます。"
+            title={t("掲示はまだ取得していません")}
+            action={<FetchAction onClick={onRetry} label={t("掲示を取得")} />}
             headingLevel={2}
             variant="normal"
           />
@@ -4670,7 +5149,7 @@ function NoticeList({
           ? (
             <EmptyState
               icon="inbox"
-              title="掲示はありません"
+              title={t("掲示はありません")}
               headingLevel={2}
               variant="normal"
             />
@@ -4678,41 +5157,26 @@ function NoticeList({
           : null;
   if (noMatches) return <>
     {(loading || error || partial) && <p className="pane-message" role="status">
-      {loading ? "掲示を取得しています" : error ? "掲示を読み込めませんでした" : "掲示を一部取得できませんでした"}
+      {loading ? t("掲示を取得しています") : error ? t("掲示を読み込めませんでした") : t("掲示を一部取得できませんでした")}
     </p>}
-    <EmptyState icon="search" title="条件に一致する掲示はありません"
+    <EmptyState icon="search" title={t("条件に一致する掲示はありません")} action={resetFilters}
       description={loading || error || partial
-        ? "取得済みの掲示を検索しました。"
-        : "検索キーワードや絞り込み条件を変更してください。"}
-      headingLevel={2} action={<button className="desktop-outline-button" type="button" onClick={onReset}>
-        条件をリセット
-      </button>} />
+        ? t("取得済みの掲示を検索しました。")
+        : t("検索キーワードや絞り込み条件を変更してください。")}
+      headingLevel={2} />
   </>;
   if (state) return state;
   return (
-    <div className="desktop-notice-list">
+    <div ref={list} className="desktop-notice-list"
+      style={{ "--notice-row-min-height": `${noticeRowMinHeight}px` } as CSSProperties}
+      data-windowed={enabled || undefined} data-single-genre={!showGenre}>
       <div className="desktop-notice-columns" aria-hidden="true">
-        <span>件名・発信元</span><span>ジャンル</span><span>掲載期間</span>
+        <span>{t("件名・発信元")}</span>{showGenre && <span className="notice-genre">{t("ジャンル")}</span>}<span>{t("掲載期間")}</span>
       </div>
-      {notices.map(({ notice, key, score, important, benefit }) => {
-        const url = urls.get(key);
-        return <NoticeButton key={key} notice={notice} snapshotNotices={allNotices} onOpen={onOpen}
-          className="desktop-notice-row row-action" onAvailabilityChange={onAvailabilityChange}>
-          <span className="row-subject">
-            <strong>{important && <em title="大学の重要指定">重要</em>}{notice.title}</strong>
-            <small>{[notice.department, notice.author].filter(Boolean).join(" / ") || "発信元未取得"}
-              {notice.unread && <span className="notice-flag">未読</span>}
-              {notice.isNew && <span className="notice-flag">新着</span>}
-            </small>
-            {showReasons && score >= 120 && <p className="notice-candidate-reason">候補の理由：{noticeAttentionReason(notice)}</p>}
-            {showBenefits && benefit && <span className="notice-benefit-reason">{benefit.label}</span>}
-          </span>
-          <span className="notice-genre">{notice.genre}</span>
-          <span className="notice-period">{notice.period || "期間未取得"} <NoticeDestination url={url} /></span>
-        </NoticeButton>;
-      })}
+      {rows}
+      {enabled && <div aria-hidden="true" style={{ height: bottom }} />}
     </div>
   );
-}
+});
 
 export default App;

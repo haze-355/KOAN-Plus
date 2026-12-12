@@ -14,6 +14,7 @@ export default defineConfig({
   ],
   use: {
     baseURL,
+    locale: "ja-JP",
     colorScheme: "light",
     screenshot: "only-on-failure",
     timezoneId: "Asia/Tokyo",

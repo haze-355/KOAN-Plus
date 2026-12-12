@@ -84,6 +84,76 @@ function harness({ downloads = {}, globals = {}, executeScript = vi.fn() } = {})
 
 afterEach(() => vi.useRealTimers());
 
+describe("worker fast paths", () => {
+  it("checks without observing expired or missing waits", async () => {
+    const { context, request } = harness();
+    const state = vm.runInContext("requestState", context);
+    const check = vi.spyOn(state, "check"), observe = vi.spyOn(state, "observe");
+    const message = { type: "request-wait", service: "cle" };
+    await request(message);
+    await request({ ...message, retryAt: Date.now() - 1 });
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(observe).not.toHaveBeenCalled();
+    await request({ ...message, retryAt: Date.now() + 60000 });
+    expect(observe).toHaveBeenCalledOnce();
+    expect(await request(message)).toMatchObject({ ok: false, kind: "limited" });
+  });
+
+  it("allows a fresh open after a failed vault open", async () => {
+    const open = vi.fn(() => {
+      const request = { error: new Error("synthetic open failure") };
+      queueMicrotask(() => request.onerror());
+      return request;
+    });
+    const { context } = harness({ globals: { indexedDB: { open } } });
+    await expect(context.readAuthRecord()).rejects.toThrow("synthetic open failure");
+    await expect(context.readAuthRecord()).rejects.toThrow("synthetic open failure");
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares an opening vault and reopens after close, version change and transaction failure", async () => {
+    const dbs = [];
+    const open = vi.fn(() => {
+      const db = {
+        close: vi.fn(),
+        transaction: vi.fn(() => {
+          const request = { result: "synthetic" };
+          const tx = { objectStore: () => ({ get: () => request, put() {}, delete() {} }) };
+          queueMicrotask(() => { request.onsuccess?.(); tx.oncomplete?.(); });
+          return tx;
+        }),
+      };
+      dbs.push(db);
+      const request = { result: db };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    });
+    const { context } = harness({ globals: { indexedDB: { open } } });
+    expect(await Promise.all([context.readAuthRecord(), context.readAuthRecord()])).toEqual(["synthetic", "synthetic"]);
+    await context.writeAuthRecord({});
+    await context.clearAuthRecord();
+    expect(open).toHaveBeenCalledOnce();
+    expect(dbs[0].close).not.toHaveBeenCalled();
+    dbs[0].onversionchange();
+    expect(dbs[0].close).toHaveBeenCalledOnce();
+    await context.readAuthRecord();
+    dbs[1].onclose();
+    await context.readAuthRecord();
+    dbs[2].transaction.mockImplementationOnce(() => { throw new Error("synthetic invalid handle"); });
+    await expect(context.readAuthRecord()).rejects.toThrow("synthetic invalid handle");
+    await context.readAuthRecord();
+    expect(open).toHaveBeenCalledTimes(4);
+  });
+
+  it("uses the verified CLE tab and rejects off-origin responses", async () => {
+    const executeScript = vi.fn(async () => [{ result: { ok: true, status: 200, text: "{}", url: "https://example.org/" } }]);
+    const { request, chrome } = harness({ executeScript });
+    chrome.tabs.get.mockResolvedValue({ id: 9, url: cleUrl, status: "complete" });
+    expect(await request({ type: "cle-fetch", tabId: 9, request: { url: cleUrl } })).toMatchObject({ ok: false });
+    expect(executeScript.mock.calls[0][0]).toMatchObject({ target: { tabId: 9 }, world: "MAIN" });
+  });
+});
+
 describe("auth vault summaries", () => {
   it("never replaces existing credentials when a second onboarding tab saves", async () => {
     const { request, context } = harness();
@@ -97,6 +167,47 @@ describe("auth vault summaries", () => {
     expect(await request(message)).toMatchObject({ ok: true, configured: true });
     expect(await request(message)).toMatchObject({ ok: false });
     expect(context.writeAuthRecord).toHaveBeenCalledOnce();
+  });
+
+  it("checks transfer ownership again under the write lock and never replaces a saved key", async () => {
+    const { context, request } = harness();
+    let stored;
+    context.readAuthRecord = async () => stored;
+    context.writeAuthRecord = async record => { stored = record; };
+    const account = "synthetic-id";
+    await request({ type: "auth-save", values: { enabled: true, id: account, password: "fixture" } });
+    await request({ type: "auth-save", values: { enabled: false } });
+    const original = stored;
+    expect(await request({ type: "auth-check-transfer", account })).toEqual({ ok: true, matches: true });
+    const message = { type: "auth-import-transfer", account, secret: "JBSWY3DPEHPK3PXP", consent: true };
+    expect((await request({ ...message, consent: false })).ok).toBe(false);
+    expect((await request({ ...message, account: "other" })).ok).toBe(false);
+    expect(stored).toBe(original);
+    const results = await Promise.all([request(message), request(message)]);
+    expect(results.map(r => r.ok)).toEqual([true, false]);
+    expect(results[0]).toMatchObject({ enabled: false, mfaEnabled: true });
+    expect(JSON.stringify([stored, results])).not.toContain(message.secret);
+    expect((await context.decryptCredentials(stored)).totpSecret).toBe(message.secret);
+    for (const mfaEnabled of [false, true]) {
+      const result = await request({ type: "auth-save", values: { mfaOnly: true, enabled: false, mfaEnabled, mfaConsent: true } });
+      expect(result).toMatchObject({ enabled: false, mfaEnabled });
+    }
+  });
+
+  it("edits a password without exposing the saved ID or re-enabling auto-login", async () => {
+    const { context, request } = harness();
+    let stored;
+    context.readAuthRecord = async () => stored;
+    context.writeAuthRecord = async record => { stored = record; };
+    await request({ type: "auth-save", values: { enabled: true, id: "synthetic", password: "fixture" } });
+    await request({ type: "auth-save", values: { enabled: false } });
+    const edit = await request({ type: "auth-settings", edit: true });
+    expect(JSON.stringify(edit)).not.toContain("synthetic");
+    expect(edit.editGeneration).toMatch(/^[a-f0-9]{64}$/);
+    const values = { editGeneration: edit.editGeneration, enabled: true, id: "", password: "replacement" };
+    expect(await request({ type: "auth-save", values })).toMatchObject({ ok: true, enabled: false });
+    expect(await context.decryptCredentials(stored)).toMatchObject({ id: "synthetic", password: "replacement" });
+    expect((await request({ type: "auth-save", values })).ok).toBe(false);
   });
 
   it("reads settings without decryption after saving and keeps ciphertext out of the response", async () => {
@@ -203,12 +314,13 @@ describe("worker restart and downloads", () => {
     const onChanged = mockEvent();
     const download = vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2);
     const search = vi.fn(async ({ id }) => [{ state: states.get(id) }]);
-    const { stored, restart, request } = harness({ downloads: { onChanged, download, search, setUiOptions: ui } });
+    const { stored, restart, request, session } = harness({ downloads: { onChanged, download, search, setUiOptions: ui } });
     const batch = { ...batchMessage, files: [...batchMessage.files, ...batchMessage.files] };
 
     expect(await request(batch)).toMatchObject({ ok: true, started: 2 });
     expect(ui.mock.calls.map(([options]) => options.enabled)).toEqual([false]);
     expect(stored.cleBatchDownloads.ids).toEqual([1, 2]);
+    expect(session.set.mock.calls.filter(([value]) => value.cleBatchDownloads)).toHaveLength(2);
     expect(search).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(1);
 
@@ -427,6 +539,33 @@ describe("authentication content script load", () => {
     vi.clearAllTimers();
   });
 
+  it.each([
+    ["Synthetic course", null, "x".repeat(2000)],
+    ["Maintenance", "maintenance", "x".repeat(2000)],
+    ["Access denied", "permission", "synthetic"],
+    ["Synthetic error", "maintenance", "システム保守"],
+    ["Synthetic login", "credentials", 'Invalid password<input type="password">'],
+  ])("inspects only suspected CLE error pages (%s)", (title, kind, body) => {
+    const window = { addEventListener() {} };
+    window.top = window;
+    const html = vi.fn(() => `<title>${title}</title><main>${body}</main>`);
+    const sendMessage = vi.fn(async () => ({}));
+    const context = vm.createContext({
+      window, URL, location: new URL(cleUrl), NodeFilter: { SHOW_TEXT: 4 },
+      chrome: { runtime: { sendMessage } }, HTMLElement: class {}, HTMLInputElement: class {},
+      document: {
+        title, body: {}, documentElement: { get outerHTML() { return html(); } },
+        getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+        createTreeWalker: () => ({ nextNode: vi.fn().mockReturnValueOnce({ data: body }) }),
+      },
+    });
+    vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
+    vm.runInContext(contentSource, context);
+    expect(html).toHaveBeenCalledTimes(kind ? 1 : 0);
+    if (kind) expect(sendMessage).toHaveBeenCalledWith({ type: "auth-report-failure", kind });
+    else expect(sendMessage).not.toHaveBeenCalled();
+  });
+
   it("does not scan CLE course text for one-time passwords", () => {
     const readText = vi.fn();
     const window = { addEventListener() {} };
@@ -505,6 +644,17 @@ describe("one-shot credential check", () => {
     return { check, submit, chrome, context, stored, results, executeScript, notify };
   }
 
+  it("classifies permission errors without logging the inspection URL", async () => {
+    const { check, context, executeScript } = setup([]);
+    const warn = vi.fn();
+    context.console = { warn, error: warn, log: warn };
+    executeScript.mockRejectedValueOnce(new Error("Cannot access contents of url https://example.invalid/?token=synthetic"));
+    const result = check();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await result).toBe("permission");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it.each(["portal", "rejected", "cancelled", "mfa"])("verifies detached IdP login forms across all flows (%s)", async end => {
     const { context, executeScript, chrome, results, stored } = setup([]);
     const pages = ["login-detached", end, "portal"];
@@ -581,6 +731,19 @@ describe("one-shot credential check", () => {
     expect(await result).toEqual(expected);
     expect(submit).toHaveBeenCalledTimes(count);
     expect(chrome.tabs.remove).toHaveBeenCalledWith(17);
+  });
+
+  it.each([{ status: "complete" }, { url: idp }])("wakes on target tab updates and removes the listener (%j)", async change => {
+    const { check, chrome } = setup(["portal"]);
+    const result = check();
+    await vi.advanceTimersByTimeAsync(0);
+    chrome.tabs.onUpdated.emit(18, change);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(chrome.tabs.get).not.toHaveBeenCalled();
+    chrome.tabs.onUpdated.emit(17, change);
+    expect(await result).toBe("sso");
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("isolates the check tab with a session marker and reports only one MFA transition", async () => {

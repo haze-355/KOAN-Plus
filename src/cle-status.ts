@@ -2,7 +2,7 @@ import type { CleData, CleTask } from "./cle";
 
 export function cleTaskDisplayStatus(task: CleTask, now = Date.now()): CleTask["status"] {
   if (["提出済み", "採点済み", "状態不明"].includes(task.status)) return task.status;
-  if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() < now)) {
+  if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() <= now)) {
     return "期限切れ";
   }
   return task.status;
@@ -23,7 +23,7 @@ export function cleCacheIssue(data: CleData) {
 
 /** A message pagination failure must not invalidate successfully fetched tasks. */
 export function cleCollectionIssue(data: CleData, collection: "tasks" | "messages", operationIssue = "") {
-  if (operationIssue && !operationIssue.startsWith("一部未取得です:")) return operationIssue;
+  if (operationIssue) return operationIssue;
   const relevant = collection === "tasks" ? /^(課題|CLEカレンダー|コース)/ : /^(メッセージ|連絡事項|コース)/;
   const issues = (data.warnings || []).filter(issue => relevant.test(issue));
   // Preserve unfamiliar failures (for example storage errors) in both views.

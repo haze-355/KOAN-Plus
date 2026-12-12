@@ -1,0 +1,65 @@
+.startup {
+  --ink: #262746;
+  --plus: #bd4d32;
+  --track: #e5e2f5;
+  --sweep: #6a62ba;
+  --caption: #625f79;
+  position: fixed;
+  inset: 0;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  text-align: center;
+  color: var(--ink);
+  background: radial-gradient(ellipse at center, #fff, #f5f3fc);
+  font: 500 15px/1.6 system-ui, sans-serif;
+}
+
+[data-theme="dark"] .startup {
+  --ink: #f1f1f7;
+  --plus: #ffa485;
+  --track: #353553;
+  --sweep: #aaa4ee;
+  --caption: #b6b5ca;
+  background: radial-gradient(ellipse at center, #202038, #101019);
+}
+
+.startup strong { font: bold 32px/1.2 Georgia, serif; }
+.startup b { color: var(--plus); font-style: italic; }
+.startup small { margin-top: 6px; font-size: 13px; color: var(--caption); }
+
+.startup span {
+  display: grid;
+  justify-items: center;
+}
+
+.startup span::before,
+.startup span::after {
+  content: "";
+  grid-area: 1 / 1;
+  height: 4px;
+  border-radius: 4px;
+  margin: 22px auto;
+}
+
+.startup span::before {
+  width: 220px;
+  background: var(--track);
+}
+
+.startup span::after {
+  width: 96px;
+  background: linear-gradient(90deg, transparent, var(--sweep), transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .startup span::after { animation: transition-sweep 950ms ease-in-out infinite alternate; }
+}
+
+@keyframes transition-sweep {
+  from { transform: translateX(-62px); }
+  to { transform: translateX(62px); }
+}

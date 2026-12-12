@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { academicLinkUrl, checkLoginStatus, ensureKoanLogin, isFirefoxDataConsentEnv } from "./auth";
+import { prepareAcademicConnection, academicLinkUrl, checkLoginStatus, ensureCleLogin, ensureKoanLogin, isFirefoxDataConsentEnv } from "./auth";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -35,4 +35,51 @@ it("re-evaluates Firefox consent when the runtime URL changes", () => {
   expect(isFirefoxDataConsentEnv()).toBe(true);
   getURL.mockReturnValue("chrome-extension://synthetic/");
   expect(isFirefoxDataConsentEnv()).toBe(false);
+});
+
+it("shares simultaneous CLE login checks and drops both successes and failures", async () => {
+  const sendMessage = vi.fn().mockResolvedValueOnce({ ok: false, error: "fixture" })
+    .mockResolvedValue({ ok: true, tabId: 7 });
+  vi.stubGlobal("chrome", { runtime: { sendMessage } });
+  const failures = await Promise.allSettled([ensureCleLogin(), ensureCleLogin()]);
+  expect(failures.map(result => result.status)).toEqual(["rejected", "rejected"]);
+  await Promise.all([ensureCleLogin(), ensureCleLogin()]);
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+  expect((await ensureCleLogin()).tabId).toBe(7);
+  expect(sendMessage).toHaveBeenCalledTimes(3);
+});
+
+it("prepares only trusted origins once per hint lifetime without fetching pages", () => {
+  const hints = new Set<{ href?: string }>();
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("location", { protocol: "moz-extension:" });
+  vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("document", {
+    head: {
+      querySelector: (selector: string) => [...hints].find(hint => selector.includes(`href="${hint.href}"`)),
+      append: (hint: HTMLLinkElement) => hints.add(hint),
+    },
+    createElement: () => ({
+      href: "",
+      setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+      remove() { hints.delete(this); },
+    }),
+  });
+  vi.useFakeTimers();
+  try {
+    prepareAcademicConnection("https://example.org/");
+    prepareAcademicConnection("https://www.cle.osaka-u.ac.jp/ultra/messages");
+    prepareAcademicConnection("https://www.cle.osaka-u.ac.jp/ultra/courses");
+    prepareAcademicConnection("https://koan.osaka-u.ac.jp/campusweb/fixture?item=synthetic");
+    expect([...hints]).toMatchObject([
+      { rel: "preconnect", href: "https://www.cle.osaka-u.ac.jp" },
+      { rel: "preconnect", href: "https://koan.osaka-u.ac.jp" },
+    ]);
+    expect(fetch).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(30_000);
+    expect(hints.size).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

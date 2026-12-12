@@ -1,3 +1,4 @@
+import type { useLocale } from "./i18n";
 import type { Notice } from "./koan";
 
 const ATTENTION_KEYWORDS = /重要|要確認|締切|期限|停止|休講|変更|試験/;
@@ -9,16 +10,17 @@ export function isUniversityImportant(notice: Notice) {
 }
 
 /** Explain the existing attention score without implying an official designation. */
-export function noticeAttentionReason(notice: Notice) {
+export function noticeAttentionReason(notice: Notice, locale?: Pick<ReturnType<typeof useLocale>, "t" | "msg">) {
+  const t = locale?.t ?? (key => key);
   const keyword = notice.title.match(ATTENTION_KEYWORDS)?.[0];
   const reasons = [
-    notice.unread ? "未読" : "",
-    notice.isNew ? "新着" : "",
-    isUniversityImportant(notice) ? "大学の重要指定" : "",
-    keyword ? `件名に「${keyword}」を含む` : "",
-    notice.genre === "個別連絡" ? "個別連絡" : "",
+    notice.unread ? t("未読") : "",
+    notice.isNew ? t("新着") : "",
+    isUniversityImportant(notice) ? t("大学の重要指定") : "",
+    keyword ? locale?.msg.keyword(keyword) ?? `件名に「${keyword}」を含む` : "",
+    notice.genre === "個別連絡" ? t("個別連絡") : "",
   ];
-  return reasons.filter(Boolean).join("・");
+  return locale ? locale.msg.slots(reasons.filter(Boolean)) : reasons.filter(Boolean).join("・");
 }
 
 /** Resolve yearless dates near today, including the December/January boundary. */

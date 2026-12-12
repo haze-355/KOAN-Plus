@@ -4,13 +4,17 @@ import {
   loadTaskFirstSeen,
   saveTaskFirstSeen,
   CLE_CACHE_KEY,
+  CLE_OWNER_HASH_KEY,
+  clearCleCache,
+  loadCleOwnerHash,
+  saveCleCache,
   CLE_MATERIALS_CACHE_KEY,
   GRADES_CACHE_KEY,
   KOAN_CACHE_KEY,
   ONBOARDING_KEY,
   THEME_KEY,
   clearAllStoredData,
-  clearCacheStorage,
+  clearCacheStorage, clearCacheGroups, recordMaterialStarts, materialStarts,
   clearStorageDiagnostics,
   exportCacheJson,
   getStorageDiagnostics,
@@ -20,9 +24,9 @@ import {
   loadGradesCache,
   saveCache,
   saveGradesCache,
-  saveOnboardingRecord,
   saveOnboardingRecordResult,
 } from "./storage";
+import { EMPTY_CLE_DATA } from "./cle";
 import { groupCredits } from "./grades";
 import type { GradeData } from "./koan";
 
@@ -62,6 +66,73 @@ afterEach(() => {
 });
 
 describe("safe cache persistence", () => {
+  it("reads only the owner index, falls back to legacy caches and clears both keys", () => {
+    const data = { ...EMPTY_CLE_DATA, ownerHash: "synthetic-a" };
+    const { values } = stubLocalStorage({ [CLE_CACHE_KEY]: JSON.stringify(data) });
+    expect(loadCleOwnerHash()).toBe(data.ownerHash);
+    expect(saveCleCache(data).ok).toBe(true);
+    const read = vi.spyOn(localStorage, "getItem");
+    expect(loadCleOwnerHash()).toBe(data.ownerHash);
+    expect(read.mock.calls).toEqual([[CLE_OWNER_HASH_KEY]]);
+    expect(saveCleCache({ ...data, ownerHash: "synthetic-b" }).ok).toBe(true);
+    expect(loadCleOwnerHash()).toBe("synthetic-b");
+    expect(saveCleCache(EMPTY_CLE_DATA).ok).toBe(true);
+    expect(loadCleOwnerHash()).toBeNull();
+    saveCleCache(data);
+    expect(clearCleCache().ok).toBe(true);
+    expect(values.size).toBe(0);
+    saveCleCache(data);
+    clearCacheStorage();
+    expect(loadCleOwnerHash()).toBeNull();
+  });
+
+  it("never exposes a stale owner if the index exceeds quota", () => {
+    stubLocalStorage();
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "synthetic-a" });
+    const set = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+      if (key === CLE_OWNER_HASH_KEY) throw Object.assign(new Error(), { name: "QuotaExceededError" });
+      set(key, value);
+    });
+    expect(saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "synthetic-b" }).ok).toBe(true);
+    expect(loadCleOwnerHash()).toBe("synthetic-b");
+  });
+
+  it("skips native rereads on changed writes but verifies a repeated value after direct edits", () => {
+    class AtomicStorage {
+      value: string | null = null;
+      getItem = vi.fn(() => this.value);
+      setItem(_key: string, value: string) { this.value = value; }
+    }
+    const storage = new AtomicStorage();
+    vi.stubGlobal("Storage", AtomicStorage);
+    vi.stubGlobal("localStorage", storage);
+    saveCache(1);
+    saveCache(2);
+    expect(storage.getItem).toHaveBeenCalledOnce();
+    storage.setItem(KOAN_CACHE_KEY, "3");
+    saveCache(2);
+    expect(storage.value).toBe("2");
+  });
+
+  it("restores the latest external value when a non-atomic backend mutates before throwing", () => {
+    const { values } = stubLocalStorage();
+    saveCache(1);
+    localStorage.setItem(KOAN_CACHE_KEY, "2");
+    vi.spyOn(localStorage, "setItem").mockImplementationOnce((key, value) => {
+      values.set(key, value);
+      throw Object.assign(new Error(), { name: "QuotaExceededError" });
+    });
+    expect(saveCache(3)).toMatchObject({ ok: false, error: { kind: "quota" } });
+    expect(values.get(KOAN_CACHE_KEY)).toBe("2");
+  });
+
+  it("counts bytes without TextEncoder on older hosts", () => {
+    stubLocalStorage();
+    vi.stubGlobal("TextEncoder", undefined);
+    expect(saveCache("合😀")).toMatchObject({ ok: true, bytes: 9 });
+  });
+
   it("stores grade courses once, returns the exact raw write and restores groups", () => {
     const fake = stubLocalStorage();
     const courses = [{ course: "合成科目", minorCategory: "架空区分", majorCategory: "合成区分", credits: 2, year: "2026", term: "秋", grade: "A", pass: "合" }];
@@ -148,7 +219,6 @@ describe("safe cache persistence", () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.kind).toBe("write");
-    expect(saveOnboardingRecord()).toBeNull();
   });
 });
 
@@ -199,6 +269,7 @@ describe("cache maintenance", () => {
 
   it("reports per-key and total storage size without writing", () => {
     stubLocalStorage({
+      [THEME_KEY]: "light",
       [KOAN_CACHE_KEY]: "あいう",
       [CLE_CACHE_KEY]: JSON.stringify({ tasks: [] }),
       [CLE_MATERIALS_CACHE_KEY]: "{}",
@@ -209,7 +280,8 @@ describe("cache maintenance", () => {
     expect(usage.ok).toBe(true);
     expect(usage.totalCharacters).toBeGreaterThan(0);
     expect(usage.entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: KOAN_CACHE_KEY, managed: true }),
+      expect.objectContaining({ key: KOAN_CACHE_KEY, managed: true, cache: true }),
+      expect.objectContaining({ key: THEME_KEY, managed: true, cache: false }),
       expect.objectContaining({ key: CLE_CACHE_KEY, managed: true }),
     ]));
   });
@@ -234,4 +306,21 @@ describe("cache maintenance", () => {
       expect(result.bytes).toBeGreaterThan(0);
     }
   });
+});
+
+it("clears only selected resources and preserves active request limits", () => {
+  const attempt = "koan-plus-light-refresh-attempt-v1";
+  const fake = stubLocalStorage({ [KOAN_CACHE_KEY]: "{}", [GRADES_CACHE_KEY]: "{}",
+    [CLE_CACHE_KEY]: "{}", [CLE_MATERIALS_CACHE_KEY]: "{}", [CLE_OWNER_HASH_KEY]: '"owner"', [attempt]: "42" });
+  recordMaterialStarts(["fixture"]);
+  expect(clearCacheGroups(["koan", "cle"]).ok).toBe(true);
+  expect(fake.values.has(KOAN_CACHE_KEY)).toBe(false);
+  expect(fake.values.has(CLE_CACHE_KEY)).toBe(false);
+  expect(fake.values.get(attempt)).toBe("42");
+  expect(fake.values.has(GRADES_CACHE_KEY)).toBe(true);
+  expect(fake.values.has(CLE_MATERIALS_CACHE_KEY)).toBe(true);
+  expect(loadCleOwnerHash()).toBe("owner");
+  expect(materialStarts().has("fixture")).toBe(true);
+  clearCacheGroups(["materials"]);
+  expect(materialStarts().size).toBe(0);
 });

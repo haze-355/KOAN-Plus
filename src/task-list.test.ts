@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { CleTask } from "./cle";
 import { taskList, updateFirstSeen, isNewUndated, selectTasks, taskStatus } from "./task-list";
 
@@ -19,29 +19,66 @@ const tasks = [
 it("keeps due dates and submission evidence independent", () => {
   expect(taskStatus(tasks[3])).toBe("状態不明");
   expect(taskStatus(entry("照会済み", "期限切れ", dated(18), dated(19)))).toBe("未着手");
-  const list = taskList(tasks, { now, filter: "all", query: "", order: "priority", seen: {} }, String);
+  const list = taskList(tasks, { now, status: "all", courseId: null, query: "", seen: {} }, String);
   expect(list.sections.map(section => section.rows)).toEqual([[tasks[5], tasks[4]], [tasks[3]], [tasks[0], tasks[1]]]);
   expect(list.summary.next).toBe(Date.parse(dated(19)));
   expect(list.summary.recent).toBe(Date.parse(dated(18)));
 });
 
-it("combines normalized free text and both deadline orders", () => {
-  expect(selectTasks(tasks, { now, query: "a 演習", order: "latest" })).toEqual([tasks[4], tasks[5]]);
-  expect(selectTasks(tasks, { now, order: "earliest" })).toEqual([tasks[2], tasks[3], tasks[5], tasks[4], tasks[0], tasks[1]]);
-  expect(selectTasks(tasks, { now, order: "latest" })).toEqual([tasks[4], tasks[5], tasks[3], tasks[2], tasks[0], tasks[1]]);
+it("keeps normalized search results in group order with the nearest upcoming deadline first", () => {
+  expect(selectTasks(tasks, { now, query: "a 演習" })).toEqual([tasks[5], tasks[4]]);
   expect(selectTasks(tasks, { now })).toEqual([tasks[5], tasks[4], tasks[3], tasks[0], tasks[1], tasks[2]]);
+});
+
+it("shows recent overdue and completed deadlines first, with undated completions last", () => {
+  const old = entry("過去の課題", "未着手", dated(12));
+  const graded = entry("採点済み", "採点済み", dated(18));
+  const undated = entry("期限なし提出", "提出済み", null);
+  expect(selectTasks([undated, old, tasks[2], tasks[3], graded], { now }))
+    .toEqual([tasks[3], old, graded, tasks[2], undated]);
+});
+
+it("prioritizes new undated tasks while preserving ties and omitting empty sections", () => {
+  const fresh = entry("新着", "未着手", null);
+  const rows = [tasks[0], tasks[1], fresh];
+  const seen = { "course:新着": now, "course:期限なし": now - 8 * 86400000 };
+  const list = taskList(rows, { now, status: "all", courseId: null, query: "", seen }, String);
+  expect(list.sections).toEqual([{ group: "undated", rows: [fresh, tasks[0], tasks[1]] }]);
+  expect(selectTasks(rows, { now })).toEqual(rows);
 });
 
 it("orders courses by next deadline, overdue, undated and completed, retaining zero matches", () => {
   const rows = tasks.map((task, i) => ({ ...task, courseId: String(i), courseName: "FEDCBA"[i] }));
-  const options = { now, filter: { courseId: "2" }, query: "", order: "priority" as const, seen: {} };
+  const options = { now, courseId: "2", status: "all" as const, query: "", seen: {} };
   const list = taskList(rows, options, String);
   expect(list.courses.map(item => item.name)).toEqual(["A", "B", "C", "E", "F", "D"]);
-  expect(list.sections).toEqual([{ group: "done", rows: [rows[2]] }]);
+  expect(list.sections).toEqual([]);
+  expect(list.results).toEqual([]);
+  expect(taskList(rows, { ...options, status: "done" }, String).sections).toEqual([{ group: null, rows: [rows[2]] }]);
   const search = taskList(rows, { ...options, query: "基礎" }, String);
   expect(search.courses.map(item => item.count)).toEqual([1, 0, 0, 0, 0, 0]);
   expect(search.results).toEqual([]);
-  expect(taskList(rows, { ...options, filter: "all", order: "latest" }, String).sections).toHaveLength(1);
+});
+
+it("combines course and status while counting all search matches in each scope", () => {
+  const other = tasks.map(task => ({ ...task, courseId: "other" }));
+  const rows = [...tasks, ...other];
+  const options = { now, courseId: "course", query: "", seen: { "other:期限なし": now } };
+  const list = taskList(rows, { ...options, status: "all" }, String);
+  expect(list.allSummary).toMatchObject({ count: 10, fresh: 1 });
+  expect(list.summary).toBe(list.course);
+  expect(list.summary).toMatchObject({ count: 5, fresh: 0 });
+  expect(list.sections.map(section => section.group)).toEqual(["upcoming", "overdue", "undated"]);
+  expect(list.results).toEqual([tasks[5], tasks[4], tasks[3], tasks[0], tasks[1]]);
+  for (const status of ["upcoming", "overdue", "undated", "done"] as const) {
+    const filtered = taskList(rows, { ...options, status }, String);
+    expect(filtered.sections).toEqual([{ group: null, rows: list.summary.groups[status] }]);
+    expect(filtered.summary.count).toBe(5);
+  }
+  const search = taskList(rows, { ...options, query: "演習", status: "upcoming" }, String);
+  expect(search.allSummary.count).toBe(4);
+  expect(search.summary.count).toBe(2);
+  expect(search.results).toEqual([tasks[5], tasks[4]]);
 });
 
 it("baselines existing tasks, expires new undated work and prunes removed keys", () => {
@@ -56,4 +93,51 @@ it("baselines existing tasks, expires new undated work and prunes removed keys",
   expect(isNewUndated({ ...added, status: "採点済み" }, seen, now)).toBe(false);
   expect(isNewUndated({ ...added, dueAt: dated(20) }, seen, now)).toBe(false);
   expect(updateFirstSeen([added], {}, now)).toEqual(seen);
+});
+
+it("parses task timestamps once across filters and invalidates changed fields", () => {
+  const task = entry("演習", "期限切れ", dated(20), dated(18));
+  const parse = vi.spyOn(Date, "parse");
+  try {
+    for (const query of ["演", "演習"]) {
+      taskList([task], { now, query, status: "all", courseId: null, seen: {} }, String);
+    }
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(parse).toHaveBeenCalledWith(dated(18));
+    expect(parse).toHaveBeenCalledWith(dated(20));
+    task.statusUpdatedAt = "invalid";
+    expect(taskStatus(task)).toBe("状態不明");
+    task.dueAt = dated(17);
+    expect(taskList([task], { now, query: "", status: "all", courseId: null, seen: {} }, String)
+      .summary.groups.overdue).toEqual([task]);
+    expect(parse).toHaveBeenCalledTimes(4);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+it("reuses normalized task text across queries and refreshes it when the title changes", () => {
+  const task = entry("ＡＢＣ", "未着手", null);
+  const normalize = vi.spyOn(String.prototype, "normalize");
+  try {
+    const first = selectTasks([task], { now, query: "a" });
+    const second = selectTasks([task], { now, query: "ab" });
+    const calls = normalize.mock.calls.length;
+    task.title = "ＤＥＦ";
+    const third = selectTasks([task], { now, query: "ab" });
+    expect(calls).toBe(3); // Two queries and one shared target.
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(third).toHaveLength(0);
+  } finally {
+    normalize.mockRestore();
+  }
+});
+
+it("distinguishes unchecked future tasks and preserves verified submission evidence", () => {
+  const task = entry("架空課題", "状態不明", dated(20));
+  expect(taskStatus(task, now)).toBe("未確認");
+  expect(taskStatus({ ...task, statusFailureCount: 1 }, now)).toBe("状態不明");
+  expect(taskStatus({ ...task, statusSource: "unknown" }, now)).toBe("状態不明");
+  expect(taskStatus({ ...task, status: "提出済み", statusReadIssue: "permission" }, now)).toBe("提出済み");
 });

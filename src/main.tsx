@@ -1,11 +1,12 @@
+import { LanguageProvider, useLocale } from "./i18n";
 import { Startup } from "./AppBrand";
-import { Component, lazy, StrictMode, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, lazy, StrictMode, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
 import { loadOnboardingRecord, saveOnboardingRecordResult } from "./storage";
 import { loadTheme } from "./ThemeToggle";
 import "./styles.css";
 import "./desktop.css";
+import "./settings.css";
 
 const Onboarding = lazy(() => import("./Onboarding"));
 
@@ -17,6 +18,19 @@ function Root() {
   const [onboardingComplete, setOnboardingComplete] = useState(() => Boolean(loadOnboardingRecord()));
   const [unverifiedStart, setUnverifiedStart] = useState(false);
   const [openSettings, setOpenSettings] = useState(false);
+
+  const [app, setApp] = useState<typeof import("./App")>();
+  const [loadError, setLoadError] = useState<Error>();
+
+  useEffect(() => {
+    if (!onboardingComplete) return;
+    let active = true;
+    import("./App").then(
+      module => { if (active) setApp(module); },
+      error => { if (active) setLoadError(error instanceof Error ? error : new Error(String(error))); },
+    );
+    return () => { active = false; };
+  }, [onboardingComplete]);
 
   if (!onboardingComplete) {
     return (
@@ -33,6 +47,9 @@ function Root() {
     );
   }
 
+  if (loadError) throw loadError;
+  if (!app) return <Startup />;
+  const App = app.default;
   return <App unverifiedStart={unverifiedStart} initialView={openSettings ? "settings" : "dashboard"} />;
 }
 
@@ -57,29 +74,34 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
 
   render() {
     if (this.state.error) {
-      return (
-        <main className="app-error-boundary" role="alert" aria-labelledby="app-error-title">
-          <section className="app-error-card">
-            <p className="app-error-kicker">KOAN Plus</p>
-            <h1 id="app-error-title">画面を表示できませんでした</h1>
-            <p>
-              一時的なエラーが発生しました。保存済みの認証情報は削除せず、まず画面を再読み込みしてください。
-            </p>
-            <div className="app-error-actions">
-              <button type="button" onClick={() => window.location.reload()}>
-                再読み込み
-              </button>
-            </div>
-            <details>
-              <summary>エラーの詳細</summary>
-              <code>{this.state.error.message || "Unknown error"}</code>
-            </details>
-          </section>
-        </main>
-      );
+      return <ErrorScreen error={this.state.error} />;
     }
     return this.props.children;
   }
 }
 
-createRoot(root).render(<StrictMode><AppErrorBoundary><Root /></AppErrorBoundary></StrictMode>);
+function ErrorScreen({ error }: { error: Error }) {
+  const { t } = useLocale();
+  return (
+    <main className="app-error-boundary" role="alert" aria-labelledby="app-error-title">
+      <section className="app-error-card">
+        <p className="app-error-kicker">KOAN Plus</p>
+        <h1 id="app-error-title">{t("画面を表示できませんでした")}</h1>
+        <p>
+          {t("一時的なエラーが発生しました。保存済みの認証情報は削除せず、まず画面を再読み込みしてください。")}
+        </p>
+        <div className="app-error-actions">
+          <button type="button" onClick={() => window.location.reload()}>
+            {t("再読み込み")}
+          </button>
+        </div>
+        <details>
+          <summary>{t("エラーの詳細")}</summary>
+          <code>{error.message || t("不明")}</code>
+        </details>
+      </section>
+    </main>
+  );
+}
+
+createRoot(root).render(<StrictMode><LanguageProvider><AppErrorBoundary><Root /></AppErrorBoundary></LanguageProvider></StrictMode>);

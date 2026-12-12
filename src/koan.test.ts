@@ -4,6 +4,7 @@ import {
   BOARD_URL,
   CHANGES_URL,
   CREDIT_STATUS_URL,
+  COURSE_REGISTRATION_URL,
   GENRES,
   GRADE_HISTORY_URL,
   getKnownNoticeUrl,
@@ -15,6 +16,7 @@ import {
   NOTICE_CACHE_WARNING_THRESHOLD,
   NOTICE_SNAPSHOT_VERSION,
   noticeKey,
+  snapshotNoticeKey,
   parseChangeHeaderDate,
   parseKoanSurveyPeriod,
   parseNotices,
@@ -258,6 +260,7 @@ describe("noticeKey", () => {
       }
     });
     expect(noticeKey(notice("fixture-key", { href: detailHref("fixture-key") }))).toBe("1:2:fixture-key");
+    expect(snapshotNoticeKey(notice("fixture-key", { href: detailHref("fixture-key") }))).toBe("1:2:fixture-key");
     expect(constructed).not.toHaveBeenCalled();
     expect(noticeKey(notice("fixture-key", { href: detailHref("fixture%2Dkey") }))).toBe("1:2:fixture-key");
     expect(constructed).toHaveBeenCalledTimes(1);
@@ -317,10 +320,25 @@ describe("bulletin table parsing", () => {
 
     expect(parseNotices(doc, "https://koan.osaka-u.ac.jp/campusweb/")).toMatchObject([{
       title: "休講のお知らせ",
+      course: "合成科目",
+      slot: "月1",
       genre: "授業",
       priority: "○",
       period: "2026/09/05",
     }]);
+  });
+
+  it("keeps course metadata when merging an unread row without course columns", () => {
+    const { doc } = boardPage(unreadHeaders, [{
+      values: ["休講のお知らせ", "", "", "授業", "", "", "2026/09/05"], href: boardFixtureHref,
+    }], 0);
+    const [unread] = parseNotices(doc, BOARD_URL, true);
+    expect(unread).not.toHaveProperty("course");
+    expect(unread).not.toHaveProperty("slot");
+    const cached = { ...unread, unread: false, course: "合成科目", slot: "月1" };
+    expect(mergeNotices([cached, unread], undefined, false)).toMatchObject([
+      { course: "合成科目", slot: "月1", unread: true },
+    ]);
   });
 
   it("omits title placeholders that cannot open a notice", () => {
@@ -463,6 +481,65 @@ const portalHtml = '<!doctype html><head><script>const marker = "<div id=portal-
 const savedSchedule = [{ title: "合成時間割", period: "1限", room: "" }];
 
 describe("light refresh parsing", () => {
+  it("reads English registrations, surveys and unread notices without translating their contents", async () => {
+    stubLocalStorage();
+    const cell = (...values: string[]) => ({
+      tagName: "TD",
+      querySelectorAll: (selector: string) => selector === "a" ? [] : values.map(textContent => ({ textContent })),
+    });
+    const courseRows = [{}, { children: [
+      { tagName: "TD", textContent: "2nd" }, cell("Not registered"),
+      cell("DEMO-02", "Synthetic Course", "Demo / Room A"),
+    ] }];
+    const registration = { querySelector: (selector: string) =>
+      selector === "table.rishu-koma" ? { querySelectorAll: () => courseRows } : null };
+    const row = (values: string[]) => ({ querySelectorAll: () => values.map(textContent => ({ textContent })) });
+    const surveyRows = [
+      row(["title", "Date/Period", "Course Name", "Term", "Status", "Entry"]),
+      row(["Synthetic poll", "2026/10/01 09:00 ~ 2026/10/12 17:30", "Synthetic Course", "Tue", "Open", "Not entered"]),
+      row(["Completed poll", "2026/10/01 ~ 2026/10/12", "Synthetic Course", "Tue", "Closed", "Answered"]),
+      row(["There are no surveys."]),
+    ];
+    const surveys = { querySelectorAll: () => [{ querySelectorAll: () => surveyRows }] };
+    const board = boardPage(["Title", "Importance", "ReplyUnread", "Genre", "Affiliation", "Name", "Posting Period"], [{
+      values: ["Class", "○", "-", "Personal Message", "Demo", "Demo author", "2026/10/01 ~ 2026/10/12"],
+      href: detailHref("english"),
+    }], 0);
+    stubKoanPages({
+      [COURSE_REGISTRATION_URL]: registration as unknown as Document,
+      [SURVEYS_URL]: surveys as unknown as Document, [BOARD_URL]: board.doc,
+    });
+    const result = await refreshLight({ ...freshKoanData(), schedule: savedSchedule,
+      coursesUpdatedAt: null, surveysUpdatedAt: null, noticesUpdatedAt: null }, { portalHtml });
+    expect(result.warnings).toEqual([]);
+    expect(result.courses).toMatchObject([{ code: "DEMO-02", title: "Synthetic Course", day: "火", period: "2限" }]);
+    expect(result.surveys).toMatchObject([
+      { title: "Synthetic poll", courseName: "Synthetic Course", completed: false,
+        startAt: "2026-10-01T00:00:00.000Z", endAt: "2026-10-12T08:30:00.000Z" },
+      { title: "Completed poll", completed: true },
+    ]);
+    expect(result.notices).toMatchObject([{ title: "Class", genre: "個別連絡", unread: true, priority: "○" }]);
+  });
+
+  it("parses English calendar entries and preserves non-class events", async () => {
+    stubLocalStorage();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 9, 1, 12));
+    const calendar = { querySelectorAll: () => [{
+      querySelector: () => ({ getAttribute: () => "addSchedule(20261001)" }),
+      querySelectorAll: () => ["1st :Synthetic A @ Room A", "2nd :Synthetic B", "3rd :Synthetic C", "4th :Synthetic D", "Demo event"]
+        .map(textContent => ({ textContent })),
+    }] };
+    const doc = { querySelector: () => calendar, querySelectorAll: calendar.querySelectorAll, getElementById: () => calendar };
+    stubKoanPages({ [SCHEDULE_URL]: doc as unknown as Document });
+    const result = await refreshLight({ ...freshKoanData(), scheduleUpdatedAt: null }, { portalHtml });
+    expect(result.schedule).toMatchObject([
+      { period: "1限", title: "Synthetic A", room: "Room A", kind: "course" },
+      { period: "2限", title: "Synthetic B" }, { period: "3限", title: "Synthetic C" },
+      { period: "4限", title: "Synthetic D" }, { kind: "other", title: "Demo event" },
+    ]);
+  });
+
   it("skips parsing supplied portal HTML when the current schedule has entries", async () => {
     stubLocalStorage();
     const { parse, fetch } = stubKoanPages({});
@@ -577,13 +654,113 @@ describe("light refresh parsing", () => {
       title: "合成アンケート", courseName: "", slot: "", startAt: null, endAt: null,
       status: "受付中", responseStatus: "未入力", completed: false, kind: "general",
     }];
-    const result = await refreshLight({ ...freshKoanData(), schedule: savedSchedule, surveys, surveysUpdatedAt: null }, { portalHtml });
+    const onPreview = vi.fn();
+    const result = await refreshLight({ ...freshKoanData(), schedule: savedSchedule, surveys, surveysUpdatedAt: null }, { portalHtml, onPreview });
+    if (valid) expect(onPreview).toHaveBeenCalledWith({ surveys: [] });
+    else expect(onPreview).not.toHaveBeenCalled();
     expect(result.surveys).toEqual(valid ? [] : surveys);
     expect(result.warnings.length).toBe(valid ? 0 : 1);
     expect(tables).toHaveBeenCalledTimes(1);
     expect(rows).toHaveBeenCalledTimes(1);
     expect(header).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["repeated-week", "repeated-link", "skipped-week", "normal", "english"])("checks weekly navigation before fetching again (%s)", async mode => {
+    stubLocalStorage();
+    const dates = ["20261228", "20270104", "20270111", "20270118", "20270125", "20270201", "20270208", "20270215"];
+    const urls = dates.map((day, index) => index ? CHANGES_URL + "&day=" + day : CHANGES_URL);
+    const pages = Object.fromEntries(urls.map((url, index) => {
+      const header = mode === "repeated-week" ? dates[0]
+        : mode === "skipped-week" && index === 1 ? dates[2] : dates[index];
+      const next = mode === "repeated-link" && index === 1 ? url + "#fixture" : urls[index + 1];
+      return [url, {
+        querySelector: () => ({ querySelectorAll: (selector: string) =>
+          selector === "tr:first-child th" ? [{ textContent: header.replace(/(....)(..)(..)/, "$1/$2/$3") }] : [] }),
+        querySelectorAll: (selector: string) => selector === "a[href]" && next ? [anchor(mode === "english" ? "Week>>" : "週>>", next)] : [],
+      } as unknown as Document];
+    }));
+    const { requests } = stubKoanPages(pages);
+    const data = { ...freshKoanData(), schedule: savedSchedule, futureChangesUpdatedAt: null,
+      changes: [{ type: "休講", date: "2027-01-05", period: "1限", course: "合成科目" }] };
+    const result = await refreshLight(data, { portalHtml });
+    if (mode === "normal" || mode === "english") {
+      expect(requests.map(({ url }) => url)).toEqual(urls);
+      expect(result.futureChangesUpdatedAt).toBeTruthy();
+      expect(result.warnings).toEqual([]);
+    } else {
+      expect(requests.map(({ url }) => url)).toEqual(urls.slice(0, 2));
+      expect(result.changes).toEqual(data.changes);
+      expect(result.futureChangesUpdatedAt).toBeNull();
+      expect(result.warnings.join()).toContain("週");
+    }
+  });
+
+  it.each(["resume", "expired", "other-owner", "force", "anonymous", "compact", "retry-all"])(
+    "previews verified weeks and only resumes a recent same-owner interruption (%s)", async mode => {
+      vi.useFakeTimers();
+      stubLocalStorage();
+      const html = '<div id="portal-body" data-current-user-id="fixture"></div>';
+      let owner = "fixture-a";
+      const pages: Record<string, Document> = {
+        [html]: {
+          getElementById: () => ({}),
+          querySelectorAll: (selector: string) => selector.includes("current-user-id") && mode !== "anonymous"
+            ? [{ getAttribute: () => owner }] : [],
+        } as unknown as Document,
+      };
+      const dates = ["20261228", "20270104", "20270111", "20270118", "20270125", "20270201", "20270208", "20270215"];
+      const compact = mode === "compact" || mode === "retry-all";
+      const urls = dates.map((day, i) => i ? CHANGES_URL + "&day=" + day + (compact ? "&dispType=koma&dispData=all" : "") : CHANGES_URL);
+      const exam = {
+        querySelector: () => ({ textContent: "1限" }),
+        querySelectorAll: () => [{
+          classList: { contains: (value: string) => value === "kyuko-jishu" },
+          textContent: "合成試験", querySelectorAll: () => [],
+        }],
+      };
+      urls.forEach((url, i) => {
+        pages[url] = {
+          querySelector: () => ({ querySelectorAll: (selector: string) =>
+            selector === "tr:first-child th" ? [{ textContent: dates[i].replace(/(....)(..)(..)/, "$1/$2/$3") }]
+              : i === 1 ? [{}, exam, {}] : [] }),
+          querySelectorAll: (selector: string) => selector === "a[href]" && urls[i + 1] ? [anchor("週>>", urls[i + 1])] : [],
+        } as unknown as Document;
+      });
+      if (compact) {
+        for (const url of urls.slice(1)) pages[url.replace("=all", "=chg")] = mode === "retry-all" ? emptyPage() : pages[url];
+        const { requests } = stubKoanPages(pages);
+        const result = await refreshLight({ ...freshKoanData(), schedule: savedSchedule, futureChangesUpdatedAt: null }, { portalHtml: html });
+        expect(result.futureChangesUpdatedAt).toBeTruthy();
+        expect(requests.map(r => r.url)).toEqual([urls[0], ...urls.slice(1).flatMap(url =>
+          [url.replace("=all", "=chg"), ...(mode === "retry-all" ? [url] : [])])]);
+        return;
+      }
+      const failedPage = pages[urls[5]];
+      delete pages[urls[5]];
+      const { requests } = stubKoanPages(pages);
+      const later = { date: "2027-02-15", type: "補講", period: "1限", course: "合成補講" };
+      const data = { ...freshKoanData(), schedule: savedSchedule, futureChangesUpdatedAt: null,
+        changes: [{ ...later, date: "2027-01-11" }, later] };
+      const previews: number[] = [];
+      const failed = await refreshLight(data, { portalHtml: html, onPreview: patch => {
+        if (!patch.changes) return;
+        previews.push(requests.length);
+        expect(patch.changes).toContainEqual(later);
+        expect(patch.changes[0].type).toBe("試験");
+      } });
+      expect(previews).toEqual([2, 3]);
+      expect(failed.changes).toEqual(data.changes);
+      expect(failed.futureChangesUpdatedAt).toBeNull();
+      pages[urls[5]] = failedPage;
+      requests.length = 0;
+      vi.advanceTimersByTime(mode === "expired" ? 601000 : 61000);
+      if (mode === "other-owner") owner = "fixture-b";
+      const result = await refreshLight(data, { portalHtml: html, force: mode === "force" });
+      expect(requests.map(r => r.url).filter(url => urls.includes(url))).toEqual(
+        mode === "resume" ? [urls[0], ...urls.slice(5)] : urls);
+      expect(result.futureChangesUpdatedAt).toBeTruthy();
+      expect(result.changes).toMatchObject([{ date: "2027-01-04", type: "試験" }]);
+    });
 
   it("uses the next-week link to anchor change dates and reads each header once", async () => {
     stubLocalStorage();
@@ -615,6 +792,7 @@ describe("light refresh parsing", () => {
     expect(requests.map(({ url }) => url)).toEqual([CHANGES_URL]);
   });
 
+
   it("ignores invalid calendar dates and keeps only cached dates within the schedule horizon", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 2, 2, 12));
@@ -642,7 +820,29 @@ describe("light refresh parsing", () => {
 });
 
 describe("bulletin snapshot traversal", () => {
-  it("indexes the root once and waits exactly 750 ms between zero-latency requests", async () => {
+  it("uses English genre navigation, pagination and confirmed empty lists with stable cache keys", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const labels = ["Class", "Personal Message", "Educational Affairs", "Interdisciplinary Program",
+      "Teaching Profession", "Scholarship support", "Career Support", "Campus Life",
+      "International Students", "Study Abroad", "Others"];
+    const root = boardPage([], [], 0, labels.map((name, index) => anchor(name, genreUrl(index))));
+    const headers = ["Genre", "Title", "Importance", "ReplyUnread", "Posting Period"];
+    const pages = Object.fromEntries(labels.map((_, index) =>
+      [genreUrl(index), boardPage(headers, [{ values: ["no data found"], href: "" }], 1).doc]));
+    const second = genreUrl(0) + "&page=2";
+    pages[genreUrl(0)] = boardPage(headers, [genreRow("one", "Class")], 1, [anchor("next page >>", second)]).doc;
+    pages[second] = boardPage(headers, [genreRow("two", "Class")], 1).doc;
+    const { requests } = stubKoanPages({ ...pages, [BOARD_URL]: root.doc });
+    const pending = refreshSnapshot(freshKoanData());
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(requests.map(request => request.url)).toContain(second);
+    expect(result.snapshotComplete).toBe(true);
+    expect(result.notices.map(item => item.genre)).toEqual(["授業", "授業"]);
+  });
+
+  it("indexes the root once and avoids fixed sleeps between zero-latency requests", async () => {
     vi.useFakeTimers();
     stubLocalStorage();
     const root = boardPage(unreadHeaders, [], 0, genreLinks());
@@ -653,7 +853,7 @@ describe("bulletin snapshot traversal", () => {
     await expect(pending).resolves.toMatchObject({ snapshotComplete: true, notices: [], warnings: [] });
     expect(requests.map(({ url }) => url)).toEqual([BOARD_URL, ...Object.keys(pages)]);
     expect(requests.slice(1).map(({ startedAt }, index) => startedAt - requests[index].startedAt))
-      .toEqual(GENRES.map(() => 750));
+      .toEqual(GENRES.map(() => 0));
     expect(constructed).toHaveBeenCalledTimes(1);
     expect(parse).toHaveBeenCalledTimes(GENRES.length + 1);
     expect(root.anchors).toHaveBeenCalledTimes(1);
@@ -693,7 +893,7 @@ describe("bulletin snapshot traversal", () => {
     expect(second.rows).toHaveBeenCalledTimes(1);
   });
 
-  it("retains the page already read when the deadline expires during the next wait", async () => {
+  it("retains the page already read when the deadline expires while reading it", async () => {
     vi.useFakeTimers();
     stubLocalStorage();
     const start = Date.now();
@@ -702,7 +902,7 @@ describe("bulletin snapshot traversal", () => {
     const { requests, parse } = stubKoanPages({ [BOARD_URL]: root.doc, [genreUrl(0)]: page.doc });
     parse.mockImplementation((html) => {
       if (html === BOARD_URL) return root.doc;
-      vi.setSystemTime(start + 179_500);
+      vi.setSystemTime(start + 180_000);
       return page.doc;
     });
     const pending = refreshSnapshot(freshKoanData());
@@ -716,7 +916,207 @@ describe("bulletin snapshot traversal", () => {
   });
 });
 
+describe("board search and page size", () => {
+  function controls(doc: Document, key: string, mode = "") {
+    const form = {
+      querySelector: () => ({ value: key }),
+      querySelectorAll: () => [{ name: "fixtureFilter", value: "keep" }],
+    };
+    return Object.assign(doc, {
+      querySelector: (selector: string) => {
+        if (selector.includes("_flowExecutionKey")) return { value: key };
+        if (mode === "search" && selector.includes("_eventId_search")) return { value: "検索", closest: () => form };
+        if (mode === "count" && selector.includes("_displayCount")) return { value: "1", closest: () => form };
+        return null;
+      },
+    });
+  }
+
+  function searchFixture(mode: string) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-13T00:00:00Z"));
+    stubLocalStorage();
+    const links = genreLinks();
+    links[2] = anchor(GENRES[2], genreUrl(2) + "&genrecd=2");
+    const root = controls(boardPage(unreadHeaders, [], 0, links).doc, "root", mode === "genre" ? "" : "search");
+    const query = root.querySelectorAll.bind(root);
+    Object.assign(root, { querySelectorAll: (selector: string) => selector.includes("current-user-id")
+      ? [{ getAttribute: () => "synthetic-owner" }] : query(selector) });
+    const row = (id: string, type = "4") => ({
+      ...genreRow(id, type === "1" ? GENRES[0] : "合成分類"),
+      href: detailHref(id).replace("keijitype=1", "keijitype=" + type),
+    });
+    const list = (ids: string[], type = "4", next = false) =>
+      boardPage(genreHeaders, ids.map(id => row(id, type)), 1, next ? [anchor("次へ >>", "?fixtureNext=1")] : []).doc;
+    const pages: Record<string, Document> = {
+      root, criteria: controls(emptyPage(), "criteria"), small: controls(list(["a"], "4", mode !== "delta"), "small", "count"),
+      large: controls(list(["a", "b"], "4", true), "large"), next: controls(list(["c"]), "next"),
+      "1": controls(list(["class"], "1"), "class"), "3": list(["personal"], "3"),
+      bad: emptyPage("想定外の合成画面"), empty: emptyPage("検索結果 0件"),
+      mismatch: Object.assign(list(["a"]), { body: { textContent: "全 2 件" } }),
+      genre: controls(list(["first"], "1", true), "first", "count"), expanded: list(["first", "second"], "1"),
+    };
+    stubKoanPages(pages);
+    const posts: URLSearchParams[] = [];
+    const gets: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      let name = "empty";
+      if (options.method === "POST") {
+        expect(url).toBe(new URL("campussquare.do", BOARD_URL).href);
+        const params = new URLSearchParams(String(options.body));
+        posts.push(params);
+        const type = params.get("keijitypeCd");
+        if (params.has("_eventId_search")) name = "criteria";
+        else if (params.get("_eventId") === "paging") name = mode === "genre" ? "expanded" : "large";
+        else if (mode === "bad" && type === "1") name = "bad";
+        else if (mode === "mismatch" && params.has("keijiStYmd_year")) name = "mismatch";
+        else if (mode !== "empty") name = type === "4" ? "small" : type!;
+      } else {
+        gets.push(url);
+        if (url === BOARD_URL) name = "root";
+        else if (url.includes("fixtureNext")) name = "next";
+        else if (mode === "genre" && url === genreUrl(0)) name = "genre";
+        else return { ok: true, url, text: async () => "genreEmpty" };
+      }
+      return { ok: true, url, text: async () => name };
+    });
+    pages.genreEmpty = emptyPage("掲示はありません");
+    return { posts, gets };
+  }
+
+  it.each(["full", "delta", "mismatch"])("validates search, paging and JST overlap (%s)", async mode => {
+    const { posts, gets } = searchFixture(mode);
+    const result = await refreshSnapshot({ ...freshKoanData(), snapshotComplete: true,
+      snapshotUpdatedAt: mode === "full" ? null : "2026-11-01T16:00:00Z", notices: [notice("old")] });
+    expect(result.snapshotComplete).toBe(true);
+    expect(gets).toEqual([BOARD_URL, new URL("?fixtureNext=1", BOARD_URL).href]);
+    expect(Object.fromEntries(posts[0])).toEqual({ _flowExecutionKey: "root", _eventId_search: "検索", status: "1" });
+    const searches = posts.filter(p => p.get("_eventId") === "findSelect");
+    expect(searches.slice(-3).map(p => p.get("keijitypeCd"))).toEqual(["4", "1", "3"]);
+    expect(searches.slice(-3).map(p => p.get("_flowExecutionKey"))).toEqual(["criteria", "next", "class"]);
+    expect(searches.every(p => p.get("genreCd") === " / " && p.get("status") === "1")).toBe(true);
+    expect(posts.find(p => p.get("_eventId") === "paging")?.get("_displayCount")).toBe("200");
+    if (mode !== "full") expect(Object.fromEntries(searches[0])).toMatchObject({
+      keijiStYmd_year: "2026", keijiStYmd_month: "10", keijiStYmd_day: "31",
+    });
+    expect(searches.slice(-3).every(p => p.has("keijiStYmd_year") === (mode === "delta"))).toBe(true);
+    expect(result.notices.slice(-5).map(n => n.genre)).toEqual([GENRES[2], GENRES[2], GENRES[2], GENRES[0], GENRES[1]]);
+    expect(result.notices.some(n => n.title === "掲示 old")).toBe(mode === "delta");
+  });
+
+  it("keeps a partial genre cursor on the traversal path even when search is available", async () => {
+    const { posts, gets } = searchFixture("full");
+    const previous = freshKoanData();
+    previous.snapshotComplete = false;
+    previous.snapshotGenres = { [GENRES[0]]: {
+      state: "partial", count: 1, checkedAt: null,
+      cursor: { nextPage: 2, head: "fixture", boundary: "fixture", signatures: ["fixture"], seen: ["fixture"], changed: false },
+    } };
+    const result = await refreshSnapshot(previous);
+    expect(posts).toEqual([]);
+    expect(gets[1]).toBe(genreUrl(0));
+    expect(result.snapshotComplete).toBe(true);
+  });
+
+  it.each(["bad", "empty"])("discards inconsistent search results before genre fallback (%s)", async mode => {
+    const { gets } = searchFixture(mode);
+    const result = await refreshSnapshot({ ...freshKoanData(), snapshotUpdatedAt: null });
+    expect(gets.filter(url => url.includes("fixtureGenre"))).toHaveLength(GENRES.length);
+    expect(result).toMatchObject({ snapshotComplete: true, notices: [] });
+  });
+
+  it("carries the genre form fields into the 200-row request", async () => {
+    const { posts, gets } = searchFixture("genre");
+    const result = await refreshSnapshot(freshKoanData());
+    expect(posts.map(p => Object.fromEntries(p))).toEqual([{
+      _flowExecutionKey: "first", _eventId: "paging", _displayCount: "200", fixtureFilter: "keep",
+    }]);
+    expect(gets).toHaveLength(1 + GENRES.length);
+    expect(result.notices).toHaveLength(2);
+  });
+});
+
 describe("notice URL cache", () => {
+  function stableHref(id: string, version = "fixture-old") {
+    return detailHref(id, version).replace("_flowExecutionKey", "version");
+  }
+  function stableGenreRow(id: string) {
+    return { ...genreRow(id), href: stableHref(id, "fixture-live") };
+  }
+  function stableUnreadRow(id: string) {
+    return { ...unreadRow(id), href: stableHref(id, "fixture-live") };
+  }
+
+  it.each([true, false])("refreshes flow links on click even with live and cached URLs (standard ID: %s)", async (standard) => {
+    const values = stubLocalStorage();
+    const href = (flow: string) => standard ? detailHref("target", flow)
+      : `https://koan.osaka-u.ac.jp/notice?id=target&_flowExecutionKey=${flow}`;
+    const target = notice("target", { live: true, href: href("old") });
+    const saved = { ...target, live: false };
+    const cacheKey = "koan-plus-notice-url-cache-v1";
+    values.set(cacheKey, JSON.stringify({
+      [noticeKey(target)]: { url: href("cached"), expiresAt: Date.now() + 60_000 },
+    }));
+    const root = boardPage(unreadHeaders, [
+      { ...unreadRow("target"), href: href("new") }, unreadRow("neighbor"),
+    ], 0, genreLinks());
+    const { requests } = stubKoanPages({ [BOARD_URL]: root.doc });
+    expect(getKnownNoticeUrl(target)).toBeNull();
+    expect(getKnownNoticeUrl(saved, [target])).toBeNull();
+    expect(getKnownNoticeUrls([saved], [target]).size).toBe(0);
+    await expect(resolveNoticeUrl(target)).resolves.toBe(href("new"));
+    expect(requests.map(({ url }) => url)).toEqual([BOARD_URL]);
+    expect(values.get(cacheKey)).not.toContain("_flowExecutionKey");
+  });
+
+  it.each([";jsessionid=synthetic", "?jsessionid=synthetic"])("does not reuse a session link (%s)", (suffix) => {
+    stubLocalStorage();
+    const base = "https://koan.osaka-u.ac.jp/notice/fixture";
+    const target = notice("fixture", { live: true, href: base + suffix });
+    expect(getKnownNoticeUrl(target)).toBeNull();
+    expect(noticeKey(target)).toBe(noticeKey({ ...target, href: base }));
+  });
+
+  it("builds a confirm link from the live first page without visiting page two", async () => {
+    stubLocalStorage();
+    const target = notice("deep", { href: detailHref("deep") });
+    const row = genreRow("neighbor");
+    row.href = row.href.replace("displayMidoku", "confirm");
+    const page = boardPage(genreHeaders, [row], 1, [anchor("次へ >>", "?page=2")]);
+    const { requests } = stubKoanPages({
+      [BOARD_URL]: boardPage(unreadHeaders, [], 0, genreLinks()).doc, [genreUrl(0)]: page.doc,
+    });
+    expect(await resolveNoticeUrl(target)).toBe(row.href.replace("neighbor", "deep"));
+    expect(requests.map(r => r.url)).toEqual([BOARD_URL, genreUrl(0)]);
+    expect(getKnownNoticeUrl(target)).toBeNull();
+  });
+
+  it("uses the genre form key without copying stale query fields", async () => {
+    stubLocalStorage();
+    const href = detailHref("deep").replace("displayMidoku", "confirm");
+    const target = notice("deep", { href: href + "&stale=1" });
+    const page = boardPage(genreHeaders, [], 1, [anchor("次へ >>", "?page=2")]);
+    Object.assign(page.doc, { querySelector: () => ({ value: "fixture-current" }) });
+    const { requests } = stubKoanPages({
+      [BOARD_URL]: boardPage(unreadHeaders, [], 0, genreLinks()).doc, [genreUrl(0)]: page.doc,
+    });
+    expect(await resolveNoticeUrl(target)).toBe(href.replace("fixture-old", "fixture-current"));
+    expect(requests).toHaveLength(2);
+  });
+
+  it("looks up a read notice on its genre page without requesting the detail", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const target = notice("read", { live: true, href: detailHref("read") });
+    const root = boardPage(unreadHeaders, [], 0, genreLinks());
+    const page = boardPage(genreHeaders, [genreRow("read")], 1);
+    const { requests } = stubKoanPages({ [BOARD_URL]: root.doc, [genreUrl(0)]: page.doc });
+    const pending = resolveNoticeUrl(target);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toBe(detailHref("read", "fixture-live"));
+    expect(requests.map(({ url }) => url)).toEqual([BOARD_URL, genreUrl(0)]);
+  });
+
   it("treats an unexpired null result as a negative cache hit", async () => {
     const values = stubLocalStorage();
     const target = notice("negative");
@@ -736,30 +1136,30 @@ describe("notice URL cache", () => {
     const key = "koan-plus-notice-url-cache-v1";
     const expiresAt = Date.now() + 60_000;
     values.set(key, JSON.stringify({
-      expired: { url: detailHref("expired"), expiresAt: Date.now() - 1 },
+      expired: { url: stableHref("expired"), expiresAt: Date.now() - 1 },
       foreign: { url: "https://example.invalid/notice", expiresAt },
       ...Object.fromEntries(Array.from({ length: 200 }, (_, index) => [
-        `prior-${index}`, { url: detailHref(`prior-${index}`), expiresAt },
+        `prior-${index}`, { url: stableHref(`prior-${index}`), expiresAt },
       ])),
     }));
-    const root = boardPage(unreadHeaders, [unreadRow("unread-neighbor")], 0, genreLinks());
+    const root = boardPage(unreadHeaders, [stableUnreadRow("unread-neighbor")], 0, genreLinks());
     const next = `${genreUrl(0)}&page=2`;
-    const first = boardPage(genreHeaders, [genreRow("page-one")], 1, [anchor("次へ >>", next)]);
-    const second = boardPage(genreHeaders, [genreRow("target"), genreRow("page-two"), {
-      ...genreRow("external"), href: "https://example.invalid/notice",
+    const first = boardPage(genreHeaders, [stableGenreRow("page-one")], 1, [anchor("次へ >>", next)]);
+    const second = boardPage(genreHeaders, [stableGenreRow("target"), stableGenreRow("page-two"), {
+      ...stableGenreRow("external"), href: "https://example.invalid/notice",
     }], 1);
     const { requests, fetch } = stubKoanPages({
       [BOARD_URL]: root.doc, [genreUrl(0)]: first.doc, [next]: second.doc,
     });
-    const targets = ["target", "unread-neighbor", "page-one", "page-two"].map((id) => notice(id, { href: detailHref(id) }));
+    const targets = ["target", "unread-neighbor", "page-one", "page-two"].map((id) => notice(id, { href: stableHref(id) }));
     const pending = resolveNoticeUrl(targets[0]);
     const concurrent = resolveNoticeUrl(targets[0]);
     await vi.runAllTimersAsync();
-    await expect(pending).resolves.toBe(detailHref("target", "fixture-live"));
-    await expect(concurrent).resolves.toBe(detailHref("target", "fixture-live"));
+    await expect(pending).resolves.toBe(stableHref("target", "fixture-live"));
+    await expect(concurrent).resolves.toBe(stableHref("target", "fixture-live"));
     for (const target of targets) await expect(resolveNoticeUrl(target)).resolves.toBe(target.href.replace("fixture-old", "fixture-live"));
     expect(requests.map(({ url }) => url)).toEqual([BOARD_URL, genreUrl(0), next]);
-    expect(requests.slice(1).map(({ startedAt }, index) => startedAt - requests[index].startedAt)).toEqual([750, 750]);
+    expect(requests.slice(1).map(({ startedAt }, index) => startedAt - requests[index].startedAt)).toEqual([0, 0]);
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(cleanupKey).toHaveBeenCalledTimes(1);
     expect(write.mock.calls.filter(([entry]) => entry === key)).toHaveLength(1);
@@ -775,29 +1175,29 @@ describe("notice URL cache", () => {
     vi.useFakeTimers();
     const values = stubLocalStorage();
     const cacheKey = "koan-plus-notice-url-cache-v1";
-    const target = notice("target", { href: detailHref("target") });
-    const negative = notice("previous-miss", { href: detailHref("previous-miss") });
-    const expired = notice("expired-miss", { href: detailHref("expired-miss") });
+    const target = notice("target", { href: stableHref("target") });
+    const negative = notice("previous-miss", { href: stableHref("previous-miss") });
+    const expired = notice("expired-miss", { href: stableHref("expired-miss") });
     const expiresAt = Date.now() + 60_000;
     const previous = { url: null, expiresAt };
     values.set(cacheKey, JSON.stringify({
       [noticeKey(negative)]: previous,
       ...Object.fromEntries(Array.from({ length: 199 }, (_, index) => [
-        noticeKey(notice(`old-${index}`, { href: detailHref(`old-${index}`) })),
-        { url: detailHref(`old-${index}`), expiresAt },
+        noticeKey(notice(`old-${index}`, { href: stableHref(`old-${index}`) })),
+        { url: stableHref(`old-${index}`), expiresAt },
       ])),
       [noticeKey(expired)]: { url: null, expiresAt: Date.now() - 1 },
     }));
     const root = boardPage(unreadHeaders, [], 0, genreLinks());
     const pageUrls = Array.from({ length: 12 }, (_, index) => index ? `${genreUrl(0)}&page=${index + 1}` : genreUrl(0));
     const pages = Object.fromEntries(pageUrls.map((url, index) => {
-      const rows = Array.from({ length: 24 }, (_, row) => genreRow(`sibling-${index}-${row}`));
-      if (found && index === pageUrls.length - 1) rows.unshift(genreRow("target"));
+      const rows = Array.from({ length: 24 }, (_, row) => stableGenreRow(`sibling-${index}-${row}`));
+      if (found && index === pageUrls.length - 1) rows.unshift(stableGenreRow("target"));
       const links = index < pageUrls.length - 1 ? [anchor("次へ >>", pageUrls[index + 1])] : [];
       return [url, boardPage(genreHeaders, rows, 1, links).doc];
     }));
     const { requests } = stubKoanPages({ [BOARD_URL]: root.doc, ...pages });
-    const expected = found ? detailHref("target", "fixture-live") : null;
+    const expected = found ? stableHref("target", "fixture-live") : null;
     const pending = resolveNoticeUrl(target);
     await vi.runAllTimersAsync();
     await expect(pending).resolves.toBe(expected);
@@ -807,7 +1207,7 @@ describe("notice URL cache", () => {
     expect(stored[noticeKey(target)].url).toBe(expected);
     expect(stored[noticeKey(negative)]).toEqual(previous);
     expect(stored[noticeKey(expired)]).toBeUndefined();
-    const previousTarget = notice("old-198", { href: detailHref("old-198") });
+    const previousTarget = notice("old-198", { href: stableHref("old-198") });
     expect(getKnownNoticeUrl(previousTarget)).toBe(previousTarget.href);
     await expect(resolveNoticeUrl(negative)).resolves.toBeNull();
     await expect(resolveNoticeUrl(target)).resolves.toBe(expected);
@@ -822,15 +1222,15 @@ describe("notice URL cache", () => {
     values.set(cacheKey, JSON.stringify(Object.fromEntries(negatives.map((entry) => [
       noticeKey(entry), { url: null, expiresAt },
     ]))));
-    const target = notice("target", { href: detailHref("target") });
-    const root = boardPage(unreadHeaders, [unreadRow("target"), unreadRow("sibling")], 0, genreLinks());
+    const target = notice("target", { href: stableHref("target") });
+    const root = boardPage(unreadHeaders, [stableUnreadRow("target"), stableUnreadRow("sibling")], 0, genreLinks());
     const { fetch } = stubKoanPages({ [BOARD_URL]: root.doc });
-    await expect(resolveNoticeUrl(target)).resolves.toBe(detailHref("target", "fixture-live"));
+    await expect(resolveNoticeUrl(target)).resolves.toBe(stableHref("target", "fixture-live"));
     const stored = JSON.parse(values.get(cacheKey)!);
     expect(Object.keys(stored)).toHaveLength(200);
     expect(stored[noticeKey(negatives[0])]).toBeUndefined();
     for (const entry of negatives.slice(1)) expect(stored[noticeKey(entry)]).toEqual({ url: null, expiresAt });
-    expect(getKnownNoticeUrl(target)).toBe(detailHref("target", "fixture-live"));
+    expect(getKnownNoticeUrl(target)).toBe(stableHref("target", "fixture-live"));
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -838,23 +1238,34 @@ describe("notice URL cache", () => {
     vi.useFakeTimers();
     const values = stubLocalStorage();
     const root = boardPage(unreadHeaders, [], 0, genreLinks());
-    const genre = boardPage(genreHeaders, [genreRow("neighbor")], 1, [anchor("次へ >>", detailHref("trap", "fixture-live"))]);
+    const genre = boardPage(genreHeaders, [stableGenreRow("neighbor")], 1, [anchor("次へ >>", stableHref("trap", "fixture-live"))]);
     const { requests } = stubKoanPages({ [BOARD_URL]: root.doc, [genreUrl(0)]: genre.doc });
-    const target = notice("target", { href: detailHref("target") });
+    const target = notice("target", { href: stableHref("target") });
     const pending = expect(resolveNoticeUrl(target)).rejects.toThrow("掲示一覧の移動リンクを確認できませんでした。");
     await vi.runAllTimersAsync();
     await pending;
     expect(requests.map(({ url }) => url)).toEqual([BOARD_URL, genreUrl(0)]);
-    expect(getKnownNoticeUrl(notice("neighbor", { href: detailHref("neighbor") }))).toBe(detailHref("neighbor", "fixture-live"));
+    expect(getKnownNoticeUrl(notice("neighbor", { href: stableHref("neighbor") }))).toBe(stableHref("neighbor", "fixture-live"));
     expect(JSON.parse(values.get("koan-plus-notice-url-cache-v1")!)).not.toHaveProperty(noticeKey(target));
   });
 });
 
 describe("grades table parsing", () => {
-  it("indexes all grade headers once while retaining table precedence and official totals", async () => {
+  it.each([403, 429, 503])("does not bypass HTTP %i by opening a tab", async status => {
     stubLocalStorage();
-    const historyHeaders = ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"];
-    const creditHeaders = ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"];
+    stubKoanPages({});
+    const sendMessage = vi.fn(async (_message: { type: string }) => ({ ok: true }));
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    vi.stubGlobal("fetch", async (url: string) => ({ url, ok: false, status }));
+    await expect(refreshGrades()).rejects.toMatchObject({ status });
+    expect(sendMessage.mock.calls.map(([m]) => m.type)).toEqual(["request-wait", "request-wait"]);
+  });
+
+  it.each(["ja", "en", "tab", "post-auth"])("indexes grade headers once and retains table precedence and official totals (%s)", async language => {
+    const english = language === "en";
+    stubLocalStorage();
+    const historyHeaders = english ? ["Course Code", "Course Title", "Instructor", "grade in words", "Pass/Fail"] : ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"];
+    const creditHeaders = english ? ["Course Detail-Category", "Course Sub-category", "Course Name", "Credits", "Pass/Fail"] : ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"];
     const textCells = (values: string[]) => values.map((textContent) => ({ textContent }));
     const table = (headers: string[], rows: string[][], total?: string) => ({
       querySelectorAll: vi.fn((selector: string) => selector === "th"
@@ -864,12 +1275,12 @@ describe("grades table parsing", () => {
     const wrapper = table([...historyHeaders, "別の見出し"], [["", "FIXTURE0", "合成不要", "", "", "", "2026", "S", "合"]]);
     const history = table(historyHeaders, [["", "FIXTURE1", "合成成績科目", "", "", "合成教員", "2026", "S", "合"]]);
     const credits = table(creditHeaders, [
-      ["", "合成区分", "基礎", "合成修得科目", "", "", "2", "2026", "秋", "A", "合"],
-      ["", "合成区分", "基礎", "合成不合格科目", "", "", "3", "2026", "秋", "F", "否"],
+      ["", "合成区分", "基礎", "合成修得科目", "", "", "2", "2026", "秋", "A", english ? "Pass" : "合"],
+      ["", "合成区分", "基礎", "合成不合格科目", "", "", "3", "2026", "秋", "F", english ? "Fail" : "否"],
     ]);
-    const term = table(["年度", "学期", "ＧＰＡ", "計算日時"], [["2026", "秋", "3.20", ""]]);
-    const cumulative = table(["ＧＰＡ", "計算日時"], [["3.50", ""]]);
-    const total = table(["修得単位数"], [], "42 単位");
+    const term = table(english ? ["Year", "Semester", "GPA", "Date/time calculated"] : ["年度", "学期", "ＧＰＡ", "計算日時"], [["2026", "秋", "3.20", ""]]);
+    const cumulative = table(english ? ["GPA", "Date/time calculated"] : ["ＧＰＡ", "計算日時"], [["3.50", ""]]);
+    const total = table([english ? "Credits Earned" : "修得単位数"], [], english ? "42 credits" : "42 単位");
     const historyTables = vi.fn(() => [wrapper, history]);
     const creditTables = vi.fn(() => [credits, term, cumulative, total]);
     const input = { value: "fixture-flow", closest: () => form };
@@ -880,10 +1291,21 @@ describe("grades table parsing", () => {
       history: { querySelectorAll: (selector: string) => selector === "table" ? historyTables() : [] } as unknown as Document,
       credits: { querySelectorAll: (selector: string) => selector === "table" ? creditTables() : [] } as unknown as Document,
     });
-    const responses = ["form", "history", "form", "credits"];
-    const sendMessage = vi.fn(async ({ request }: { request: { url: string } }) => ({
-      ok: true, tabId: 4, response: { ok: true, url: request.url, text: responses.shift() },
+    const direct: string[] = [];
+    const posts = ["history", "credits"];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
+      direct.push(url);
+      const text = options.method === "POST" ? posts.shift() : "form";
+      const denied = language === "tab" || language === "post-auth" && text === "credits";
+      return { ok: !denied, status: denied ? 401 : 200, url, text: async () => text };
     }));
+    const responses = language === "post-auth" ? ["form", "credits"] : ["form", "history", "form", "credits"];
+    const tabs: string[] = [];
+    const sendMessage = vi.fn(async ({ type, request }) => {
+      if (type === "request-wait") return { ok: true };
+      tabs.push(request.url);
+      return { ok: true, tabId: 4, response: { ok: true, url: request.url, text: responses.shift() } };
+    });
     vi.stubGlobal("chrome", { runtime: { sendMessage } });
 
     const result = await refreshGrades(undefined, 3);
@@ -895,12 +1317,12 @@ describe("grades table parsing", () => {
       courses: [{ course: "合成修得科目", credits: 2 }],
       groups: [{ name: "基礎", credits: 2, courses: [{ course: "合成修得科目" }] }],
     });
-    expect(sendMessage.mock.calls.map(([{ request }]) => request.url)).toEqual([
-      GRADE_HISTORY_URL, new URL(GRADE_HISTORY_URL).origin + "/campusweb/campussquare.do",
-      CREDIT_STATUS_URL, new URL(CREDIT_STATUS_URL).origin + "/campusweb/campussquare.do",
-    ]);
+    const post = new URL("campussquare.do", BOARD_URL).href;
+    expect(direct).toEqual([GRADE_HISTORY_URL, CREDIT_STATUS_URL, ...(language === "tab" ? [] : [post, post])]);
+    expect(tabs).toEqual(language === "tab" ? [GRADE_HISTORY_URL, post, CREDIT_STATUS_URL, post]
+      : language === "post-auth" ? [CREDIT_STATUS_URL, post] : []);
     expect(constructed).toHaveBeenCalledTimes(1);
-    expect(parse).toHaveBeenCalledTimes(4);
+    expect(parse).toHaveBeenCalledTimes(language === "post-auth" ? 5 : 4);
     expect(historyTables).toHaveBeenCalledTimes(1);
     expect(creditTables).toHaveBeenCalledTimes(1);
     for (const item of [wrapper, history, credits, term, cumulative, total]) {

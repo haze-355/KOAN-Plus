@@ -1,10 +1,15 @@
+import { DialogPresence } from "./motion";
+import { useLocale } from "./i18n";
+import { LanguageSelect } from "./DisplayLanguageSetting";
+import { MfaTransfer } from "./LazyMfaTransfer";
 import { AppBrand, Startup } from "./AppBrand";
 import { useCredentialCheck } from "./useCredentialCheck";
 import { type MouseEvent, memo, useCallback, useEffect, useRef, useState } from "react";
+import { extractLegalSections, selectLegalText } from "./i18n/legal";
 import privacyDocument from "../PRIVACY.md?raw";
 import termsDocument from "../TERMS.md?raw";
 import { loadAuthSettings, saveAuthSettings } from "./auth";
-import ThemeToggle, { loadTheme, saveTheme } from "./ThemeToggle";
+import ThemeToggle, { applyTheme, loadTheme, saveTheme } from "./ThemeToggle";
 import { useEscapeKey } from "./useEscapeKey";
 
 type OnboardingProps = {
@@ -20,16 +25,15 @@ function plainLegalText(document: string) {
     .replace(/^- /gm, "• ");
 }
 
-const [, privacyJapanese] = privacyDocument.split("## 日本語");
-const legalText = {
-  terms: plainLegalText(termsDocument),
-  privacy: plainLegalText(privacyJapanese
-    ? `# プライバシーポリシー\n\n${privacyJapanese.trim()}`
-    : privacyDocument),
+const documents = {
+  terms: extractLegalSections(termsDocument),
+  privacy: extractLegalSections(privacyDocument),
 };
 const MemoThemeToggle = memo(ThemeToggle);
 
 export default function Onboarding({ onComplete }: OnboardingProps) {
+  const { t, language, msg, diagnostic } = useLocale();
+  const [transfer, setTransfer] = useState<{ manual: boolean } | null>(null);
   const [theme, setTheme] = useState(loadTheme);
   const [accepted, setAccepted] = useState(false);
   const [legalDocument, setLegalDocument] = useState<LegalDocument | null>(null);
@@ -55,7 +59,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   const toggleTheme = useCallback(() => {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
-    document.documentElement.setAttribute("data-theme", next);
+    applyTheme(next);
   }, [theme]);
 
   const saveCredentials = async (fromManual = false) => {
@@ -85,7 +89,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
       });
       setExistingCredentials(true);
       setPassword("");
-      finish(fromManual);
+      setTransfer({ manual: fromManual });
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     } finally {
@@ -149,6 +153,15 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
 
   if (existingCredentials === null) return <Startup />;
 
+  if (transfer) {
+    const complete = () => {
+      setTransfer(null);
+      finish(transfer.manual);
+    };
+    return <main className="transfer-shell"><MfaTransfer onboarding onSaved={complete} onCancel={complete} /></main>;
+  }
+
+  const legal = legalDocument && selectLegalText(documents[legalDocument], language, legalDocument);
   const blocked = !accepted || saving || check.active || Boolean(legalDocument);
   const hasCredentials = existingCredentials === true;
 
@@ -156,6 +169,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
     <main className="onboarding-shell">
       <header className="onboarding-header">
         <AppBrand />
+        <LanguageSelect compact />
         <MemoThemeToggle onToggle={toggleTheme} theme={theme} />
       </header>
       <form
@@ -169,32 +183,32 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
         }}
       >
         <div className="onboarding-intro">
-          <p>KOAN Plus をはじめる</p>
-          <h1 id="onboarding-title">{hasCredentials ? "利用規約の確認" : "自動ログインを設定"}</h1>
-          <p>大阪大学非公式の拡張機能です。データはこのPC内のみで管理します。</p>
+          <p>{t("KOAN Plus をはじめる")}</p>
+          <h1 id="onboarding-title">{hasCredentials ? t("利用規約の確認") : t("自動ログインを設定")}</h1>
+          <p>{t("大阪大学非公式の拡張機能です。データはこのPC内のみで管理します。")}</p>
         </div>
 
         {hasCredentials ? (
-          <p>保存済みのログイン情報はそのまま利用できます。</p>
+          <p>{t("保存済みのログイン情報はそのまま利用できます。")}</p>
         ) : (
           <>
             <label className="onboarding-field">
-              大阪大学個人ID
+              {t("大阪大学個人ID")}
               <input autoComplete="username" disabled={saving || check.active}
                 onChange={event => { check.reset(); setId(event.target.value); }} value={id} />
             </label>
             <label className="onboarding-field">
-              パスワード
+              {t("パスワード")}
               <input autoComplete="current-password" disabled={saving || check.active}
                 onChange={event => { check.reset(); setPassword(event.target.value); }} type="password" value={password} />
             </label>
             <div className="onboarding-notes">
               <div role="status" className="credential-check">
-                {check.phase === "manual" ? "入力したIDとパスワードは未確認です。大学には送信していません。" : check.message}
+                {check.phase === "manual" ? t("入力したIDとパスワードは未確認です。大学には送信していません。") : check.message}
                 {check.diagnostic && <code> {check.diagnostic}</code>}
               </div>
-              {check.phase === "manual" && <p>別タブで手動ログインするか、下のボタンで確認タブを閉じて自動ログインを試せます。失敗した場合は設定で修正できます。</p>}
-              <p>認証情報は暗号化してこのPCに保存されます（共有PCでは非推奨）</p>
+              {check.phase === "manual" && <p>{t("別タブで手動ログインするか、下のボタンで確認タブを閉じて自動ログインを試せます。失敗した場合は設定で修正できます。")}</p>}
+              <p>{t("認証情報は暗号化してこのPCに保存されます（共有PCでは非推奨）")}</p>
             </div>
           </>
         )}
@@ -205,37 +219,38 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
             setAccepted(event.target.checked);
           }} type="checkbox" />
           <span>
-            <button type="button" onClick={event => openLegalDocument(event, "terms")}>利用規約</button>・
-            <button type="button" onClick={event => openLegalDocument(event, "privacy")}>プライバシーポリシー</button>に同意する
+            {msg.consent.before}
+            <button type="button" onClick={event => openLegalDocument(event, "terms")}>{t("利用規約")}</button>{msg.consent.between}
+            <button type="button" onClick={event => openLegalDocument(event, "privacy")}>{t("プライバシーポリシー")}</button>{msg.consent.after}
           </span>
         </label>
 
-        {status && <p className="onboarding-status" role="alert">{status}</p>}
+        {status && <p className="onboarding-status" role="alert">{diagnostic(status, "保存できませんでした。")}</p>}
         <div className="onboarding-actions">
           {check.phase === "manual" ? (
             <button className="primary-action credential-submit" type="button"
               disabled={!accepted || saving || Boolean(legalDocument)}
               onClick={() => void saveCredentials(true)}>
-              {saving ? "確認を終了中…" : "未確認のまま保存して自動ログイン"}
+              {saving ? t("確認を終了中…") : t("未確認のまま保存して自動ログイン")}
             </button>
           ) : (
             <button className="primary-action credential-submit"
               disabled={blocked || (!hasCredentials && (!id.trim() || !password || existingCredentials === "unknown"))}
               type="submit">
-              {hasCredentials ? "同意して利用開始" : saving ? "保存中…" : check.confirmLabel}
+              {hasCredentials ? t("同意して利用開始") : saving ? t("保存中…") : check.confirmLabel}
             </button>
           )}
           {!hasCredentials && (
             <button type="button" disabled={!accepted || saving || Boolean(legalDocument)} onClick={() => {
               check.reset();
               finish();
-            }}>保存せずにはじめる</button>
+            }}>{t("保存せずにはじめる")}</button>
           )}
         </div>
       </form>
 
-      {legalDocument && (
-        <div className="onboarding-modal-overlay" onMouseDown={() => setLegalDocument(null)}>
+      <DialogPresence>{legalDocument && legal && (
+        <div className="onboarding-modal-overlay" onClick={() => setLegalDocument(null)}>
           <section
             aria-labelledby={`legal-${legalDocument}-title`}
             aria-modal="true"
@@ -243,16 +258,16 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
             ref={legalDialogRef}
             role="dialog"
             tabIndex={-1}
-            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
           >
             <header>
-              <h2 id={`legal-${legalDocument}-title`}>{legalDocument === "terms" ? "利用規約" : "プライバシーポリシー"}</h2>
-              <button aria-label="閉じる" onClick={() => setLegalDocument(null)} type="button">閉じる</button>
+              <h2 id={`legal-${legalDocument}-title`}>{legalDocument === "terms" ? t("利用規約") : t("プライバシーポリシー")}</h2>
+              <button aria-label={t("閉じる")} onClick={() => setLegalDocument(null)} type="button">{t("閉じる")}</button>
             </header>
-            <pre>{legalText[legalDocument]}</pre>
+            <pre lang={legal.language}>{plainLegalText(legal.body)}</pre>
           </section>
         </div>
-      )}
+      )}</DialogPresence>
     </main>
   );
 }

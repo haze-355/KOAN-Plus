@@ -8,6 +8,19 @@ const idp = { url: "https://ou-idp.auth.osaka-u.ac.jp/idp/synthetic", tab: { id:
 afterEach(() => vi.useRealTimers());
 
 describe("response evidence", () => {
+  it("skips HTML work for JSON while preserving authentication redirects", () => {
+    const normalize = vi.spyOn(String.prototype, "normalize");
+    try {
+      for (const text of ['  {"html":"<h1>Maintenance</h1>"}', '\n ["<input type=password>"]']) {
+        expect(policy.pageFailure(text, portal)).toBeNull();
+        expect(policy.pageFailure(text, idp.url)).toMatchObject({ kind: "authentication" });
+      }
+      expect(normalize).not.toHaveBeenCalled();
+    } finally {
+      normalize.mockRestore();
+    }
+    expect(policy.pageFailure("  <h1>Maintenance</h1>", portal)).toMatchObject({ kind: "maintenance" });
+  });
   it.each([[401, "authentication"], [403, "permission"], [404, "unavailable"], [429, "limited"], [503, "maintenance"], [500, "network"]])("classifies HTTP %i as %s", (status, kind) => {
     expect(policy.httpFailure(status)).toMatchObject({ kind, status });
   });
@@ -32,6 +45,58 @@ describe("response evidence", () => {
 });
 
 describe("durable waits and authentication submission", () => {
+  it("bypasses unrelated queued work and invalidates waits on external local changes", async () => {
+    const key = "koan-plus-server-waits-v1", saved = {}, area = memoryArea(saved);
+    let changed, unblock;
+    vi.stubGlobal("chrome", { storage: { local: area, onChanged: { addListener(fn) { changed = fn; } } } });
+    try {
+      const state = policy.createRequestState(area);
+      await state.check("cle");
+      changed({ [key]: {} }, "session");
+      area.get.mockImplementationOnce(() => new Promise(resolve => { unblock = resolve; }));
+      const pending = state.pending();
+      await state.observe("cle", 0);
+      await state.check("koan");
+      expect(area.get).toHaveBeenCalledTimes(2);
+      unblock({});
+      await pending;
+      saved[key] = { cle: Date.now() + 60000, koan: 0 };
+      changed({ [key]: { newValue: saved[key] } }, "local");
+      await expect(state.check("cle")).rejects.toMatchObject({ kind: "limited" });
+      saved[key] = "invalid";
+      changed({ [key]: {} }, "local");
+      await expect(state.check("cle")).rejects.toMatchObject({ kind: "storage" });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("discards an in-flight snapshot when a newer wait arrives", async () => {
+    const key = "koan-plus-server-waits-v1", area = memoryArea();
+    let changed;
+    vi.stubGlobal("chrome", { storage: { local: area, onChanged: { addListener(fn) { changed = fn; } } } });
+    try {
+      const state = policy.createRequestState(area);
+      const latest = { cle: Date.now() + 60000, koan: 0 };
+      area.get.mockImplementationOnce(async () => {
+        changed({ [key]: { newValue: latest } }, "local");
+        return {};
+      }).mockResolvedValueOnce({ [key]: latest });
+      await expect(state.check("cle")).rejects.toMatchObject({ kind: "limited", retryAt: latest.cle });
+      expect(area.get).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("does not bypass a newly queued wait or a failed write after warming the cache", async () => {
+    const area = memoryArea(), state = policy.createRequestState(area);
+    await state.check("cle");
+    const until = Date.now() + 60000;
+    const write = state.observe("cle", until);
+    await expect(state.check("cle")).rejects.toMatchObject({ kind: "limited", retryAt: until });
+    await write;
+    area.set.mockRejectedValueOnce(new Error("synthetic failure"));
+    await expect(state.observe("cle", until + 1)).rejects.toMatchObject({ kind: "storage" });
+    await expect(state.check("koan")).rejects.toMatchObject({ kind: "storage" });
+  });
+
   it("keeps the longest service wait after reconstruction and isolates the other service", async () => {
     const saved = {}, area = memoryArea(saved);
     let state = policy.createRequestState(area);

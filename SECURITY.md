@@ -41,7 +41,7 @@ Examples of in-scope issues include:
 - unauthorized script execution caused by the extension;
 - vulnerabilities in bundled runtime dependencies.
 
-Out of scope are vulnerabilities in Osaka University systems themselves,
+Out of scope are vulnerabilities in the systems of the University of Osaka themselves,
 social engineering, denial-of-service testing against university services, and
 reports that require accessing another person's account without permission.
 

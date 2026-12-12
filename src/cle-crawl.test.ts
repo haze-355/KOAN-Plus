@@ -6,6 +6,7 @@ const url = (page: number) => `${origin}/list?limit=1&offset=${page - 1}`;
 function fixture(rows = [["one"], ["two"], ["three"], ["four"], ["five"], ["six"]]) {
   let saved: CleListCrawl | undefined;
   const requests: number[] = [];
+  const saves: number[] = [];
   const model = { rows, failAt: 0, cycle: false, malformed: false, rejectSave: false };
   const run = (maxPages = 4, ownerHash = "synthetic-owner") => crawlCleList(url(1), {
     ownerHash, previous: saved, maxPages, label: "合成一覧", check: () => {},
@@ -25,14 +26,38 @@ function fixture(rows = [["one"], ["two"], ["three"], ["four"], ["five"], ["six"
     },
     save: state => {
       if (model.rejectSave) return false;
+      saves.push(state.visited.length);
       saved = JSON.parse(JSON.stringify(state));
       return true;
     },
   });
-  return { model, run, requests, saved: () => saved };
+  return { model, run, requests, saves, saved: () => saved };
 }
 
 describe("durable CLE list pages", () => {
+  it("coalesces page writes and upgrades legacy row signatures while checking the boundary", async () => {
+    const f = fixture();
+    await expect(f.run()).rejects.toThrow("上限");
+    expect(f.saves).toEqual([4]);
+    const old = f.saved()!;
+    expect(old.signatures.every(value => /^h1:[0-9a-f]{1,8}:[0-9a-f]{1,8}$/.test(value))).toBe(true);
+    old.signatures = old.rows.map(row => JSON.stringify([row]));
+    old.head = old.signatures[0];
+    old.boundary = old.signatures[3];
+    f.requests.length = 0;
+    expect(await f.run()).toHaveLength(6);
+    expect(f.requests).toEqual([1, 4, 5, 6]);
+    expect(f.saves).toEqual([4, 6]);
+    expect(f.saved()?.signatures.every(value => value.startsWith("h1:"))).toBe(true);
+  });
+
+  it("rejects a nonadjacent repeated page after resuming", async () => {
+    const f = fixture([["one"], ["two"], ["three"], ["one"]]);
+    await expect(f.run(3)).rejects.toThrow("上限");
+    await expect(f.run()).rejects.toThrow("同じページ");
+    expect(f.saved()?.restart).toBe(true);
+  });
+
   it("resumes saved pages after reconstruction with no more requests than restarting", async () => {
     const f = fixture();
     await expect(f.run()).rejects.toMatchObject({ results: [{ id: "one" }, { id: "two" }, { id: "three" }, { id: "four" }] });

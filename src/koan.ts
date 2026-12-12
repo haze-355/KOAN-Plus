@@ -1,6 +1,11 @@
+import { withoutInlineHandlers } from "./parser-html";
+import {
+  boardGenreKey, boardGenres, boardHeader, boardHeaders, gradeHeader, isNextBoardPage,
+  koanPeriod, scheduleEntry, surveyHeader,
+} from "./koan-labels";
 import { MANUAL_REFRESH_TTL_MS } from "./sync";
-import { httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
-import { loadCache, saveCache, loadGradesCache } from "./storage";
+import { isAuthenticationError, httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
+import { KOAN_CACHE_KEY, loadCache, saveCache, loadGradesCache } from "./storage";
 import { applyCacheOwnership, documentCacheOwner, ownerView, type CacheOwnership } from "./cache-owner";
 import { groupCredits } from "./grades";
 
@@ -23,7 +28,8 @@ export const FUTURE_CHANGES_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 export const SURVEYS_REFRESH_TTL_MS = 30 * 60 * 1000;
 export const COURSES_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15 * 1000;
-const BOARD_REQUEST_GAP_MS = 750;
+const CHECKPOINT_INTERVAL_MS = 2500;
+const japanese = new Intl.Collator("ja");
 const MAX_BOARD_PAGES_PER_GENRE = 12;
 const MAX_BOARD_TRAVERSE_PAGES_PER_GENRE = 100;
 const SCHEDULE_RANGE_WEEKS = 8;
@@ -57,21 +63,7 @@ const KOAN_LOGIN_REQUIRED = "KOANにログインしてから更新してくだ�
 export const NOTICE_CACHE_WARNING_THRESHOLD = 4_000;
 export const NOTICE_CACHE_MAX_ITEMS = 5_000;
 
-export const GENRES = [
-  "授業",
-  "個別連絡",
-  "教務",
-  "副専攻・副ﾌﾟﾛｸﾞﾗﾑ",
-  "教職",
-  "奨学支援",
-  "ｷｬﾘｱ支援",
-  "学生生活",
-  "留学生向け",
-  "海外留学",
-  "その他",
-];
-
-
+export const GENRES = Object.keys(boardGenres);
 
 export type ScheduleItem = {
   date?: string;
@@ -88,6 +80,8 @@ export type CourseRegistration = {
   day: string;
   period: string;
   teacherAndRoom: string;
+  teacher?: string;
+  room?: string;
   syllabusUrl: string;
   isIntensive?: boolean;
 };
@@ -104,6 +98,8 @@ export type KoanSurvey = {
   kind: "course" | "general";
 };
 export type Notice = {
+  course?: string;
+  slot?: string;
   title: string;
   href: string;
   genre: string;
@@ -211,8 +207,6 @@ function emptyKoanData(data: KoanData): KoanData {
 export function visibleKoanData(data: KoanData, owner = data.ownerHash) {
   return ownerView(data, emptyKoanData(data), KOAN_OWNER_RESOURCES, owner);
 }
-const pause = (milliseconds: number) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
 const htmlRequests = new Map<string, Promise<{ doc: Document; url: string }>>();
 const noticeResolveRequests = new Map<string, Promise<string | null>>();
 let htmlParser: DOMParser | undefined;
@@ -223,7 +217,7 @@ function parseHtml(html: string) {
     htmlParserConstructor = DOMParser;
     htmlParser = new DOMParser();
   }
-  return htmlParser.parseFromString(html, "text/html");
+  return htmlParser.parseFromString(withoutInlineHandlers(html, { keepKoanClicks: true }), "text/html");
 }
 
 function isValidKoanDate(year: number, month: number, day: number) {
@@ -251,6 +245,15 @@ function formatDateKey(date: Date) {
   ].join("-");
 }
 
+function validCachedNotice(notice: Notice) {
+  const href = notice?.href;
+  if (typeof href !== "string") return false;
+  // The slash ends the authority. Check other spellings with the URL parser.
+  if (href.startsWith("https://koan.osaka-u.ac.jp/") && !/[\s\x00-\x1f\x7f]/.test(href)) return true;
+  try { requireKoanUrl(href); return true; }
+  catch { return false; }
+}
+
 function requireKoanUrl(url: string | URL) {
   const parsed = typeof url === "string" ? new URL(url) : url;
   if (parsed.protocol !== "https:" || parsed.origin !== "https://koan.osaka-u.ac.jp") {
@@ -258,7 +261,7 @@ function requireKoanUrl(url: string | URL) {
   }
 }
 
-async function fetchHtml(url: string, options?: RequestInit) {
+async function fetchHtml(url: string, options?: RequestInit): Promise<{ doc: Document; url: string; tabId?: number }> {
   requireKoanUrl(url);
   const method = options?.method || "GET";
   const key = method === "GET" ? url : "";
@@ -629,7 +632,7 @@ async function fetchHtmlFromKoanTab(
   url: string,
   options?: RequestInit,
   tabId?: number,
-) {
+): ReturnType<typeof fetchHtml> {
   requireKoanUrl(url);
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     throw new Error("成績取得はChrome拡張機能から実行してください。");
@@ -646,8 +649,8 @@ async function fetchHtmlFromKoanTab(
   if (!result.ok || !result.response) {
     throw responseFailure(result);
   }
-  const failure = httpFailure(result.response.status, serverRetryAt(result.response.retryAfter))
-    || pageFailure(result.response.text, result.response.url);
+  // The worker already applied pageFailure before returning the HTML.
+  const failure = httpFailure(result.response.status, serverRetryAt(result.response.retryAfter));
   if (failure) throw failure;
   if (!result.response.ok) {
     throw new Error(`KOANの取得に失敗しました (${result.response.status})。`);
@@ -666,7 +669,7 @@ function indexTables(doc: Document) {
     const cells = table.querySelectorAll("th");
     const headers = new Set<string>();
     for (const cell of cells) {
-      const header = normalize(cell.textContent);
+      const header = gradeHeader(normalize(cell.textContent));
       if (header === "修得単位数") creditsTotalHeading ??= cell;
       headers.add(header);
     }
@@ -721,80 +724,41 @@ function hasPortalBodyMarkup(html: string) {
   return false;
 }
 
-function requireElement(doc: Document, selector: string, label: string) {
-  if (!doc.querySelector(selector)) {
-    throw new Error(`${label}の画面構造を確認できませんでした。以前のデータを保持します。`);
-  }
-}
-
 function parseSchedule(doc: Document): ScheduleItem[] {
   const list = doc.querySelector(".mysch-portlet-list");
   if (!list) return [];
   return [...list.querySelectorAll("li")]
     .map((item) => normalize(item.textContent))
     .filter(Boolean)
-    .map((text) => {
-      const match = text.match(/^(\d+)限:\s*(.+?)(?:\s*@\s*(.+))?$/);
-      return match
-        ? {
-          period: `${match[1]}限`,
-          title: match[2],
-          room: match[3] || "",
-          kind: "course" as const,
-        }
-        : {
-          period: "",
-          title: text,
-          room: "",
-          kind: text.startsWith("[休日]") ? "holiday" as const : "other" as const,
-        };
-    });
+    .map(scheduleEntry);
 }
 
 function calendarDate(cell: Element) {
-  const onclick = cell.querySelector(".cal-head-img a")?.getAttribute("onclick") || "";
+  const onclick = cell.querySelector(".cal-head-img a")?.getAttribute("data-kp-click") || "";
   const match = onclick.match(/addSchedule\((\d{4})(\d{2})(\d{2})\)/);
   return match && isValidKoanDate(Number(match[1]), Number(match[2]), Number(match[3]))
     ? `${match[1]}-${match[2]}-${match[3]}` : "";
 }
 
-function parseWeeklySchedule(doc: Document): ScheduleItem[] {
-  const calendar = doc.getElementById("schedule-calender");
-  if (!calendar) return [];
-  return [...calendar.querySelectorAll(":scope > tbody > tr > td")]
-    .flatMap((cell) => {
-      const date = calendarDate(cell);
-      if (!date) return [];
-      return [...cell.querySelectorAll(".cal-content .kaiko")]
-        .map((item) => normalize(item.textContent))
-        .filter(Boolean)
-        .map((text) => {
-          const match = text.match(/^(\d+)限:\s*(.+?)(?:\s*@\s*(.+))?$/);
-          return match
-            ? {
-              date,
-              period: `${match[1]}限`,
-              title: match[2],
-              room: match[3] || "",
-              kind: "course" as const,
-            }
-            : {
-              date,
-              period: "",
-              title: text,
-              room: "",
-              kind: text.startsWith("[休日]") ? "holiday" as const : "other" as const,
-            };
-        });
-    });
-}
+type SchedulePage = { items: ScheduleItem[]; start: string; end: string };
 
-function maxCalendarDate(doc: Document) {
-  const dates = [...doc.querySelectorAll("#schedule-calender > tbody > tr > td")]
-    .map(calendarDate)
-    .filter(Boolean)
-    .map((date) => parseDateKey(date).getTime());
-  return dates.length ? Math.max(...dates) : 0;
+function parseSchedulePage(doc: Document): SchedulePage {
+  const calendar = doc.getElementById("schedule-calender");
+  if (!calendar) throw new Error("時間割の画面構造を確認できませんでした。以前のデータを保持します。");
+  const items: ScheduleItem[] = [];
+  let start = "", end = "";
+  for (const cell of calendar.querySelectorAll(":scope > tbody > tr > td")) {
+    const date = calendarDate(cell);
+    if (!date) continue;
+    // Empty days also count towards coverage and replace cached entries.
+    if (!start || date < start) start = date;
+    if (date > end) end = date;
+    for (const item of cell.querySelectorAll(".cal-content .kaiko")) {
+      const text = normalize(item.textContent);
+      if (text) items.push({ date, ...scheduleEntry(text) });
+    }
+  }
+  return { items, start, end };
 }
 
 async function submitScheduleEvent(doc: Document, eventId: string) {
@@ -818,40 +782,31 @@ async function submitScheduleEvent(doc: Document, eventId: string) {
   });
 }
 
-async function fetchScheduleRange(includeFuture: boolean) {
-  const pages: Document[] = [];
+async function fetchScheduleRange(includeFuture: boolean, onFirst?: (page: SchedulePage) => void) {
+  const pages: SchedulePage[] = [];
   let page = await fetchHtml(SCHEDULE_URL);
   const horizon = addDays(new Date(), SCHEDULE_RANGE_WEEKS * 7).getTime();
   for (let index = 0; index < MAX_SCHEDULE_MONTH_PAGES; index += 1) {
-    requireElement(page.doc, "#schedule-calender", "時間割");
-    pages.push(page.doc);
-    if (!includeFuture || maxCalendarDate(page.doc) >= horizon ||
-        index === MAX_SCHEDULE_MONTH_PAGES - 1) break;
-    page = await submitScheduleEvent(page.doc, "setNextMonth");
+    const parsed = parseSchedulePage(page.doc);
+    pages.push(parsed);
+    if (index === 0) onFirst?.(parsed);
+    if (!includeFuture || (parsed.end && parseDateKey(parsed.end).getTime() >= horizon)) return pages;
+    if (index + 1 < MAX_SCHEDULE_MONTH_PAGES) {
+      page = await submitScheduleEvent(page.doc, "setNextMonth");
+    }
   }
-  if (includeFuture && maxCalendarDate(pages[pages.length - 1]) < horizon) {
-    throw new Error("時間割を8週間先まで取得できませんでした。以前のデータを保持します。");
-  }
-  return pages;
-}
-
-function calendarRange(doc: Document) {
-  const dates = [...doc.querySelectorAll("#schedule-calender > tbody > tr > td")]
-    .map(calendarDate)
-    .filter(Boolean)
-    .sort();
-  return dates.length ? { start: dates[0], end: dates[dates.length - 1] } : null;
+  throw new Error("時間割を8週間先まで取得できませんでした。以前のデータを保持します。");
 }
 
 function mergeCurrentSchedule(
-  currentPages: Document[],
+  currentPages: SchedulePage[],
   previousSchedule: ScheduleItem[],
   includeFuture: boolean,
 ) {
-  const fetched = mergeSchedule(currentPages.flatMap(parseWeeklySchedule));
-  if (includeFuture || !currentPages.length) return fetched;
-  const range = calendarRange(currentPages[0]);
-  if (!range) return fetched.length ? fetched : previousSchedule;
+  const fetched = currentPages.flatMap(page => page.items);
+  const range = currentPages[0];
+  if (includeFuture || !range) return mergeSchedule(fetched);
+  if (!range.start) return fetched.length ? mergeSchedule(fetched) : previousSchedule;
   const horizon = addDays(new Date(), SCHEDULE_RANGE_WEEKS * 7).getTime();
   return mergeSchedule([
     ...fetched,
@@ -890,14 +845,14 @@ function parseCourseRegistrations(doc: Document): CourseRegistration[] {
   if (table) {
     for (const row of [...table.querySelectorAll(":scope > tbody > tr")].slice(1)) {
       const rowCells = [...row.children].filter((cell) => cell.tagName === "TD");
-      const period = normalize(rowCells[0]?.textContent);
+      const period = koanPeriod(normalize(rowCells[0]?.textContent));
       rowCells.slice(1).forEach((cell, index) => {
         const rows = [...cell.querySelectorAll(":scope table tr")]
           .map((innerRow) => normalize(innerRow.textContent))
           .filter(Boolean);
-        if (!rows.length || rows[0] === "未登録") return;
+        if (!rows.length || /^(?:未登録|not registered)$/i.test(rows[0])) return;
         const onclick = [...cell.querySelectorAll("a")]
-          .map((link) => link.getAttribute("onclick") || "")
+          .map((link) => link.getAttribute("data-kp-click") || "")
           .find((value) => value.includes("syllabusRefer")) || "";
         const syllabus = parseSyllabusCall(onclick);
         const code = syllabus?.code || rows[0];
@@ -922,9 +877,9 @@ function parseCourseRegistrations(doc: Document): CourseRegistration[] {
     if (cells.length < 7) continue;
     const rawCode = normalize(cells[2]?.textContent);
     const title = normalize(cells[4]?.textContent);
-    if (!rawCode || rawCode === "時間割コード" || !title) continue;
+    if (!rawCode || gradeHeader(rawCode) === "時間割コード" || !title) continue;
     const onclick = [...row.querySelectorAll("a")]
-      .map((link) => link.getAttribute("onclick") || "")
+      .map((link) => link.getAttribute("data-kp-click") || "")
       .find((value) => value.includes("syllabusRefer")) || "";
     const syllabus = parseSyllabusCall(onclick);
     const teacher = normalize(cells[5]?.textContent);
@@ -935,7 +890,8 @@ function parseCourseRegistrations(doc: Document): CourseRegistration[] {
       year: syllabus?.year || "",
       title,
       day: normalize(cells[0]?.textContent).replace(/曜日$/, ""),
-      period: normalize(cells[1]?.textContent),
+      period: koanPeriod(normalize(cells[1]?.textContent)),
+      teacher, room,
       teacherAndRoom: [teacher, room].filter(Boolean).join(" / "),
       syllabusUrl: syllabus
         ? `${BASE_URL}campussquare.do?_flowId=SYW0001000-flow&_eventId=syllabus&nendo=${syllabus.year}&jikanwarishozokucd=${syllabus.departmentCode}&jikanwaricd=${syllabus.code}`
@@ -1006,8 +962,8 @@ function changeNavigation(doc: Document, responseUrl: string) {
   let previousWeek: HTMLAnchorElement | undefined;
   for (const link of doc.querySelectorAll<HTMLAnchorElement>("a[href]")) {
     const label = normalize(link.textContent);
-    if (label === "週>>") nextWeek ??= link;
-    if (label === "<<週") previousWeek ??= link;
+    if (/^(?:週|week)\s*>>$/i.test(label)) nextWeek ??= link;
+    if (/^<<\s*(?:週|week)$/i.test(label)) previousWeek ??= link;
     if (nextWeek && previousWeek) break;
   }
   const nextUrl = nextWeek && new URL(nextWeek.getAttribute("href") || "", responseUrl);
@@ -1087,7 +1043,7 @@ function parseChanges(
   const changes: ChangeItem[] = [];
   const rows = [...timetable.querySelectorAll(":scope > tbody > tr")].slice(1, -1);
   for (const row of rows) {
-    const period = normalize(row.querySelector("th")?.textContent);
+    const period = koanPeriod(normalize(row.querySelector("th")?.textContent));
     const cells = [...row.querySelectorAll(":scope > td")];
     cells.forEach((cell, index) => {
       const type = changeTypes.find(([className]) => cell.classList.contains(className))?.[1];
@@ -1125,7 +1081,7 @@ function mergeChanges(items: ChangeItem[]) {
   return [...merged.values()].sort((left, right) =>
     left.date.localeCompare(right.date) ||
     comparePeriods(left.period, right.period) ||
-    left.course.localeCompare(right.course, "ja"),
+    japanese.compare(left.course, right.course),
   );
 }
 
@@ -1140,7 +1096,7 @@ function comparePeriods(left: string, right: string) {
   } else if (rightMatch) {
     return 1;
   }
-  return left.localeCompare(right, "ja");
+  return japanese.compare(left, right);
 }
 
 function mergeCurrentChanges(
@@ -1161,35 +1117,81 @@ function mergeCurrentChanges(
   ]);
 }
 
-async function fetchChangesRange(includeFuture: boolean) {
-  const changes: ChangeItem[] = [];
+// Only keep parsed weeks for a short retry in this tab. Flow URLs are session-specific.
+let interruptedChanges: {
+  owner: string;
+  start: string;
+  startedAt: number;
+  weeks: ChangeItem[][];
+} | undefined;
+
+async function fetchChangesRange(
+  includeFuture: boolean,
+  onWeek?: (changes: ChangeItem[], week: Date | null) => void,
+  owner?: string | null,
+) {
+  let startedAt = Date.now();
+  const retry = includeFuture && owner && interruptedChanges?.owner === owner &&
+    startedAt >= interruptedChanges.startedAt && startedAt - interruptedChanges.startedAt < LIGHT_REFRESH_TTL_MS
+    ? interruptedChanges : undefined;
+  interruptedChanges = undefined;
+  const weeks: ChangeItem[][] = [];
   let currentWeekStart: Date | null = null;
+  const visited = new Set<string>([CHANGES_URL]);
   let page = await fetchHtml(CHANGES_URL);
-  for (
-    let index = 0;
-    index < (includeFuture ? CHANGES_RANGE_WEEKS : 1);
-    index += 1
-  ) {
+  const count = includeFuture ? CHANGES_RANGE_WEEKS : 1;
+  while (weeks.length < count) {
     const navigation = changeNavigation(page.doc, page.url);
     const parsed = parseChanges(page.doc, navigation.weekStart);
-    changes.push(...parsed.changes);
-    if (index === 0) currentWeekStart = parsed.weekStart;
-    if (!includeFuture || index === CHANGES_RANGE_WEEKS - 1) break;
+    if (!weeks.length) currentWeekStart = parsed.weekStart;
+    if (includeFuture && (!currentWeekStart || !parsed.weekStart ||
+        formatDateKey(parsed.weekStart) !== formatDateKey(addDays(currentWeekStart, weeks.length * 7)))) {
+      throw new Error("休講・補講の表示週が連続していないため、以前のデータを保持します。");
+    }
+    weeks.push(parsed.changes);
+    onWeek?.(parsed.changes, parsed.weekStart);
+    if (weeks.length === count) break;
     if (!navigation.nextUrl) {
       throw new Error("休講・補講を8週間先まで取得できませんでした。以前のデータを保持します。");
     }
-    page = await fetchHtml(navigation.nextUrl.href);
+    const target = new URL(navigation.nextUrl);
+    target.hash = "";
+    // Always refresh this week. Use only the new flow's dated next-week link.
+    if (weeks.length === 1 && retry && currentWeekStart && retry.start === formatDateKey(currentWeekStart) &&
+        target.searchParams.get("day") === formatDateKey(addDays(currentWeekStart, 7)).replace(/-/g, "")) {
+      for (const items of retry.weeks.slice(1)) {
+        onWeek?.(items, addDays(currentWeekStart, weeks.length * 7));
+        weeks.push(items);
+      }
+      startedAt = retry.startedAt;
+      target.searchParams.set("day", formatDateKey(addDays(currentWeekStart, weeks.length * 7)).replace(/-/g, ""));
+    }
+    const key = new URL(target);
+    key.searchParams.sort();
+    if (visited.has(key.href)) throw new Error("休講・補講の週リンクが循環したため、以前のデータを保持します。");
+    visited.add(key.href);
+    try {
+      const original = target.href;
+      const compact = target.searchParams.get("dispData") === "all";
+      if (compact) target.searchParams.set("dispData", "chg");
+      page = await fetchHtml(target.href);
+      if (compact && !page.doc.querySelector("table.kyuko-kyukohoko")) {
+        page = await fetchHtml(original);
+      }
+    } catch (error) {
+      if (owner && currentWeekStart && weeks.length > 1) {
+        interruptedChanges = { owner, start: formatDateKey(currentWeekStart), weeks, startedAt };
+      }
+      throw error;
+    }
   }
-  return {
-    changes: mergeChanges(changes),
-    currentWeekStart,
-  };
+  return { changes: mergeChanges(weeks.flat()), currentWeekStart };
 }
 
 function koanDateTime(match: RegExpMatchArray | undefined) {
   if (!match) return null;
   const [, year, month, day, hour = "0", minute = "0"] = match;
-  if (!isValidKoanDate(Number(year), Number(month), Number(day))) return null;
+  if (!isValidKoanDate(Number(year), Number(month), Number(day)) || Number(hour) > 23 || Number(minute) > 59) return null;
   return new Date(Date.UTC(
     Number(year),
     Number(month) - 1,
@@ -1202,7 +1204,7 @@ function koanDateTime(match: RegExpMatchArray | undefined) {
 export function parseKoanSurveyPeriod(value: string) {
   const matches = [
     ...value.matchAll(
-      /(\d{4})年(\d{1,2})月(\d{1,2})日(?:(\d{1,2})時(?:(\d{1,2})分)?)?/g,
+      /(\d{4})[年\/-](\d{1,2})[月\/-](\d{1,2})日?(?:\s*(\d{1,2})[時:](?:(\d{1,2})分?)?)?/g,
     ),
   ];
   return {
@@ -1235,13 +1237,11 @@ function parseSurveys(doc: Document): KoanSurvey[] {
       return headerCells.length > 0;
     });
     if (headerIndex < 0) continue;
-    const headers = Array.from(headerCells ?? [], (cell) => normalize(cell.textContent));
+    const headers = Array.from(headerCells ?? [], (cell) => surveyHeader(normalize(cell.textContent)));
     const titleIndex = headers.indexOf("タイトル");
     const periodIndex = headers.indexOf("実施期間");
     const statusIndex = headers.indexOf("状態");
-    const responseIndex = headers.findIndex((header) =>
-      header.replace(/\s/g, "") === "入力状況"
-    );
+    const responseIndex = headers.indexOf("入力状況");
     if (
       titleIndex < 0 ||
       periodIndex < 0 ||
@@ -1259,6 +1259,7 @@ function parseSurveys(doc: Document): KoanSurvey[] {
       ].map(koanCellText);
       const title = values[titleIndex] || "";
       if (!title || /回答対象アンケートはありません/.test(title)) continue;
+      if (values.length === 1 && /^(?:there (?:are|is) no |no )/i.test(title)) continue;
       const responseStatus = values[responseIndex] || "";
       const period = parseKoanSurveyPeriod(values[periodIndex] || "");
       surveys.push({
@@ -1268,7 +1269,7 @@ function parseSurveys(doc: Document): KoanSurvey[] {
         ...period,
         status: values[statusIndex] || "",
         responseStatus,
-        completed: /済|回答済/.test(responseStatus),
+        completed: /済|^(?:answered|completed|entered|submitted|registered|already answered)$/i.test(responseStatus),
         kind: courseIndex >= 0 ? "course" : "general",
       });
     }
@@ -1279,7 +1280,7 @@ function parseSurveys(doc: Document): KoanSurvey[] {
   return surveys.sort((left, right) =>
     Number(left.completed) - Number(right.completed) ||
     (left.endAt || "9999").localeCompare(right.endAt || "9999") ||
-    left.title.localeCompare(right.title, "ja"),
+    japanese.compare(left.title, right.title),
   );
 }
 
@@ -1287,7 +1288,7 @@ function compactBoardText(value: unknown) {
   return normalize(value).replace(/\s/g, "");
 }
 
-function boardHeaderTokens(unread: boolean) {
+function boardHeaderTokens(unread: boolean): (keyof typeof boardHeaders)[] {
   return unread
     ? ["表題", "重要度", "所属", "氏名", "掲示期間"]
     : ["ジャンル", "表題", "重要度", "掲示期間"];
@@ -1295,16 +1296,17 @@ function boardHeaderTokens(unread: boolean) {
 
 function findBoardTable(doc: Document, unread: boolean) {
   const required = boardHeaderTokens(unread);
+  const english = required.map(key => compactBoardText(boardHeaders[key]).toLowerCase());
   for (const table of doc.querySelectorAll("table")) {
     const rows = table.querySelectorAll("tr");
     for (const [index, row] of rows.entries()) {
       // KOAN has also used one concatenated header cell. Keep the positional
       // fallbacks for columns without a standalone label.
-      const text = compactBoardText(row.textContent);
-      if (!required.every((token) => text.includes(token))) continue;
+      const text = compactBoardText(row.textContent).toLowerCase();
+      if (!required.every(token => text.includes(token)) && !english.every(token => text.includes(token))) continue;
       const columns = new Map<string, number>();
       row.querySelectorAll(":scope > th, :scope > td").forEach((cell, column) => {
-        const label = compactBoardText(cell.textContent);
+        const label = boardHeader(compactBoardText(cell.textContent));
         if (!columns.has(label)) columns.set(label, column);
       });
       return { rows, headerIndex: index, columns };
@@ -1320,10 +1322,13 @@ function parseBoardNotices(
   table: ReturnType<typeof findBoardTable>,
   responseUrl: string,
   unread: boolean,
+  genreFor?: (query: URLSearchParams, label: string) => string,
 ): Notice[] {
   if (!table) return [];
   const { rows, headerIndex, columns } = table;
   const titleIndex = columns.get("表題") ?? (unread ? 0 : 1);
+  const courseIndex = columns.get("開講科目名");
+  const slotIndex = columns.get("曜日・時限");
   const genreIndex = columns.get("ジャンル") ?? (unread ? 3 : 0);
   const priorityIndex = columns.get("重要度") ?? (unread ? 1 : 2);
   const departmentIndex = columns.get("所属") ?? 4;
@@ -1337,18 +1342,22 @@ function parseBoardNotices(
     const rawHref = link.getAttribute("href") || "";
     const trimmedHref = rawHref.trim();
     if (!trimmedHref || trimmedHref.startsWith("#")) continue;
-    let href: string;
+    let resolved: URL;
     try {
-      const resolved = new URL(rawHref, responseUrl);
+      resolved = new URL(rawHref, responseUrl);
       requireKoanUrl(resolved);
-      href = resolved.href;
     } catch {
       continue;
     }
+    const label = boardGenreKey(normalize(cells[genreIndex]?.textContent)) || "掲示";
+    const course = courseIndex === undefined ? "" : normalize(cells[courseIndex]?.textContent);
+    const slot = slotIndex === undefined ? "" : normalize(cells[slotIndex]?.textContent);
     notices.push({
       title: normalize(link.textContent),
-      href,
-      genre: normalize(cells[genreIndex]?.textContent) || "掲示",
+      ...(course && { course }),
+      ...(slot && { slot }),
+      href: resolved.href,
+      genre: genreFor ? genreFor(resolved.searchParams, label) : label,
       priority: normalize(cells[priorityIndex]?.textContent),
       unread,
       department: unread ? normalize(cells[departmentIndex]?.textContent) : "",
@@ -1364,16 +1373,18 @@ function boardLinks(doc: Document) {
   const links = new Map<string, HTMLAnchorElement>();
   for (const link of doc.querySelectorAll<HTMLAnchorElement>("a")) {
     const label = normalize(link.textContent);
-    if (!links.has(label)) links.set(label, link);
+    const key = boardGenreKey(label);
+    if (!links.has(key)) links.set(key, link);
   }
   return links;
 }
 
-function requireBoardRoot(doc: Document) {
+function requireBoardRoot(doc: Document, allowSearch = false) {
   const links = boardLinks(doc);
   const table = findBoardTable(doc, true);
   const genreCount = GENRES.filter((genre) => links.has(genre)).length;
-  if (!table && genreCount < Math.ceil(GENRES.length / 2)) {
+  if (!table && genreCount < Math.ceil(GENRES.length / 2) &&
+      !(allowSearch && doc.querySelector?.('form input[name="_eventId_search"]'))) {
     throw new Error("掲示板の画面構造を確認できませんでした。以前のデータを保持します。");
   }
   return { links, table };
@@ -1395,7 +1406,7 @@ function boardNavigationUrl(link: HTMLAnchorElement, responseUrl: string) {
   return url.href;
 }
 
-export function noticeKey(notice: Notice) {
+function noticeIdentity(notice: Notice, snapshot: boolean) {
   // This grammar makes literal lookup equivalent to URLSearchParams.get().
   // Encoded, unusual or incomplete URLs use the original WHATWG URL path.
   const simple = /^https:\/\/koan\.osaka-u\.ac\.jp\/[\w./-]+\?([\w.~-]+=[\w.~-]*(?:&[\w.~-]+=[\w.~-]*)*)$/.exec(notice.href);
@@ -1412,18 +1423,27 @@ export function noticeKey(notice: Notice) {
     url.searchParams.get("genrecd"),
     url.searchParams.get("seqNo"),
   ];
-  return parts.every(Boolean)
-    ? parts.join(":")
-    : `${url.pathname}${url.search}`;
+  if (parts.every(Boolean)) return parts.join(":");
+  // A fresh board session changes the flow key even for the same notice.
+  stripNoticeSession(url);
+  if (snapshot) url.searchParams.sort();
+  return `${url.pathname}${url.search}`;
 }
 
-function snapshotNoticeKey(notice: Notice) {
-  const url = new URL(notice.href);
-  url.searchParams.delete("_flowExecutionKey");
-  url.searchParams.delete("jsessionid");
+function stripNoticeSession(url: URL) {
+  // Avoid re-encoding unrelated query strings when there is nothing to strip.
+  for (const key of ["_flowExecutionKey", "jsessionid"]) {
+    if (url.searchParams.has(key)) url.searchParams.delete(key);
+  }
   url.pathname = url.pathname.replace(/;jsessionid=[^/;]*/gi, "");
-  url.searchParams.sort();
-  return noticeKey({ ...notice, href: url.href });
+}
+
+export function noticeKey(notice: Notice) {
+  return noticeIdentity(notice, false);
+}
+
+export function snapshotNoticeKey(notice: Notice) {
+  return noticeIdentity(notice, true);
 }
 
 function isImportantNotice(notice: Notice) {
@@ -1446,6 +1466,30 @@ function noticeRetentionPriority(notice: Notice) {
   );
 }
 
+export function selectRetainedNotices(notices: Notice[], limit: number) {
+  const counts = new Map<number, number>();
+  const scores = notices.map(notice => {
+    const score = noticeRetentionPriority(notice);
+    counts.set(score, (counts.get(score) ?? 0) + 1);
+    return score;
+  });
+  let excess = notices.length - limit;
+  const removals = new Map<number, number>();
+  for (const score of [...counts.keys()].sort((a, b) => a - b)) {
+    if (excess <= 0) break;
+    const remove = Math.min(excess, counts.get(score)!);
+    removals.set(score, remove);
+    excess -= remove;
+  }
+  return notices.filter((_, index) => {
+    const score = scores[index];
+    const remaining = removals.get(score);
+    if (!remaining) return true;
+    removals.set(score, remaining - 1);
+    return false;
+  });
+}
+
 /**
  * Keep the notice record bounded without making a normal semester rollover
  * destructive. The soft limit only emits a warning; pruning starts at the
@@ -1463,15 +1507,7 @@ export function retainNotices(notices: Notice[]): NoticeRetentionResult {
     return { notices, warnings, dropped: 0 };
   }
 
-  const ranked = notices
-    .map((notice, index) => ({ notice, index, priority: noticeRetentionPriority(notice) }))
-    .sort((left, right) =>
-      right.priority - left.priority || right.index - left.index,
-    );
-  const kept = ranked
-    .slice(0, NOTICE_CACHE_MAX_ITEMS)
-    .sort((left, right) => left.index - right.index)
-    .map(({ notice }) => notice);
+  const kept = selectRetainedNotices(notices, NOTICE_CACHE_MAX_ITEMS);
   const dropped = notices.length - kept.length;
   return { notices: kept, warnings, dropped };
 }
@@ -1547,6 +1583,7 @@ export async function refreshLight(
     refreshRecent?: boolean;
     portalHtml?: string;
     portalUrl?: string;
+    onPreview?: (patch: Partial<KoanData>) => void;
     onProgress?: (value: string) => void;
   },
 ) {
@@ -1611,6 +1648,10 @@ export async function refreshLight(
     const owner = portalDoc ? await documentCacheOwner(portalDoc) : null;
     if (!owner && storedPrevious.ownerHash) warnings.push("利用者を確認できないため、以前のデータを保持しました。");
     if (owner) previous = visibleKoanData(storedPrevious, owner);
+    const preview = (patch: Partial<KoanData>) => {
+      if (!storedPrevious.ownerHash || owner === storedPrevious.ownerHash) options?.onPreview?.(patch);
+    };
+    let previewChanges = previous.changes || [];
     markDone("ポータル");
     const [
       scheduleResult,
@@ -1621,14 +1662,16 @@ export async function refreshLight(
     ] = await Promise.all([
       scheduleFresh && futureScheduleFresh
         ? Promise.resolve({
-          pages: [] as Document[],
+          pages: [] as SchedulePage[],
           updatedAt: koanPartUpdatedAt(previous, "scheduleUpdatedAt"),
           futureUpdatedAt: koanPartUpdatedAt(previous, "futureScheduleUpdatedAt"),
         }).then((result) => {
           markDone("時間割キャッシュ");
           return result;
         })
-        : fetchScheduleRange(!futureScheduleFresh)
+        : fetchScheduleRange(!futureScheduleFresh, options?.onPreview ? page => {
+          preview({ schedule: mergeCurrentSchedule([page], previous.schedule, false) });
+        } : undefined)
           .then((pages) => {
             (!futureScheduleFresh ? completedResources : partialResources).add("schedule");
             markDone(!futureScheduleFresh ? "8週間時間割" : "当月時間割");
@@ -1643,7 +1686,7 @@ export async function refreshLight(
           .catch((error) => {
             keepCached("時間割", error);
             return {
-              pages: [] as Document[],
+              pages: [] as SchedulePage[],
               updatedAt: koanPartUpdatedAt(previous, "scheduleUpdatedAt"),
               futureUpdatedAt: koanPartUpdatedAt(previous, "futureScheduleUpdatedAt"),
             };
@@ -1658,9 +1701,11 @@ export async function refreshLight(
         })
         : fetchHtml(COURSE_REGISTRATION_URL)
           .then((result) => {
+            const courses = mergeCourses(parseCourseRegistrations(result.doc));
             completedResources.add("courses");
+            preview({ courses });
             markDone("履修授業");
-            return { courses: mergeCourses(parseCourseRegistrations(result.doc)), updatedAt: now };
+            return { courses, updatedAt: now };
           })
           .catch((error) => {
             keepCached("履修授業", error);
@@ -1678,7 +1723,13 @@ export async function refreshLight(
           markDone("休講補講キャッシュ");
           return result;
         })
-        : fetchChangesRange(!futureChangesFresh).then((result) => {
+        : fetchChangesRange(!futureChangesFresh, options?.onPreview ? (items, week) => {
+          const next = mergeCurrentChanges(items, previewChanges, week);
+          if (next.length !== previewChanges.length || next.some((item, i) => item !== previewChanges[i])) {
+            previewChanges = next;
+            preview({ changes: next });
+          }
+        } : undefined, force ? null : owner).then((result) => {
           (!futureChangesFresh ? completedResources : partialResources).add("changes");
           markDone(!futureChangesFresh ? "8週間休講補講" : "今週の休講補講");
           return {
@@ -1712,6 +1763,7 @@ export async function refreshLight(
         })
         : fetchHtml(SURVEYS_URL).then((result) => {
           const surveys = parseSurveys(result.doc);
+          preview({ surveys });
           completedResources.add("surveys");
           markDone("アンケート");
           return { surveys, updatedAt: now };
@@ -1734,6 +1786,7 @@ export async function refreshLight(
           const { table } = requireBoardRoot(board.doc);
           // KOAN omits the unread table when the verified board has no unread notices.
           const unread = parseBoardNotices(table, board.url, true);
+          if (options?.onPreview) preview({ notices: mergeLightNotices(previous.notices, unread) });
           partialResources.add("notices");
           markDone("新着掲示");
           return { unread, updatedAt: now };
@@ -1832,7 +1885,6 @@ export function mergeKoanLightUpdate(current: KoanData, update: Partial<KoanData
 }
 
 type GenreResult = {
-  notices: Notice[];
   complete: boolean;
   warning?: string;
   failed?: boolean;
@@ -1867,7 +1919,7 @@ class NoticeCrawlStop extends Error {
 
 function boardNavigation(href: string, base: string) {
   const url = new URL(href, base);
-  requireKoanUrl(url.href);
+  requireKoanUrl(url);
   if (url.searchParams.get("seqNo") || ["_eventId", "event"].some(key =>
     /^(?:read|detail|confirm|delete|update|insert|submit|register|save|displayMidoku)$/i.test(url.searchParams.get(key) || ""))) {
     throw new Error("掲示一覧のページ送りを確認できませんでした。");
@@ -1875,8 +1927,153 @@ function boardNavigation(href: string, base: string) {
   return url.href;
 }
 
+type BoardPage = { doc: Document; url: string };
+type BoardRoot = BoardPage & ReturnType<typeof requireBoardRoot>;
+class SearchMismatch extends Error {}
+class SearchCountMismatch extends SearchMismatch {}
+
+function nextBoardLink(doc: Document) {
+  return [...doc.querySelectorAll("a")].find(link => isNextBoardPage(normalize(link.textContent)));
+}
+
+function flowKey(container: ParentNode) {
+  return container.querySelector?.<HTMLInputElement>('input[name="_flowExecutionKey"]')?.value;
+}
+
+function postBoard(params: URLSearchParams) {
+  return fetchHtml(BASE_URL + "campussquare.do", {
+    method: "POST", body: params.toString(),
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+  });
+}
+
+async function expandBoardPage(page: BoardPage, search: boolean) {
+  const select = page.doc.querySelector?.<HTMLSelectElement>('select[name="_displayCount"]');
+  if (!select || !(Number(select.value) > 0 && Number(select.value) < 200)) return page;
+  if (!nextBoardLink(page.doc)) {
+    if (!search) return page;
+    const table = findBoardTable(page.doc, false);
+    if (!table || table.rows.length - table.headerIndex - 1 < Number(select.value)) return page;
+  }
+  const form = select.closest("form");
+  const key = form && flowKey(form);
+  if (!form || !key) return page;
+  const params = new URLSearchParams();
+  for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]")) {
+    if (field.disabled || /^_eventId/.test(field.name) || /^(submit|button|file|password|reset|image)$/.test(field.type)) continue;
+    if ("checked" in field && /^(checkbox|radio)$/.test(field.type) && !field.checked) continue;
+    params.append(field.name, field.value);
+  }
+  params.set("_flowExecutionKey", key);
+  params.set("_displayCount", "200");
+  params.set("_eventId", "paging");
+  const expanded = await postBoard(params);
+  const expandedTable = findBoardTable(expanded.doc, false);
+  const firstRow = expandedTable?.rows[expandedTable.headerIndex + 1];
+  if (!firstRow || firstRow.querySelectorAll("td").length < 4) {
+    if (search) throw new SearchMismatch();
+    return page;
+  }
+  return expanded;
+}
+
+async function searchBoard(root: BoardRoot, since: string | null, deadline: number) {
+  const button = root.doc.querySelector?.<HTMLInputElement>('form input[name="_eventId_search"]');
+  const form = button?.closest("form");
+  const key = form && flowKey(form);
+  if (!button || !key) return null;
+  const labels = new Map<string, string>();
+  for (const [label, link] of root.links) {
+    if (!GENRES.includes(label)) continue;
+    let params: URLSearchParams;
+    try {
+      const url = new URL(link.getAttribute("href") || "", root.url);
+      requireKoanUrl(url);
+      params = url.searchParams;
+    } catch { throw new SearchMismatch(); }
+    const code = params.get("genrecd") || params.get("genreCd");
+    if (code && GENRES.indexOf(label) >= 2) labels.set(code, label);
+  }
+  const budget = () => {
+    if (Date.now() >= deadline) throw new NoticeCrawlStop("制限時間に達したため次回へ継続します", true);
+  };
+  budget();
+  const criteria = await postBoard(new URLSearchParams({
+    status: "1", _flowExecutionKey: key, _eventId_search: button.value,
+  }));
+  let execution = flowKey(criteria.doc);
+  if (!execution) throw new SearchMismatch();
+  const result = new Map<string, Notice>();
+  const start = Date.parse(since || "");
+  const delta = Number.isFinite(start) && start <= Date.now();
+  // Calendar day in Japan, including two overlapping days.
+  const sinceJst = delta ? new Date(start + (9 - 48) * 3600000).toISOString().slice(0, 10) : "";
+  for (const type of ["4", "1", "3"]) {
+    budget();
+    const params = new URLSearchParams({
+      status: "1", _flowExecutionKey: execution, _eventId: "findSelect", keijitypeCd: type, genreCd: " / ",
+    });
+    if (sinceJst) {
+      const [year, month, day] = sinceJst.split("-");
+      params.set("keijiStYmd_year", year);
+      params.set("keijiStYmd_month", month);
+      params.set("keijiStYmd_day", day);
+    }
+    let page = await postBoard(params);
+    budget();
+    page = await expandBoardPage(page, true);
+    const visited = new Set<string>();
+    const before = result.size;
+    let total: number | undefined;
+    while (true) {
+      execution = flowKey(page.doc) || execution;
+      const table = findBoardTable(page.doc, false);
+      const items = parseBoardNotices(table, page.url, false, (query, label) => {
+        if (query.get("keijitype") !== type || !query.get("seqNo")) throw new SearchMismatch();
+        if (type === "1") return GENRES[0];
+        if (type === "3") return GENRES[1];
+        return labels.get(query.get("genrecd") || "") || label;
+      });
+      const next = nextBoardLink(page.doc);
+      const body = normalize(page.doc.body?.textContent);
+      const count = body.match(/(?:全|検索結果[：:]?)\s*([\d,]+)\s*件/);
+      if (count) {
+        const expected = Number(count[1].replace(/,/g, ""));
+        if (total !== undefined && total !== expected) throw new SearchCountMismatch();
+        total = expected;
+      }
+      const rows = table && [...table.rows].slice(table.headerIndex + 1)
+        .filter(row => row.querySelectorAll("td").length >= 4 && normalize(row.textContent));
+      if (rows && items.length < rows.length) throw new SearchMismatch();
+      if (!items.length && total) throw new SearchCountMismatch();
+      if (!items.length && (next || visited.size || !(isEmptyNoticePage(page.doc) || /no data found/i.test(body)))) {
+        throw new SearchMismatch();
+      }
+      for (const item of items) {
+        const id = snapshotNoticeKey(item);
+        if (!GENRES.includes(item.genre) || result.has(id)) throw new SearchMismatch();
+        result.set(id, item);
+      }
+      if (!next) break;
+      let url: string;
+      try { url = boardNavigation(next.getAttribute("href") || "", page.url); }
+      catch { throw new SearchMismatch(); }
+      if (visited.has(url) || visited.size >= MAX_BOARD_TRAVERSE_PAGES_PER_GENRE - 1) throw new SearchMismatch();
+      visited.add(url);
+      budget();
+      page = await fetchHtml(url);
+    }
+    if (total !== undefined && result.size - before !== total) throw new SearchCountMismatch();
+  }
+  if (!delta) {
+    const unread = parseBoardNotices(root.table, root.url, true);
+    if (!result.size || unread.some(item => !result.has(snapshotNoticeKey(item)))) throw new SearchMismatch();
+  }
+  return { items: result, delta };
+}
+
 async function fetchGenre(
-  root: { doc: Document; url: string; links: ReturnType<typeof boardLinks> },
+  root: BoardRoot,
   genre: string,
   deadline: number,
   knownKeys: Set<string>,
@@ -1888,9 +2085,9 @@ async function fetchGenre(
   let cursor = previous.cursor;
   const resumed = Boolean(cursor);
   let state: SnapshotGenreState = { ...previous, state: "partial", coverage: undefined, cursor };
+  let seen = new Set(cursor?.seen);
   const pages = new Map<number, Page>();
   const visited = new Set<string>();
-  const notices: Notice[] = [];
   let requests = 0, newPages = 0, knownOnlyPages = 0;
   let complete = false, warning = "";
   const save = (items: Notice[], authoritative = false) => {
@@ -1907,6 +2104,7 @@ async function fetchGenre(
     // A changed head starts a fresh pass using this response, without fetching it twice.
     if (!cursor || number === 1 && (!page.next || cursor.head !== signature || cursor.changed)) {
       cursor = { nextPage: 1, head: signature, boundary: "", seen: [], signatures: [], changed: false };
+      seen.clear();
       verification = false;
     }
     if (verification && number > 1 && cursor.signatures[number - 1] !== signature) {
@@ -1914,6 +2112,7 @@ async function fetchGenre(
       // Keep the fetched boundary page. Reuse it when the fresh pass reaches it.
       cursor = { nextPage: 2, head: firstSignature, boundary: firstSignature,
         seen: firstKeys, signatures: [firstSignature], changed: false };
+      seen = new Set(firstKeys);
       state = { state: "partial", count: firstKeys.length, checkedAt: previous.checkedAt, cursor };
       save(items);
       return;
@@ -1924,12 +2123,15 @@ async function fetchGenre(
         save(items);
         throw new Error("ページ送りが循環したため中断しました");
       }
-      if (keys.some(key => cursor!.seen.includes(key))) cursor.changed = true;
+      if (keys.some(key => seen.has(key))) cursor.changed = true;
       cursor.nextPage = number + 1;
       cursor.boundary = signature;
       cursor.signatures[number - 1] = signature;
     }
-    cursor.seen = [...new Set([...cursor.seen, ...keys])];
+    for (const key of keys) {
+      if (!seen.has(key)) cursor.seen.push(key);
+      seen.add(key);
+    }
     const onlyKnown = keys.length > 0 && keys.every(key => knownKeys.has(key));
     if (!verification) knownOnlyPages = onlyKnown ? knownOnlyPages + 1 : 0;
     state = { state: "partial", count: cursor.seen.length, checkedAt: previous.checkedAt, cursor };
@@ -1951,25 +2153,25 @@ async function fetchGenre(
   const read = async (url: string, number: number, verification = false): Promise<Page> => {
     budget();
     if (visited.has(url)) throw new Error("ページ送りが循環したため中断しました");
-    await pause(BOARD_REQUEST_GAP_MS);
-    budget();
     requests++;
     visited.add(url);
-    const response = await fetchHtml(url);
+    let response = await fetchHtml(url);
+    if (number === 1 && Date.now() < deadline) response = await expandBoardPage(response, false);
     const table = findBoardTable(response.doc, false);
     const rows = table ? [...table.rows].slice(table.headerIndex + 1) : [];
     const expectedRows = rows.filter(row => row.querySelectorAll("td").length >= 4 && normalize(row.textContent)).length;
-    const empty = expectedRows === 0 && isEmptyNoticePage(response.doc);
+    const empty = expectedRows === 0 && (isEmptyNoticePage(response.doc) ||
+      (rows.length === 1 && rows[0].querySelectorAll("td").length === 1 &&
+        /^no data found[.]?$/i.test(normalize(rows[0].textContent))));
     const listForm = response.doc.querySelector?.("#keijiReferForm, #keijiDeleteGakuseiForm");
     if (!table && !(empty && (listForm || /^掲示はありません[。.]?$/.test(normalize(response.doc.body?.textContent))))) throw new Error("掲示一覧を確認できませんでした。");
     const items = parseBoardNotices(table, response.url, false);
     const anchors = [...response.doc.querySelectorAll("a")];
-    const next = anchors.find(link => normalize(link.textContent) === "次へ >>");
+    const next = anchors.find(link => isNextBoardPage(normalize(link.textContent)));
     if (!items.length && (next || table && !empty && rows.some(row => normalize(row.textContent)))) {
       throw new Error("掲示一覧の空応答を確認できませんでした。");
     }
     if (items.length < expectedRows) {
-      notices.push(...items);
       state = { ...state, state: "failed" };
       save(items);
       throw new Error("掲示一覧に解析できない行があるため、取得済み分を保持しました。");
@@ -1977,7 +2179,6 @@ async function fetchGenre(
     const page: Page = { ...response, notices: items,
       next: next ? next.getAttribute("href") || response.url : null };
     pages.set(number, page);
-    notices.push(...items);
     if (!items.length || !items.every(notice => knownKeys.has(snapshotNoticeKey(notice)))) newPages++;
     consume(page, number, verification);
     return page;
@@ -2045,14 +2246,14 @@ async function fetchGenre(
       if (resumed && target > 2) await reach(target - 1, true);
       while (!complete && state.cursor) await reach(cursor.nextPage, false);
     }
-    return { notices, complete, ...(warning ? { warning } : {}) };
+    return { complete, ...(warning ? { warning } : {}) };
   } catch (error) {
     const paused = error instanceof NoticeCrawlStop;
     const cyclic = error instanceof Error && /循環|再開位置/.test(error.message);
     state = { ...state, state: paused ? "partial" : "failed", ...(cyclic ? { cursor: undefined } : {}) };
     // Keep the last successful cursor when the next page or a save fails.
     checkpoint([], state, false);
-    return { notices, complete: false, warning: error instanceof Error ? error.message : "掲示の取得に失敗しました。",
+    return { complete: false, warning: error instanceof Error ? error.message : "掲示の取得に失敗しました。",
       failed: !paused, stop: !paused || error.timedOut };
   }
 }
@@ -2068,12 +2269,12 @@ export async function refreshSnapshot(
   requireNoActiveLease(NOTICE_RESOLVE_LEASE_KEY, "掲示を検索中です。完了後に同期してください。");
   const release = acquireLease(SNAPSHOT_LEASE_KEY, SNAPSHOT_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の画面で掲示を同期中です。");
   const storedPrevious = previous;
-  let root: { doc: Document; url: string; links: ReturnType<typeof boardLinks> };
+  let root: BoardRoot;
   let owner: string | null;
   const deadline = Date.now() + SNAPSHOT_MAX_DURATION_MS;
   try {
     const page = await fetchHtml(BOARD_URL);
-    root = { ...page, ...requireBoardRoot(page.doc) };
+    root = { ...page, ...requireBoardRoot(page.doc, true) };
     owner = await documentCacheOwner(root.doc);
     previous = visibleKoanData(storedPrevious, owner || storedPrevious.ownerHash);
   } catch (error) {
@@ -2088,8 +2289,19 @@ export async function refreshSnapshot(
   const snapshotGenreSyncAt = { ...(previous.snapshotGenreSyncAt || {}) };
   const snapshotGenreVersions = { ...(previous.snapshotGenreVersions || {}) };
   const confirmed = new Map<string, Set<string>>();
-  const initialKeys = new Set(previous.notices.map(snapshotNoticeKey));
-  let collected: Notice[] = [];
+  const initialKeys = new Set<string>();
+  const keysByGenre = new Map<string, Set<string>>();
+  for (const notice of previous.notices) {
+    const key = snapshotNoticeKey(notice);
+    initialKeys.add(key);
+    const keys = keysByGenre.get(notice.genre) || new Set<string>();
+    keys.add(key);
+    keysByGenre.set(notice.genre, keys);
+  }
+  const collected = new Map<string, Notice>();
+  let lastCheckpoint = Date.now();
+  let base = storedPrevious;
+  let lastRaw: string | null | undefined;
   const warnings: string[] = [];
   let snapshot: SnapshotUpdate = {
     notices: previous.notices, snapshotUpdatedAt: previous.snapshotUpdatedAt,
@@ -2098,18 +2310,26 @@ export async function refreshSnapshot(
   };
   let published = snapshot;
   const publish = () => {
-    const saved = loadCache<KoanData>();
-    const validSaved = saved && Array.isArray(saved.notices) && saved.notices.every(notice => {
-      try { return typeof notice?.href === "string" && new URL(notice.href).origin === new URL(BASE_URL).origin; }
-      catch { return false; }
-    });
-    const base = validSaved ? saved : previous;
+    lastCheckpoint = Date.now();
+    // Rebase only on external changes, including a concurrent light refresh.
+    const raw = safeStorageGet(KOAN_CACHE_KEY);
+    if (raw.ok && raw.value !== lastRaw) {
+      const saved = loadCache<KoanData>(raw.value);
+      if (saved && Array.isArray(saved.notices) && saved.notices.every(validCachedNotice)) base = saved;
+    }
     const current = visibleKoanData(base, owner || base.ownerHash);
-    const retained = [...current.notices, ...collected].filter(notice =>
-      !initialKeys.has(snapshotNoticeKey(notice)) || !confirmed.has(notice.genre) || confirmed.get(notice.genre)!.has(snapshotNoticeKey(notice)));
+    const retained = new Map<string, Notice>();
+    const keep = (key: string, notice: Notice) => {
+      const members = confirmed.get(notice.genre);
+      if (!members || !initialKeys.has(key) || members.has(key)) mergeNotice(retained, key, notice);
+    };
+    for (const notice of current.notices) keep(snapshotNoticeKey(notice), notice);
+    collected.forEach((notice, key) => keep(key, notice));
     const completeScan = snapshot.snapshotComplete && GENRES.every(genre =>
       snapshotGenres[genre].state === "ready" && snapshotGenres[genre].coverage === "all");
-    snapshot = { ...snapshot, notices: mergeNotices(retained, warnings, Boolean(completeScan), snapshotNoticeKey),
+    const notices = [...retained.values()];
+    if (snapshot.snapshotComplete) warnings.push(...noticeRetentionWarnings(notices.length));
+    snapshot = { ...snapshot, notices: completeScan ? retainNotices(notices).notices : notices,
       snapshotGenres: Object.fromEntries(Object.entries(snapshotGenres).map(([genre, state]) => [genre, genreState(state)])),
       snapshotGenreSyncAt: { ...snapshotGenreSyncAt },
       snapshotGenreVersions: { ...snapshotGenreVersions }, warnings: [...new Set(warnings)] };
@@ -2118,10 +2338,16 @@ export async function refreshSnapshot(
     published = { ...snapshot, ...Object.fromEntries(KOAN_OWNER_RESOURCES.notices.map(key => [key, owned[key]])),
       ownerHash: owned.ownerHash, resourceOwners: owned.resourceOwners, pendingResources: owned.pendingResources, retainedResources: owned.retainedResources } as SnapshotUpdate;
     const result = saveCache(owned);
-    if (!result.ok) {
+    if (result.ok) {
+      base = owned;
+      const written = safeStorageGet(KOAN_CACHE_KEY);
+      lastRaw = written.ok ? written.value : undefined;
+    } else {
       warnings.push("掲示の途中保存に失敗したため、巡回を中断しました。");
       snapshot = { ...snapshot, snapshotComplete: false, snapshotState: "failed",
         snapshotUpdatedAt: previous.snapshotUpdatedAt, snapshotVersion: previous.snapshotVersion, warnings: [...new Set(warnings)] };
+      published = { ...published, snapshotComplete: false, snapshotState: "failed",
+        snapshotUpdatedAt: previous.snapshotUpdatedAt, snapshotVersion: previous.snapshotVersion, warnings: snapshot.warnings };
     }
     onCheckpoint?.(published);
     return result.ok;
@@ -2129,26 +2355,53 @@ export async function refreshSnapshot(
   try {
     safeStorageSet(SNAPSHOT_ATTEMPT_KEY, String(Date.now()));
     let complete = true, failed = false;
-    for (const [index, genre] of GENRES.entries()) {
+    const since = previous.snapshotComplete !== false ? previous.snapshotUpdatedAt : null;
+    let search = null;
+    if (!Object.values(snapshotGenres).some(state => state.cursor)) {
+      for (const start of since ? [since, null] : [null]) {
+        try {
+          search = await searchBoard(root, start, deadline);
+          break;
+        } catch (error) {
+          if (!(error instanceof SearchMismatch)) throw error;
+          if (!(error instanceof SearchCountMismatch)) break;
+        }
+      }
+    }
+    // Publish only after all three searches agree. A date window never confirms deletions.
+    if (search) {
+      const stamp = new Date().toISOString();
+      const members = new Map(GENRES.map(genre => [genre, new Set(search.delta ? keysByGenre.get(genre) : [])]));
+      for (const [key, notice] of search.items) {
+        collected.set(key, notice);
+        members.get(notice.genre)!.add(key);
+      }
+      for (const [genre, keys] of members) {
+        if (!search.delta) confirmed.set(genre, keys);
+        snapshotGenres[genre] = { state: "ready", checkedAt: stamp, count: keys.size, coverage: search.delta ? "prefix" : "all" };
+        snapshotGenreSyncAt[genre] = stamp;
+        snapshotGenreVersions[genre] = NOTICE_SNAPSHOT_VERSION;
+      }
+    }
+    const remaining = search ? [] : GENRES;
+    for (const [index, genre] of remaining.entries()) {
       onProgress?.(String(index + 1) + "/" + GENRES.length + " " + genre);
       const progress = snapshotGenres[genre];
       if (previous.snapshotComplete === false && !progress.cursor && progress.state !== "failed" && progress.state !== "partial" &&
           snapshotGenreVersions[genre] === NOTICE_SNAPSHOT_VERSION &&
           isFresh(snapshotGenreSyncAt[genre], SNAPSHOT_TTL_MS)) {
         snapshotGenres[genre] = { ...progress, state: "ready", checkedAt: snapshotGenreSyncAt[genre],
-          count: previous.notices.filter(notice => notice.genre === genre).length };
+          count: keysByGenre.get(genre)?.size ?? 0 };
         continue;
       }
       const canResume = previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION || previous.snapshotComplete === false;
-      const knownKeys = new Set(
-        (canResume ? previous.notices : []).filter(notice => notice.genre === genre).map(snapshotNoticeKey),
-      );
+      const knownKeys = (canResume && keysByGenre.get(genre)) || new Set<string>();
       const knownComplete = !progress.cursor && progress.state !== "failed" && progress.state !== "partial" &&
         (previous.snapshotVersion === NOTICE_SNAPSHOT_VERSION && previous.snapshotComplete !== false ||
           snapshotGenreVersions[genre] === NOTICE_SNAPSHOT_VERSION);
       const result = await fetchGenre(root, genre, deadline, knownKeys, knownComplete, progress,
         (items, state, authoritative, members) => {
-          collected = mergeNotices([...collected, ...items], undefined, false, snapshotNoticeKey);
+          for (const item of items) mergeNotice(collected, snapshotNoticeKey(item), item);
           snapshotGenres[genre] = state;
           if (state.state === "ready") {
             snapshotGenreSyncAt[genre] = state.checkedAt!;
@@ -2157,6 +2410,7 @@ export async function refreshSnapshot(
           if (authoritative) {
             confirmed.set(genre, new Set(members));
           }
+          if (state.state === "partial" && Date.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return true;
           return publish();
         });
       if (!result.complete) {
@@ -2174,7 +2428,6 @@ export async function refreshSnapshot(
     snapshot = { ...snapshot, snapshotComplete: complete, snapshotState: complete ? "ready" : failed ? "failed" : "partial",
       snapshotUpdatedAt: complete ? new Date().toISOString() : previous.snapshotUpdatedAt,
       snapshotVersion: complete ? NOTICE_SNAPSHOT_VERSION : previous.snapshotVersion };
-    if (complete) warnings.push(...noticeRetentionWarnings(snapshot.notices.length));
     if (!publish()) complete = false;
     if (complete) safeStorageSet(SNAPSHOT_COMPLETED_KEY, String(Date.now()));
     if (failed || snapshot.snapshotState === "failed") recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
@@ -2236,10 +2489,14 @@ export function cleanupNoticeResolveAttempts(now = Date.now()) {
   return keysToRemove.length;
 }
 
-function validatedNoticeUrl(url: unknown) {
+function reusableNoticeUrl(url: unknown) {
   if (typeof url !== "string" || !url) return null;
   try {
-    requireKoanUrl(url);
+    const parsed = new URL(url);
+    requireKoanUrl(parsed);
+    // Only navigate to flow-bound URLs directly from the current lookup.
+    if (parsed.searchParams.has("_flowExecutionKey") || parsed.searchParams.has("jsessionid") ||
+        /;jsessionid=/i.test(parsed.pathname)) return null;
     return url;
   } catch {
     return null;
@@ -2255,13 +2512,13 @@ function cacheNoticeUrls(target: string, updates: ReadonlyMap<string, string | n
     if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
     if (entry.url === null) {
       protectedEntries.set(key, { url: null, expiresAt });
-    } else if (validatedNoticeUrl(entry.url)) {
+    } else if (reusableNoticeUrl(entry.url)) {
       otherEntries.set(key, { url: entry.url, expiresAt });
     }
   }
   const fresh = new Map<string, NoticeUrlCacheEntry>();
   for (const [key, url] of updates) {
-    if (url !== null && !validatedNoticeUrl(url)) continue;
+    if (url !== null && !reusableNoticeUrl(url)) continue;
     fresh.set(key, { url, expiresAt: now + (url ? NOTICE_URL_TTL_MS : NOTICE_URL_FAILURE_TTL_MS) });
   }
   const requested = fresh.get(target);
@@ -2291,9 +2548,37 @@ function collectNoticeUrls(notices: Notice[], urls: Map<string, string | null>) 
   }
 }
 
+function directNoticeUrl(target: Notice, page: BoardPage, items: Notice[]) {
+  const source = new URL(target.href);
+  requireKoanUrl(source);
+  const fields = ["keijitype", "genrecd", "seqNo"];
+  if (!fields.every(field => source.searchParams.get(field))) return null;
+  const formKey = flowKey(page.doc);
+  for (const item of items) {
+    const url = new URL(item.href);
+    const params = url.searchParams;
+    if (params.getAll("_eventId").length !== 1 || params.get("_eventId") !== "confirm" ||
+        !fields.every(field => params.get(field))) continue;
+    const key = params.get("_flowExecutionKey") || formKey;
+    if (!key) continue;
+    params.set("_flowExecutionKey", key);
+    for (const field of fields) params.set(field, source.searchParams.get(field)!);
+    return url.href;
+  }
+  if (formKey && source.searchParams.get("_eventId") === "confirm") {
+    const url = new URL("campussquare.do", BASE_URL);
+    url.searchParams.set("_flowExecutionKey", formKey);
+    url.searchParams.set("_eventId", "confirm");
+    for (const field of fields) url.searchParams.set(field, source.searchParams.get(field)!);
+    return url.href;
+  }
+  return null;
+}
+
 async function findNoticeUrl(
   notice: Notice,
   target: string,
+  restoreSession?: () => Promise<boolean>,
 ): Promise<string | null> {
   requireRetryAvailable(NOTICE_RESOLVE_FAILURE_KEY, "掲示の検索");
   requireNoActiveLease(SNAPSHOT_LEASE_KEY, "掲示同期中です。完了後に掲示を開いてください。");
@@ -2313,17 +2598,21 @@ async function findNoticeUrl(
     for (let index = 0; nextUrl && index < MAX_BOARD_PAGES_PER_GENRE; index += 1) {
       if (visited.has(nextUrl)) break;
       visited.add(nextUrl);
-      await pause(BOARD_REQUEST_GAP_MS);
       requireTimeBudget(deadline, timeout);
       const page = await fetchHtml(nextUrl);
       const board = findBoardTable(page.doc, false);
       if (!board && !isEmptyNoticePage(page.doc)) {
         throw new Error("掲示一覧を確認できませんでした。");
       }
-      collectNoticeUrls(parseBoardNotices(board, page.url, false), urls);
+      const items = parseBoardNotices(board, page.url, false);
+      collectNoticeUrls(items, urls);
+      if (!index && board && !urls.has(target)) {
+        const direct = directNoticeUrl(notice, page, items);
+        if (direct) urls.set(target, direct);
+      }
       if (urls.has(target) || index === MAX_BOARD_PAGES_PER_GENRE - 1) break;
       const next = Array.from(page.doc.querySelectorAll<HTMLAnchorElement>("a")).find(
-        (item) => normalize(item.textContent) === "次へ >>",
+        (item) => isNextBoardPage(normalize(item.textContent)),
       );
       nextUrl = next && boardNavigationUrl(next, page.url);
     }
@@ -2332,6 +2621,11 @@ async function findNoticeUrl(
     safeStorageRemove(NOTICE_RESOLVE_FAILURE_KEY);
     return url;
   } catch (error) {
+    if (restoreSession && isAuthenticationError(error)) {
+      // Release the lookup lease before interactive login. Restart once with fresh flow URLs.
+      urls.clear();
+      return restoreSession().then(restored => restored ? findNoticeUrl(notice, target) : null);
+    }
     recordFailure(NOTICE_RESOLVE_FAILURE_KEY);
     throw error;
   } finally {
@@ -2343,17 +2637,17 @@ async function findNoticeUrl(
 function getLiveNoticeUrl(notice: Notice, snapshotNotices: Notice[], key: string) {
   const live = notice.live && notice.href ? notice : snapshotNotices.find(candidate =>
     candidate.live && candidate.href && noticeKey(candidate) === key);
-  return validatedNoticeUrl(live?.href);
+  return reusableNoticeUrl(live?.href);
 }
 
 function getCachedNoticeUrl(key: string) {
   const entry = readNoticeUrlCache()[key];
   if (entry && Number.isFinite(Number(entry.expiresAt)) && entry.expiresAt > Date.now()) {
-    return entry.url === null ? null : validatedNoticeUrl(entry.url) ?? undefined;
+    return entry.url === null ? null : reusableNoticeUrl(entry.url) ?? undefined;
   }
 }
 
-/** Already resolved links never wait for authentication, a crawl, or its lease. */
+/** Reusable links never wait for authentication, a crawl, or its lease. */
 export function getKnownNoticeUrl(notice: Notice, snapshotNotices: Notice[] = []): string | null {
   const key = noticeKey(notice);
   return getLiveNoticeUrl(notice, snapshotNotices, key) ?? getCachedNoticeUrl(key) ?? null;
@@ -2374,9 +2668,9 @@ export function getKnownNoticeUrls(notices: Notice[], snapshotNotices = notices)
   for (const notice of notices) {
     const key = noticeKey(notice);
     const cached = cache[key];
-    const url = validatedNoticeUrl((notice.live && notice.href) || live.get(key))
+    const url = reusableNoticeUrl((notice.live && notice.href) || live.get(key))
       ?? (cached && Number.isFinite(Number(cached.expiresAt)) && cached.expiresAt > now
-        ? validatedNoticeUrl(cached.url) : null);
+        ? reusableNoticeUrl(cached.url) : null);
     if (url && url !== BOARD_URL) urls.set(key, url);
   }
   return urls;
@@ -2385,6 +2679,7 @@ export function getKnownNoticeUrls(notices: Notice[], snapshotNotices = notices)
 export async function resolveNoticeUrl(
   notice: Notice,
   snapshotNotices: Notice[] = [],
+  restoreSession?: () => Promise<boolean>,
 ): Promise<string | null> {
   const key = noticeKey(notice);
   const liveUrl = getLiveNoticeUrl(notice, snapshotNotices, key);
@@ -2400,7 +2695,7 @@ export async function resolveNoticeUrl(
     NOTICE_RESOLVE_ATTEMPT_TTL_MS,
     "この掲示を開く操作は10秒後に再試行できます。",
   );
-  const request = findNoticeUrl(notice, key);
+  const request = findNoticeUrl(notice, key, restoreSession);
   noticeResolveRequests.set(key, request);
   try {
     return await request;
@@ -2409,8 +2704,8 @@ export async function resolveNoticeUrl(
   }
 }
 
-async function submitFullRangeFlow(url: string, tabId?: number) {
-  const initial = await fetchHtmlFromKoanTab(url, undefined, tabId);
+async function submitFullRangeFlow(url: string, request: typeof fetchHtmlFromKoanTab = fetchHtml, tabId?: number) {
+  const initial = await request(url, undefined, tabId);
   const form = initial.doc.querySelector<HTMLFormElement>(
     'form input[name="_flowExecutionKey"]',
   )?.closest("form");
@@ -2430,7 +2725,7 @@ async function submitFullRangeFlow(url: string, tabId?: number) {
       form.querySelector<HTMLSelectElement>('select[name="gakkiKbnCd"]')?.value ||
       "3",
   });
-  return fetchHtmlFromKoanTab(
+  return request(
     `${BASE_URL}campussquare.do`,
     {
       method: "POST",
@@ -2474,7 +2769,7 @@ function parseCreditCourses(table: Element): CreditCourse[] {
 }
 
 function isEarnedCredit(course: CreditCourse) {
-  return course.credits > 0 && /^(合|認|認定)$/.test(course.pass);
+  return course.credits > 0 && /^(合|認|認定|pass|passed|recognized|approved|credited)$/i.test(course.pass);
 }
 
 function parseCreditsTotal(heading: Element | undefined) {
@@ -2501,15 +2796,22 @@ export async function refreshGrades(
   const release = acquireLease(GRADES_LEASE_KEY, 90 * 1000, "別の画面で成績を取得中です。");
   safeStorageSet(GRADES_ATTEMPT_KEY, String(Date.now()));
   try {
-    // KOAN stores these old Web Flow screens in a shared session. Keep them sequential.
     onProgress?.("履修成績を取得中");
-    const gradeHistory = await submitFullRangeFlow(GRADE_HISTORY_URL, tabId);
+    onProgress?.("単位修得状況を取得中");
+    // Drain both requests before releasing the lease or starting a fresh tab flow.
+    const direct = await Promise.all([GRADE_HISTORY_URL, CREDIT_STATUS_URL].map(url =>
+      submitFullRangeFlow(url).then(page => ({ page }), (error: unknown) => ({ error }))));
+    for (const result of direct) {
+      if ("error" in result && !isAuthenticationError(result.error)) throw result.error;
+    }
+    const gradeHistory = "page" in direct[0] ? direct[0].page
+      : await submitFullRangeFlow(GRADE_HISTORY_URL, fetchHtmlFromKoanTab, tabId);
+    const creditStatus = "page" in direct[1] ? direct[1].page
+      : await submitFullRangeFlow(CREDIT_STATUS_URL, fetchHtmlFromKoanTab, gradeHistory.tabId ?? tabId);
     const historyTable = findTable(indexTables(gradeHistory.doc).tables, ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]);
     if (!historyTable) {
       throw new Error("履修成績の表を確認できませんでした。以前の成績データを保持します。");
     }
-    onProgress?.("単位修得状況を取得中");
-    const creditStatus = await submitFullRangeFlow(CREDIT_STATUS_URL, gradeHistory.tabId);
     const { tables, creditsTotalHeading } = indexTables(creditStatus.doc);
     const creditsTable = findTable(tables, ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]);
     if (!creditsTable) {

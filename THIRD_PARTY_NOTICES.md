@@ -20,6 +20,17 @@ DOMPurify offers a choice of MPL-2.0 or Apache-2.0. KOAN Plus distributes the
 unmodified npm dependency under the Apache-2.0 option; both license texts
 supplied by the package are retained in the generated notices.
 
+## Pokehan (ぽけはん)
+
+The bilingual notice detection in `public/koan-notice-languages.js` adapts
+Pokehan's `src/notices/koanNoticeLanguages.ts` (OUOS revision `fc691967`).
+The author has authorized distribution of the included code under the
+[KOAN Plus MIT license](./LICENSE). This permission covers only the code
+included here and grants no license to the rest of Pokehan.
+
+The course labels in `src/course-names.ts` follow Pokehan's display conventions.
+KOAN Plus implements its own bracket parsing and course label shortening.
+
 ## Inline icons
 
 The interface includes inline SVG icons from or adapted from
@@ -35,6 +46,9 @@ license does not replace them. When adding or updating third-party assets,
 record their origin and preserve the corresponding notices here.
 
 ## 日本語
+
+ぽけはん（OUOS）由来の掲示の言語判定は、作者の許諾によりKOAN Plusに含まれる部分に限り本体と同じMITライセンスで配布します。
+科目名の表示はぽけはんの仕様を参考にし、括弧の解析と短縮処理はKOAN Plusで実装しています。
 
 本体のMITライセンスと、依存ライブラリ・アイコンのライセンスを区別します。
 ビルド時に各依存関係のライセンス原文を集め、配布用ディレクトリとZIPへ同梱します。

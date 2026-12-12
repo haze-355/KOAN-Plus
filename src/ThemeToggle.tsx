@@ -1,3 +1,4 @@
+import { useLocale } from "./i18n";
 import { recordStorageDiagnostic, THEME_KEY } from "./storage";
 
 export type Theme = "light" | "dark";
@@ -9,6 +10,16 @@ export function loadTheme(): Theme {
   } catch (error) {
     recordStorageDiagnostic(THEME_KEY, "read", error);
     return "light";
+  }
+}
+
+export function applyTheme(theme: Theme) {
+  document.documentElement.dataset.theme = theme;
+  // Match controls to the new canvas before paint, without interrupting motion.
+  for (const animation of document.getAnimations()) {
+    if (animation instanceof CSSTransition && animation.transitionProperty.endsWith("color")) {
+      animation.finish();
+    }
   }
 }
 
@@ -29,12 +40,13 @@ export default function ThemeToggle({
   onToggle: () => void;
   theme: Theme;
 }) {
+  const { t } = useLocale();
   return (
     <div className="theme-toggle-container">
       <button
         type="button"
         className="theme-toggle-btn"
-        aria-label={theme === "light" ? "ダークモードに切り替え" : "ライトモードに切り替え"}
+        aria-label={theme === "light" ? t("ダークモードに切り替え") : t("ライトモードに切り替え")}
         onClick={onToggle}
       >
         {theme === "light" ? (

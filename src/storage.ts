@@ -9,6 +9,7 @@ import type { GradeData } from "./koan";
 export const KOAN_CACHE_KEY = "koan-plus-cache-v3";
 export const GRADES_CACHE_KEY = "koan-plus-grades-v1";
 export const TASK_FIRST_SEEN_KEY = "koan-plus-task-first-seen-v1";
+export const CLE_OWNER_HASH_KEY = "koan-plus-cle-owner-hash-v1";
 export const CLE_CACHE_KEY = "koan-plus-cle-v2";
 export const CLE_MATERIALS_CACHE_KEY = "koan-plus-cle-materials-v14";
 export const ONBOARDING_KEY = "koan-plus-onboarding-v1";
@@ -57,10 +58,12 @@ const NOTICE_RESOLVE_ATTEMPT_PREFIXES = [
   "koan-plus-notice-resolve-attempt-",
 ] as const;
 
+const MATERIAL_HISTORY_KEY = "koan-plus-material-starts-v1";
 const CACHE_KEYS = [
   KOAN_CACHE_KEY,
   GRADES_CACHE_KEY,
   CLE_CACHE_KEY,
+  CLE_OWNER_HASH_KEY,
   TASK_FIRST_SEEN_KEY,
   CLE_MATERIALS_CACHE_KEY,
   ...LEGACY_STORAGE_KEYS,
@@ -71,6 +74,7 @@ export const KNOWN_CACHE_KEYS = CACHE_KEYS;
 
 const CLEARABLE_KEYS = new Set<string>([
   ...CACHE_KEYS,
+  MATERIAL_HISTORY_KEY,
   ...KOAN_COORDINATION_KEYS,
   ...CLE_COORDINATION_KEYS,
   "koan-plus-sync-state-v1",
@@ -119,6 +123,7 @@ export type StorageUsageEntry = {
   characters: number;
   utf8Bytes: number;
   managed: boolean;
+  cache: boolean;
 };
 
 export type StorageUsage = {
@@ -205,6 +210,7 @@ function getStorage(): Storage | null {
 }
 
 function utf8Bytes(value: string) {
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(value).byteLength;
   let bytes = 0;
   for (let index = 0; index < value.length; index += 1) {
     const unit = value.charCodeAt(index);
@@ -247,6 +253,8 @@ function readJson<T>(key: string, value = readRaw(key)): T | null {
   }
 }
 
+const lastWrites = new WeakMap<Storage, Map<string, { serialized: string; bytes: number }>>();
+
 function writeJson<T>(key: string, value: T): StorageWriteResult {
   let serialized: string;
   try {
@@ -263,8 +271,10 @@ function writeJson<T>(key: string, value: T): StorageWriteResult {
     };
   }
 
-  const bytes = utf8Bytes(serialized);
   const storage = getStorage();
+  const last = storage && lastWrites.get(storage)?.get(key);
+  const same = last?.serialized === serialized;
+  const bytes = same ? last.bytes : utf8Bytes(serialized);
   if (!storage) {
     return {
       ok: false,
@@ -274,25 +284,35 @@ function writeJson<T>(key: string, value: T): StorageWriteResult {
     };
   }
 
-  // Web Storage setItem is atomic, but retaining the old raw value lets the
-  // wrapper restore it in test doubles and unusual host implementations that
-  // throw after mutating their backing map.
-  let previous: string | null = null;
-  try {
-    previous = storage.getItem(key);
-  } catch (error) {
-    recordDiagnostic(key, "read", error);
+  // Native setItem is atomic. Snapshot nonstandard backends which can throw
+  // after mutation. Verify equality against storage even after a local hit:
+  // direct writes and other tabs can change the value without notifying us.
+  let previous: string | null | undefined;
+  const atomic = typeof Storage !== "undefined" && storage instanceof Storage &&
+    storage.setItem === Storage.prototype.setItem;
+  if (!atomic || !last || same) {
+    try {
+      previous = storage.getItem(key);
+    } catch (error) {
+      recordDiagnostic(key, "read", error);
+    }
   }
-  if (serialized === previous) return { ok: true, key, bytes, serialized };
   try {
-    storage.setItem(key, serialized);
+    if (serialized !== previous) storage.setItem(key, serialized);
+    if (!same) {
+      let writes = lastWrites.get(storage);
+      if (!writes) lastWrites.set(storage, writes = new Map());
+      writes.set(key, { serialized, bytes });
+    }
     return { ok: true, key, bytes, serialized };
   } catch (error) {
     const kind: StorageErrorKind = isQuotaError(error) ? "quota" : "write";
     const diagnostic = recordDiagnostic(key, kind, error, bytes);
     try {
-      if (previous === null) storage.removeItem(key);
-      else storage.setItem(key, previous);
+      if (!atomic && previous !== undefined && storage.getItem(key) !== previous) {
+        if (previous === null) storage.removeItem(key);
+        else storage.setItem(key, previous);
+      }
     } catch (restoreError) {
       recordDiagnostic(key, "write", restoreError, previous ? utf8Bytes(previous) : 0);
     }
@@ -365,6 +385,7 @@ export function getStorageUsage(): StorageUsage {
       characters: value.length,
       utf8Bytes: utf8Bytes(value),
       managed: isManagedKey(key),
+      cache: isClearableKey(key, false),
     });
   }
   return {
@@ -373,6 +394,43 @@ export function getStorageUsage(): StorageUsage {
     totalUtf8Bytes: entries.reduce((sum, entry) => sum + entry.utf8Bytes, 0),
     entries: entries.sort((left, right) => right.utf8Bytes - left.utf8Bytes),
   };
+}
+
+// User-selected resets preserve active leases and request rate limits.
+export const cacheGroups = ["koan", "cle", "grades", "materials"] as const;
+export type CacheGroup = typeof cacheGroups[number];
+
+const groupKeys: Record<CacheGroup, readonly string[]> = {
+  koan: [KOAN_CACHE_KEY, LEGACY_STORAGE_KEYS[0], "koan-plus-notice-url-cache-v1"],
+  cle: [CLE_CACHE_KEY, LEGACY_STORAGE_KEYS[1], TASK_FIRST_SEEN_KEY],
+  grades: [GRADES_CACHE_KEY],
+  materials: [CLE_MATERIALS_CACHE_KEY, MATERIAL_HISTORY_KEY],
+};
+
+export function selectedCacheKeys(groups: readonly CacheGroup[]) {
+  const keys = groups.flatMap(group => groupKeys[group]);
+  // A retained materials cache still needs its account index.
+  if (groups.includes("cle") && groups.includes("materials")) keys.push(CLE_OWNER_HASH_KEY);
+  return keys;
+}
+
+export function clearCacheGroups(groups: readonly CacheGroup[]): StorageClearResult {
+  const storage = getStorage();
+  if (!storage) return { ok: false, removed: [], failed: [
+    recordDiagnostic("localStorage", "unavailable", "localStorage is unavailable"),
+  ] };
+  return removeKeys(storage, selectedCacheKeys(groups));
+}
+
+export function materialStarts() {
+  const value = readJson<unknown>(MATERIAL_HISTORY_KEY);
+  return new Set<string>(Array.isArray(value) ? value.filter(item => typeof item === "string") : []);
+}
+
+export function recordMaterialStarts(keys: string[]) {
+  const starts = materialStarts();
+  for (const key of keys) starts.add(key);
+  return writeJson(MATERIAL_HISTORY_KEY, [...starts].slice(-2000));
 }
 
 /**
@@ -396,11 +454,16 @@ export function clearCacheStorage(options: { includePreferences?: boolean } = {}
     ...existing.filter((key) => isClearableKey(key, includePreferences)),
     ...[...CLEARABLE_KEYS].filter((key) => isClearableKey(key, includePreferences)),
   ])].sort();
+  return removeKeys(storage, keys);
+}
+
+function removeKeys(storage: Storage, keys: string[]): StorageClearResult {
   const removed: string[] = [];
   const failed: StorageDiagnostic[] = [];
   for (const key of keys) {
     try {
       storage.removeItem(key);
+      lastWrites.get(storage)?.delete(key);
       removed.push(key);
     } catch (error) {
       failed.push(recordDiagnostic(key, "remove", error));
@@ -480,14 +543,6 @@ export function saveOnboardingRecordResult(): StorageWriteResult {
   return writeJson(ONBOARDING_KEY, createOnboardingRecord());
 }
 
-export function saveOnboardingRecord(): OnboardingRecord | null {
-  const record = createOnboardingRecord();
-  // Keep the record-shaped return for existing callers while making failure
-  // explicit. New UI code should prefer saveOnboardingRecordResult() when it
-  // needs the diagnostic kind and message.
-  return writeJson(ONBOARDING_KEY, record).ok ? record : null;
-}
-
 export function loadCache<T>(raw?: string | null): T | null {
   return readJson<T>(KOAN_CACHE_KEY, raw);
 }
@@ -528,7 +583,35 @@ export function loadCleCache(raw?: string | null): CleData | null {
 }
 
 export function saveCleCache(cache: CleData): StorageWriteResult {
-  return writeJson(CLE_CACHE_KEY, compactCleCache(cache));
+  // Invalidate before switching owners. If the index write hits quota,
+  // readers can still recover from the authoritative cache.
+  const owner = cache.ownerHash || null;
+  const indexed = readJson<unknown>(CLE_OWNER_HASH_KEY);
+  if (indexed !== null && indexed !== owner) {
+    const storage = getStorage();
+    if (storage) {
+      const result = removeKeys(storage, [CLE_OWNER_HASH_KEY]);
+      if (!result.ok) return { ok: false, key: CLE_CACHE_KEY, error: result.failed[0] };
+    }
+  }
+  const result = writeJson(CLE_CACHE_KEY, compactCleCache(cache));
+  if (result.ok && owner && owner !== indexed) writeJson(CLE_OWNER_HASH_KEY, owner);
+  return result;
+}
+
+export function loadCleOwnerHash(): string | null {
+  const owner = readJson<unknown>(CLE_OWNER_HASH_KEY);
+  if (typeof owner === "string" && owner) return owner;
+  const legacy = loadCleCache()?.ownerHash;
+  return typeof legacy === "string" && legacy ? legacy : null;
+}
+
+export function clearCleCache(): StorageClearResult {
+  const storage = getStorage();
+  if (!storage) return { ok: false, removed: [], failed: [
+    recordDiagnostic(CLE_CACHE_KEY, "unavailable", "localStorage is unavailable"),
+  ] };
+  return removeKeys(storage, [CLE_OWNER_HASH_KEY, CLE_CACHE_KEY]);
 }
 
 export function loadCleMaterialsCache<T>(): T | null {

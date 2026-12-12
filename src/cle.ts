@@ -1,18 +1,23 @@
+import { taskRelease, type TaskRelease } from "./task-release";
+import { withoutInlineHandlers } from "./parser-html";
 import { restoreCleAnnouncements, sortedAnnouncements } from "./cle-cache";
 import { MANUAL_REFRESH_TTL_MS } from "./sync";
 import { applyCacheOwnership, hashCacheOwner, ownerView, resourceOwner, type CacheOwnership } from "./cache-owner";
-import { crawlCleList, type CleListCrawl } from "./cle-crawl";
+import { CHECKPOINT_INTERVAL_MS, crawlCleList, type CleListCrawl } from "./cle-crawl";
 import { httpFailure, isAuthenticationError, pageFailure, requestFailure, responseFailure, type FailureKind, type FailureResponse } from "./request-error";
 import {
+  CLE_CACHE_KEY,
   CLE_MATERIALS_CACHE_KEY,
   loadCleMaterialsCache,
   loadCleCache,
+  loadCleOwnerHash,
   saveCleCache,
   saveCleMaterialsCache,
 } from "./storage";
 
 export { compactCleCache, restoreCleAnnouncements } from "./cle-cache";
 
+const jaCollator = new Intl.Collator("ja");
 const CLE_ORIGIN = "https://www.cle.osaka-u.ac.jp";
 const API_ORIGIN = `${CLE_ORIGIN}/learn/api`;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
@@ -32,19 +37,22 @@ const MAX_STATUS_TASK_LIMIT = 12;
 const MAX_STATUS_COURSES_PER_REFRESH = 12;
 const GRADED_STATUS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+const RELEASE_TTL_MS = 2 * HOUR_MS;
 const MAX_ANNOUNCEMENT_COURSES_PER_REFRESH = 12;
 // Material lists are intentionally kept usable for longer than the dashboard
 // summary. Opening a course should be cache-first; an explicit "再取得" is
 // available when the user needs to verify the latest list immediately.
 const MATERIALS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// Recheck even unchanged parent timestamps daily. Manual refresh always reads the listing.
+const ATTACHMENT_RECHECK_MS = 24 * 60 * 60 * 1000;
 export const MATERIALS_CACHE_MAX_COURSES = 50;
 export const MATERIALS_CACHE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const MATERIALS_CACHE_RETRY_MAX_COURSES = 25;
 const MATERIALS_PAGE_SIZE = 100;
 const MAX_MATERIAL_FOLDER_DEPTH = 8;
 const MAX_API_PAGES = 100;
-const MATERIAL_FETCH_CONCURRENCY = 3;
-const SYNC_CONCURRENCY = 3;
+const MATERIAL_FETCH_CONCURRENCY = 8;
+const SYNC_CONCURRENCY = 8;
 const CLE_LEASE_KEY = "koan-plus-cle-refresh-lease-v1";
 const CLE_ATTEMPT_KEY = "koan-plus-cle-refresh-attempt-v1";
 const CLE_FAILURE_KEY = "koan-plus-cle-refresh-failure-v1";
@@ -81,6 +89,9 @@ export type CleTask = {
   possibleScore?: number;
   statusUpdatedAt?: string | null;
   statusSource?: "published-grade" | "grade-status" | "attempt" | "empty-attempts" | "unknown";
+  contentId?: string;
+  release?: TaskRelease;
+  statusReadIssue?: "permission" | "unavailable";
   statusFailureCount?: number;
   statusNextRetryAt?: number;
 };
@@ -129,6 +140,9 @@ export type CleMaterial = {
   folderPath: string[];
   folderIds?: string[];
   downloadUrl: string;
+  // Only direct file attachments have a reusable, versioned listing.
+  sourceModified?: string;
+  attachmentCheckedAt?: string;
 };
 
 export type CleMaterialList = CacheOwnership & {
@@ -151,6 +165,7 @@ type MaterialCrawl = {
   materials: CleMaterial[];
   pages: Record<string, CleListCrawl>;
   documents: Array<[string, CleDocumentStub]>;
+  ultra?: boolean;
   stable: boolean;
   retryAt?: number;
 };
@@ -243,7 +258,7 @@ type CleTabMessage = FailureResponse & {
   error?: string;
   downloadId?: number;
   files?: Array<{ url: string; fileName: string; contentId?: string }>;
-  heads?: Array<{ url: string; ok: boolean; contentDisposition: string; contentType: string }>;
+  heads?: Array<{ url: string; ok: boolean; status?: number; contentDisposition: string; contentType: string }>;
 };
 
 type JsonRecord = Record<string, unknown>;
@@ -255,6 +270,8 @@ export type CleActiveCourse = {
 type CleRefreshOptions = {
   activeCourses?: CleActiveCourse[];
   priorityCourseCode?: string;
+  focus?: () => { tasks: boolean; courseCode?: string };
+  onPreview?: (patch: Partial<CleData>) => void;
   messagesFocused?: boolean;
   refreshRecent?: boolean;
   bypassBackoff?: boolean;
@@ -266,6 +283,7 @@ const downloadRequests = new Map<string, Promise<number>>();
 
 type CleRefreshContext = {
   deadlineAt: number;
+  prioritize?: (path: string) => boolean;
   ownerHash?: string | null;
   ownerConflict?: boolean;
   persistLists?: boolean;
@@ -273,39 +291,62 @@ type CleRefreshContext = {
   listErrors?: Map<string, unknown>;
   requiresOwner?: boolean;
   taskOwnerHash?: string;
+  checkpointStore?: CleRefreshContext["listStore"];
   listStore?: { read: (url: string) => CleListCrawl | undefined; save: (url: string, state: CleListCrawl) => boolean };
 };
 
 class CleRequestSemaphore {
-  private readonly limit: number;
+  private limit: number;
+  private successes = 0;
   private active = 0;
-  private queue: Array<{ slots: number; start: () => void }> = [];
+  private queue: Array<{ slots: number; start: (slots: number) => void; priority: () => number }> = [];
+  private overtakes = 0;
 
-  constructor(limit: number) {
-    this.limit = Math.max(1, Math.floor(limit) || 1);
+  constructor(private readonly maximum: number) {
+    this.limit = Math.max(1, Math.floor(maximum) || 1);
+  }
+
+  private backoff() {
+    this.successes = 0;
+    this.limit = Math.max(2, Math.floor(this.limit / 2));
   }
 
   private drain() {
-    while (this.queue.length && this.active + this.queue[0].slots <= this.limit) {
-      const { slots, start } = this.queue.shift()!;
+    while (this.queue.length && this.active < this.limit) {
+      // Re-evaluate focus when a slot actually opens. After one window of
+      // overtakes, the oldest waiter (including multi-slot HEAD) goes first.
+      let index = 0;
+      if (this.overtakes < this.limit) {
+        let best = this.queue[0].priority();
+        for (let i = 1; i < this.queue.length; i++) {
+          const rank = this.queue[i].priority();
+          if (rank > best) { best = rank; index = i; }
+        }
+      }
+      const slots = Math.min(this.limit, this.queue[index].slots);
+      if (this.active + slots > this.limit) break;
+      this.overtakes = index ? this.overtakes + 1 : 0;
+      const [{ start }] = this.queue.splice(index, 1);
       this.active += slots;
-      start();
+      start(slots);
     }
   }
 
   async run<T>(
-    task: (holdUntil: (request: Promise<unknown>) => void) => Promise<T>,
+    task: (holdUntil: (request: Promise<unknown>) => void, slots: number) => Promise<T>,
     context?: CleRefreshContext,
     requestedSlots = 1,
+    priority: () => number = () => 0,
+    throttled?: (result: T) => boolean,
   ): Promise<T> {
     ensureRefreshTime(context);
-    const slots = Math.max(1, Math.min(this.limit, Math.floor(requestedSlots) || 1));
-    await new Promise<void>((resolve, reject) => {
+    const requested = Math.max(1, Math.min(this.maximum, Math.floor(requestedSlots) || 1));
+    const slots = await new Promise<number>((resolve, reject) => {
       const ticket = {
-        slots,
-        start: () => {
+        slots: requested, priority,
+        start: (granted: number) => {
           if (timer !== undefined) globalThis.clearTimeout(timer);
-          resolve();
+          resolve(granted);
         },
       };
       const timer = context && globalThis.setTimeout(() => {
@@ -324,7 +365,19 @@ class CleRequestSemaphore {
     };
     try {
       ensureRefreshTime(context);
-      return await task((request) => { inFlight = request; });
+      const result = await task((request) => { inFlight = request; }, slots);
+      if (throttled?.(result)) this.backoff();
+      else if (this.limit < this.maximum && ++this.successes >= this.maximum) {
+        this.limit++;
+        this.successes = 0;
+      }
+      return result;
+    } catch (error) {
+      this.successes = 0;
+      if (error instanceof CleRequestError && (error.status === 429 || error.status === 503)) {
+        this.backoff();
+      }
+      throw error;
     } finally {
       // A caller deadline can expire before the background GET settles.
       if (inFlight) void inFlight.then(release, release);
@@ -709,12 +762,9 @@ function indexCourseNames(courses: NamedCourse[]) {
   };
 }
 
-export function resolveActiveCleCourses(
-  courses: CleCourse[],
-  activeCourses: CleActiveCourse[],
-) {
-  if (!activeCourses.length) return [];
-  type YearCourses = { all: NamedCourse[]; byCode: Map<string, NamedCourse[]> };
+// A merged child's timetable identity belongs to the accessible parent.
+export function createCleCourseResolver(courses: CleCourse[]) {
+  type YearCourses = { all: NamedCourse[]; byCode: Map<string, NamedCourse[]>; parents: Map<string, CleCourse> };
   const byYear = new Map<string, YearCourses>();
   for (const course of courses) {
     if (course.available === false) continue;
@@ -722,32 +772,65 @@ export function resolveActiveCleCourses(
       const year = courseYearFromDisplayId(identity.displayId);
       let bucket = byYear.get(year);
       if (!bucket) {
-        bucket = { all: [], byCode: new Map() };
+        bucket = { all: [], byCode: new Map(), parents: new Map() };
         byYear.set(year, bucket);
       }
       const entry = { course, name: cleanCourseName(identity.name) };
       bucket.all.push(entry);
-      const sameCode = bucket.byCode.get(identity.timetableCode);
+      const code = identity.timetableCode || courseCodeFromDisplayId(identity.displayId);
+      if (!code) continue;
+      if (identity !== course) bucket.parents.set(code, course);
+      const sameCode = bucket.byCode.get(code);
       if (sameCode) sameCode.push(entry);
-      else bucket.byCode.set(identity.timetableCode, [entry]);
+      else bucket.byCode.set(code, [entry]);
     }
   }
   const nameIndexes = new Map<NamedCourse[], ReturnType<typeof indexCourseNames>>();
+  return (active: CleActiveCourse, mode: "sync" | "detail" | "registered" = "sync") => {
+    const bucket = byYear.get(active.year);
+    const parent = bucket?.parents.get(active.code);
+    if (parent) return parent;
+    let sameCode = bucket?.byCode.get(active.code);
+    // Some cached display IDs lack a year. Only use them for display, never to expand a sync.
+    if (!sameCode && mode !== "sync") {
+      if (!active.year) {
+        const candidates = [...byYear.values()].flatMap(year => year.byCode.get(active.code) ?? []);
+        if (candidates.length) return candidates.length === 1 ? candidates[0].course : undefined;
+      }
+      const undated = byYear.get("");
+      const undatedParent = undated?.parents.get(active.code);
+      if (undatedParent) return undatedParent;
+      sameCode = undated?.byCode.get(active.code);
+    }
+    if (sameCode?.length === 1) return sameCode[0].course;
+    if (!sameCode && mode === "registered") return undefined;
+    const candidates = sameCode ?? bucket?.all;
+    if (!candidates?.length) return undefined;
+    let findByName = nameIndexes.get(candidates);
+    if (!findByName) {
+      findByName = indexCourseNames(candidates);
+      nameIndexes.set(candidates, findByName);
+    }
+    return findByName(cleanCourseName(active.title)) ?? sameCode?.[0].course;
+  };
+}
+
+export function registeredCleIds(courses: CleCourse[], registrations: CleActiveCourse[]) {
+  const resolve = createCleCourseResolver(courses);
+  const ids = new Set<string>();
+  for (const active of registrations) {
+    const course = resolve(active, "registered");
+    if (course) ids.add(course.courseId);
+  }
+  return ids;
+}
+
+export function resolveActiveCleCourses(courses: CleCourse[], activeCourses: CleActiveCourse[]) {
+  if (!activeCourses.length) return [];
+  const resolve = createCleCourseResolver(courses);
   const resolved = new Map<string, CleCourse>();
   for (const active of activeCourses) {
-    const bucket = byYear.get(active.year);
-    if (!bucket) continue;
-    const sameCode = bucket.byCode.get(active.code);
-    let match = sameCode?.[0].course;
-    if (sameCode?.length !== 1) {
-      const candidates = sameCode || bucket.all;
-      let findByName = nameIndexes.get(candidates);
-      if (!findByName) {
-        findByName = indexCourseNames(candidates);
-        nameIndexes.set(candidates, findByName);
-      }
-      match = findByName(cleanCourseName(active.title)) || match;
-    }
+    const match = resolve(active);
     if (match) resolved.set(match.courseId, match);
   }
   return [...resolved.values()];
@@ -877,6 +960,8 @@ async function fetchJsonOnce(
 async function fetchJson(url: string, tabId?: number, context?: CleRefreshContext) {
   const requestUrl = normalizePageUrl(url, url);
   const key = `${tabId ?? "auto"}:${requestUrl}`;
+  const path = new URL(requestUrl).pathname;
+  const material = /\/courses\/[^/]+\/contents(?:\/|$)/.test(path);
   const existing = jsonRequests.get(key);
   if (existing) return context ? withTimeout(existing, refreshRemaining(context), context) : existing;
   const request = (async () => {
@@ -884,7 +969,8 @@ async function fetchJson(url: string, tabId?: number, context?: CleRefreshContex
     for (let attempt = 0; ; attempt += 1) {
       ensureRefreshTime(context);
       try {
-        return await cleRequests.run((holdUntil) => fetchJsonOnce(requestUrl, requestTabId, context, holdUntil), context);
+        return await cleRequests.run((holdUntil) => fetchJsonOnce(requestUrl, requestTabId, context, holdUntil),
+          context, 1, () => material ? 2 : context?.prioritize?.(path) ? 1 : 0);
       } catch (error) {
         if (error instanceof CleDeadlineError) throw error;
         const requestError = error instanceof CleRequestError
@@ -997,10 +1083,6 @@ function hasMaterialCrawl(entry: CleMaterialList) {
     Object.values(entry.retainedResources || {}).some(values => values.some(value => value.values?.crawl)));
 }
 
-function loadMaterialCache(preserveCourseId?: string): MaterialCache {
-  return retainMaterialCache(loadCleMaterialsCache<unknown>(), preserveCourseId);
-}
-
 function saveMaterialCache(cache: unknown, preserveCourseId?: string) {
   return saveCleMaterialsCache(retainMaterialCache(cache, preserveCourseId));
 }
@@ -1056,9 +1138,18 @@ export function withMaterialCacheWarnings(
 }
 
 export function getCachedCourseMaterials(courseId: string) {
-  const value = loadMaterialCache(courseId)[courseId];
+  const value = readCourseMaterials(courseId);
+  return value ? visibleCourseMaterials(courseId, value, loadCleOwnerHash() || undefined) : null;
+}
+
+// Retention always exempts the requested course. Validate only that entry on
+// reads and leave pruning and sorting of the full cache to writes.
+function readCourseMaterials(courseId: string) {
+  return normalizeMaterialList(courseId, asRecord(loadCleMaterialsCache<unknown>())[courseId]) ?? undefined;
+}
+
+function visibleCourseMaterials(courseId: string, value?: CleMaterialList, owner?: string) {
   if (!value) return null;
-  const owner = loadCleCache()?.ownerHash;
   if (!owner || !value.ownerHash || resourceOwner(value, "materials") === owner) return value;
   if (value.pendingResources?.materials?.ownerHash !== owner && !value.retainedResources?.materials?.some(entry => entry.ownerHash === owner)) return null;
   return ownerView(value, { courseId, materials: [], updatedAt: "", complete: false }, MATERIAL_OWNER_RESOURCES, owner);
@@ -1245,10 +1336,11 @@ function extractFileIdentifier(value: string) {
 async function fetchFileMetadataBatch(urls: string[], tabId?: number) {
   const metadataByUrl = new Map<string, { fileName: string; mimeType: string }>();
   if (!urls.length) return metadataByUrl;
-  for (let start = 0; start < urls.length; start += 100) {
-    const batch = urls.slice(start, start + 100);
+  while (urls.length) {
     try {
-      const result = await cleRequests.run((holdUntil) => {
+      const result = await cleRequests.run((holdUntil, slots) => {
+        // Background HEAD workers run six at a time. Bound their input during backoff.
+        const batch = urls.splice(0, slots < 6 ? slots : 100);
         const request = chrome.runtime.sendMessage({
           type: "cle-head-batch",
           urls: batch,
@@ -1256,7 +1348,8 @@ async function fetchFileMetadataBatch(urls: string[], tabId?: number) {
         }) as Promise<CleTabMessage>;
         holdUntil(request);
         return withTimeout(request, Math.max(REQUEST_TIMEOUT_MS, batch.length * 4000));
-      }, undefined, Math.min(MATERIAL_FETCH_CONCURRENCY, batch.length));
+      }, undefined, Math.min(6, urls.length), () => 2,
+        response => Array.isArray(response?.heads) && response.heads.some(head => head.status === 429 || head.status === 503));
       if (!result?.ok && isCleAuthenticationError(result?.error)) {
         throw new Error(result?.error || "CLEの認証が切れました。");
       }
@@ -1349,6 +1442,7 @@ async function resolveMaterialNames(
   materials: CleMaterial[],
   tabId?: number,
   documents: Map<string, CleDocumentStub> = new Map(),
+  previous: CleMaterial[] = [],
 ) {
   const unresolved = new Map<number, string>();
   materials.forEach((material, index) => {
@@ -1373,6 +1467,31 @@ async function resolveMaterialNames(
       if (name && !isInternalMaterialName(name)) applyName(index, name);
     }
   };
+
+  // A document and a second reference can describe the same download. Use
+  // only unambiguous names from this scan, including the full query in the key.
+  const knownNames = new Map<string, string | null>();
+  for (const { downloadUrl, fileName } of materials) {
+    if (isInternalMaterialName(fileName) || /^配布資料(?: \d+)?$/.test(fileName)) continue;
+    const old = knownNames.get(downloadUrl);
+    knownNames.set(downloadUrl, old === undefined || old === fileName ? fileName : null);
+  }
+  for (const index of unresolved.keys()) {
+    const name = knownNames.get(resolved[index].downloadUrl);
+    if (name) applyName(index, name);
+  }
+  if (!unresolved.size) return resolved;
+
+  const prior = new Map(previous.map(file => [materialIdentity(file), file]));
+  for (const index of unresolved.keys()) {
+    const file = resolved[index];
+    const old = prior.get(materialIdentity(file));
+    if (old && old.downloadUrl === file.downloadUrl && !knownNames.has(file.downloadUrl) &&
+        !isInternalMaterialName(old.fileName) && !/^配布資料(?: \d+)?$/.test(old.fileName)) {
+      applyName(index, old.fileName, old.mimeType);
+    }
+  }
+  if (!unresolved.size) return resolved;
 
   applyNamesByUrl(await fetchVisibleFileNames(tabId));
   if (!unresolved.size) return resolved;
@@ -1451,7 +1570,7 @@ function collectEmbeddedMaterials(
   const names = new WeakMap<object, FileNameCandidate | null>();
   const visitHtml = (body: string) => {
     if (!body.includes("href")) return;
-    const document = new DOMParser().parseFromString(body, "text/html");
+    const document = new DOMParser().parseFromString(withoutInlineHandlers(body), "text/html");
     document.querySelectorAll("a[href]").forEach((anchor) => {
       // Ultra documents render file anchors with an empty body; the file name
       // and MIME type live in the data-bbfile attribute as JSON (linkName).
@@ -1564,6 +1683,26 @@ function normalizePageUrl(value: string, currentUrl: string) {
   return nextUrl;
 }
 
+// CLE can return offset-only links. Keep the same course, projection and tree mode
+// for both transient reads and pages restored from a material checkpoint.
+function normalizeMaterialPage(value: string, current: string, initial: string, next = false) {
+  const page = new URL(normalizePageUrl(value, current));
+  const start = new URL(initial);
+  const invalid = () => new Error("資料の次ページが取得条件と一致しません。");
+  if (page.pathname !== start.pathname || page.hash || page.username || page.password) throw invalid();
+  for (const [name, raw] of page.searchParams) {
+    if (page.searchParams.getAll(name).length !== 1) throw invalid();
+    if (name === "offset" || name === "limit") {
+      const n = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) ||
+          (name === "limit" && (n < 1 || n > MATERIALS_PAGE_SIZE))) throw invalid();
+      start.searchParams.set(name, String(n));
+    } else if (start.searchParams.get(name) !== raw) throw invalid();
+  }
+  if (next && Number(start.searchParams.get("offset")) <= Number(new URL(current).searchParams.get("offset"))) throw invalid();
+  return normalizePageUrl(start.href, initial);
+}
+
 function listCheckpointResponse(value: unknown, url: string) {
   const response = asRecord(value);
   if (!Array.isArray(response.results)) return value;
@@ -1604,12 +1743,41 @@ function appendUniqueRecords(
   }
 }
 
+function createCheckpointStore() {
+  let raw = readCoordinationValue(CLE_CACHE_KEY);
+  let saved = loadCleCache(raw) || EMPTY_CLE_DATA;
+  return {
+    read: (name: string) => saved.listCrawls?.[name],
+    save(name: string, state: CleListCrawl) {
+      // Merge intervening writes from other tabs without reparsing unchanged data.
+      const latest = readCoordinationValue(CLE_CACHE_KEY);
+      if (latest !== raw) {
+        const current = loadCleCache(latest);
+        if (!current || current.ownerHash !== saved.ownerHash) return false;
+        saved = current;
+        raw = latest;
+      }
+      const old = saved.listCrawls?.[name];
+      const listCrawlHistory = { ...saved.listCrawlHistory };
+      if (old && (old.ownerHash !== state.ownerHash || old.visited.length > state.visited.length)) {
+        listCrawlHistory[name] = [...(listCrawlHistory[name] || []), old];
+      }
+      const next = { ...saved, listCrawls: { ...saved.listCrawls, [name]: state }, listCrawlHistory };
+      const write = saveCleCache(next);
+      if (!write.ok) return false;
+      saved = next;
+      raw = write.serialized;
+      return true;
+    },
+  };
+}
+
 export async function fetchAllResults(
   url: string,
   tabId?: number,
   label = "CLE一覧",
   context?: CleRefreshContext,
-  options?: { strict?: boolean },
+  options?: { strict?: boolean; material?: boolean },
 ) {
   requireCleApiUrl(url);
   if (!context?.listStore && (options?.strict || context && !context.persistLists)) {
@@ -1617,16 +1785,10 @@ export async function fetchAllResults(
   }
   const key = normalizePageUrl(url, url);
   const liveUsers = new Map<string, string>();
-  const store = context?.listStore || (context?.persistLists ? {
-    read: (name: string) => loadCleCache()?.listCrawls?.[name],
-    save: (name: string, state: CleListCrawl) => {
-      const saved = loadCleCache() || EMPTY_CLE_DATA;
-      const old = saved.listCrawls?.[name];
-      const displaced = old && (old.ownerHash !== state.ownerHash || old.visited.length > state.visited.length);
-      return saveCleCache({ ...saved, listCrawls: { ...saved.listCrawls, [name]: state },
-        listCrawlHistory: { ...saved.listCrawlHistory, [name]: [...(saved.listCrawlHistory?.[name] || []), ...(displaced ? [old] : [])] } }).ok;
-    },
-  } : undefined);
+  const store = context?.listStore ?? (context?.persistLists
+    ? context.checkpointStore ??= createCheckpointStore()
+    : undefined);
+  const previous = store?.read(key);
   try {
     const rows = await crawlCleList(key, {
       fetch: async page => {
@@ -1636,13 +1798,14 @@ export async function fetchAllResults(
         }
         return listCheckpointResponse(data, page);
       },
-      normalize: normalizePageUrl,
+      normalize: options?.material ? (value, current) => normalizeMaterialPage(value, current, key) : normalizePageUrl,
+      normalizeNext: options?.material ? (value, current) => normalizeMaterialPage(value, current, key, true) : undefined,
       save: state => {
         if (context?.ownerConflict) return false;
         if (context?.ownerHash) state.ownerHash = context.ownerHash;
         return store?.save(key, state) ?? true;
       },
-      previous: context?.requiresOwner && !context.ownerHash && store?.read(key)?.complete ? undefined : store?.read(key),
+      previous: context?.requiresOwner && !context.ownerHash && previous?.complete ? undefined : previous,
       ownerHash: context?.ownerHash,
       owner: () => context?.ownerHash,
       maxPages: MAX_API_PAGES,
@@ -1671,7 +1834,7 @@ async function readTransientList(
   tabId?: number,
   label = "CLE一覧",
   context?: CleRefreshContext,
-  options?: { strict?: boolean },
+  options?: { strict?: boolean; material?: boolean },
 ) {
   requireCleApiUrl(url);
   const collected: JsonRecord[] = [];
@@ -1710,6 +1873,14 @@ async function readTransientList(
     else appendUniqueRecords(collected, items, identities);
     const next = pagingNextUrl(response);
     if (next) {
+      if (options?.material) {
+        try {
+          nextUrl = normalizeMaterialPage(next, nextUrl, initialUrl, true);
+        } catch {
+          throw new ClePartialResultsError(`${label}の次ページが取得条件と一致しません。`, collected);
+        }
+        continue;
+      }
       nextUrl = normalizePageUrl(next, nextUrl);
       if (options?.strict) {
         const initial = new URL(initialUrl);
@@ -1750,7 +1921,34 @@ async function readTransientList(
 }
 
 type MaterialPrefix = "/public/v1" | "/v1";
+const MATERIAL_PREFIX_KEY = "koan-plus-cle-material-prefixes-v1";
 const materialPrefixes = new Map<string, MaterialPrefix>();
+let prefixOwner: string | null | undefined;
+
+function loadMaterialPrefixes(owner: string | null) {
+  if (prefixOwner === owner) return;
+  prefixOwner = owner;
+  materialPrefixes.clear();
+  const raw = readCoordinationValue(MATERIAL_PREFIX_KEY);
+  if (!raw) return;
+  try {
+    const saved = JSON.parse(raw);
+    if (owner && saved.owner === owner && Array.isArray(saved.courses)) {
+      for (const id of saved.courses) if (typeof id === "string") materialPrefixes.set(id, "/v1");
+      return;
+    }
+  } catch { /* Ignore corrupt hints. */ }
+  removeCoordinationValue(MATERIAL_PREFIX_KEY);
+}
+
+function rememberMaterialPrefix(courseId: string, prefix: MaterialPrefix) {
+  if ((materialPrefixes.get(courseId) || "/public/v1") === prefix) return;
+  if (prefix === "/v1") materialPrefixes.set(courseId, prefix);
+  else materialPrefixes.delete(courseId);
+  if (prefixOwner && prefixOwner === loadCleOwnerHash()) {
+    writeCoordinationValue(MATERIAL_PREFIX_KEY, JSON.stringify({ owner: prefixOwner, courses: [...materialPrefixes.keys()] }));
+  }
+}
 const CONTENT_FIELDS = "id,parentId,title,position,hasChildren,availability,contentHandler,body,created,modified";
 
 function isMaterialAuthenticationError(error: unknown) {
@@ -1765,14 +1963,16 @@ async function fetchMaterialEndpoint<T>(
   courseId: string,
   read: (prefix: MaterialPrefix) => Promise<T>,
 ) {
+  const owner = prefixOwner;
   const [preferred, alternate] = materialPrefixesFor(courseId);
   try {
     return await read(preferred);
   } catch (error) {
     if (error instanceof ClePartialResultsError && error.results.length) throw error;
-    if (shouldStopOptionalReads(error)) throw error;
+    const cause = error instanceof ClePartialResultsError ? asRecord(error).cause : error;
+    if (shouldStopOptionalReads(cause)) throw error;
     const result = await read(alternate);
-    if (isRestrictedEndpoint(error)) materialPrefixes.set(courseId, alternate);
+    if (owner === prefixOwner && isRestrictedEndpoint(cause)) rememberMaterialPrefix(courseId, alternate);
     return result;
   }
 }
@@ -1782,12 +1982,45 @@ function materialContentsPath(courseId: string, contentId?: string) {
   return contentId ? `${root}/${encodeURIComponent(contentId)}` : root;
 }
 
-async function fetchContents(courseId: string, tabId?: number, parentId?: string, recursive = false, context?: CleRefreshContext) {
+async function fetchContents(courseId: string, scan: MaterialScan, parentId?: string, recursive = false, context?: CleRefreshContext) {
   const path = materialContentsPath(courseId, parentId) + (parentId ? "/children" : "");
   const params = new URLSearchParams({ limit: String(MATERIALS_PAGE_SIZE), fields: CONTENT_FIELDS });
   if (recursive) params.set("recursive", "true");
-  return fetchMaterialEndpoint(courseId, (prefix) =>
-    fetchAllResults(`${API_ORIGIN}${prefix}${path}?${params}`, tabId, "資料一覧", context, { strict: true }));
+  const list = (url: string) => fetchAllResults(url, scan.tabId, "資料一覧", context, { strict: true, material: true });
+  const ultra = async () => {
+    // Ultra uses a literal ROOT and string handlers. Never follow activity,
+    // assessment or tracking links from the outline.
+    const rows = await list(`${API_ORIGIN}/v1${path}${parentId ? "" : "/ROOT/children"}?limit=${MATERIALS_PAGE_SIZE}`);
+    if (rows.some(row => !asString(row.id) || !asString(row.title) || !contentHandlerId(row))) {
+      throw new Error("CLEの資料項目を確認できませんでした。");
+    }
+    scan.ultra = true;
+    return rows.map(row => ({ ...row, modified: asString(row.modifiedDate) || asString(row.modified),
+      created: asString(row.createdDate) || asString(row.created) }));
+  };
+  if (scan.ultra) return ultra();
+  return fetchMaterialEndpoint(courseId, async prefix => {
+    try {
+      return await list(`${API_ORIGIN}${prefix}${path}?${params}`);
+    } catch (error) {
+      if (prefix !== "/v1" || parentId || recursive || asRecord(error).status !== 404 ||
+          shouldStopOptionalReads(error) || (error instanceof ClePartialResultsError && error.results.length)) throw error;
+      return ultra();
+    }
+  });
+}
+
+const LEAF_HANDLERS = new Set([
+  "resource/x-bb-file", "resource/x-bb-document", "resource/x-bb-externallink",
+  "resource/x-bb-courselink", "resource/x-bb-asmt-test-link",
+]);
+
+function treeChildFlag(row: JsonRecord) {
+  if (typeof row.hasChildren === "boolean") return row.hasChildren;
+  // Only known leaf handlers may omit this field. Unknown containers still
+  // require an independent children read.
+  if (row.hasChildren === undefined && LEAF_HANDLERS.has(contentHandlerId(row))) return false;
+  return undefined;
 }
 
 function validateMaterialTree(roots: JsonRecord[], contents: JsonRecord[]) {
@@ -1799,7 +2032,7 @@ function validateMaterialTree(roots: JsonRecord[], contents: JsonRecord[]) {
   if (rootIds.size !== roots.length) throw malformed();
   for (const row of contents) {
     const id = asString(row.id);
-    if (!id || !asString(row.title) || byId.has(id) || typeof row.hasChildren !== "boolean") throw malformed();
+    if (!id || !asString(row.title) || byId.has(id) || treeChildFlag(row) === undefined) throw malformed();
     byId.set(id, row);
   }
   for (const row of contents) {
@@ -1821,13 +2054,13 @@ function validateMaterialTree(roots: JsonRecord[], contents: JsonRecord[]) {
     if (seen.has(id) || depth > MAX_MATERIAL_FOLDER_DEPTH) throw malformed();
     seen.add(id);
     const descendants = children.get(id) || [];
-    if (byId.get(id)?.hasChildren !== Boolean(descendants.length)) throw malformed();
+    // Parent references were validated above. A folder may have no visible children.
     for (const child of descendants) visit(asString(child.id), depth + 1);
   };
   for (const root of roots) {
     const id = asString(root.id);
     const row = byId.get(id);
-    if (!row || row.title !== root.title || row.hasChildren !== root.hasChildren ||
+    if (!row || row.title !== root.title || treeChildFlag(row) !== treeChildFlag(root) ||
       (root.parentId !== undefined && asString(row.parentId) !== asString(root.parentId)) ||
       contentHandlerId(row) !== contentHandlerId(root) ||
       asRecord(row.availability).available !== asRecord(root.availability).available) throw malformed();
@@ -1853,6 +2086,7 @@ async function fetchDocumentDetails(
   if (fromParent.length || hasDocumentBody(content.body)) return fromParent;
   const contentId = asString(content.id);
   const path = materialContentsPath(courseId, contentId);
+  const owner = prefixOwner;
   let deniedPublic = false;
   let failed = false;
   for (const prefix of materialPrefixesFor(courseId)) {
@@ -1862,9 +2096,8 @@ async function fetchDocumentDetails(
         failed = true;
         continue;
       }
-      if (deniedPublic && prefix === "/v1") materialPrefixes.set(courseId, prefix);
-      const files = collectEmbeddedMaterials(courseId, content, folderPath, detail);
-      if (files.length || hasDocumentBody(detail.body)) return files;
+      if (owner === prefixOwner && deniedPublic && prefix === "/v1") rememberMaterialPrefix(courseId, prefix);
+      return collectEmbeddedMaterials(courseId, content, folderPath, detail);
     } catch (error) {
       if (isMaterialAuthenticationError(error)) throw error;
       failed = true;
@@ -1879,7 +2112,32 @@ async function fetchDocumentDetails(
   return [];
 }
 
+type MaterialPreview = (files: CleMaterial[]) => void;
+
+// Keep the first usable rows stable while slower folders and file names resolve.
+// Preview rows are never used as a completed list or stored separately.
+function materialPreview(owner: string | null, notify?: MaterialPreview): MaterialPreview | undefined {
+  if (!notify) return;
+  const ready = new Map<string, CleMaterial>();
+  let lastUpdate = -Infinity;
+  return files => {
+    if (!files.length) return;
+    const before = ready.size;
+    for (const file of files) {
+      if (isInternalMaterialName(file.fileName) || file.fileName === "配布資料") continue;
+      ready.set(materialIdentity(file), file);
+    }
+    if (ready.size === before || Date.now() - lastUpdate < 150) return;
+    if (loadCleOwnerHash() !== owner) return;
+    lastUpdate = Date.now();
+    notify([...ready.values()]);
+  };
+}
+
 type MaterialScan = {
+  preview?: MaterialPreview;
+  ultra?: boolean;
+  priorFiles?: Map<string, CleMaterial[]>;
   tabId?: number;
   documents: Map<string, CleDocumentStub>;
   warnings: string[];
@@ -1944,10 +2202,18 @@ async function fetchAttachmentList(
 ): Promise<CleMaterial[]> {
   const contentId = asString(content.id);
   const suffix = `${materialContentsPath(courseId, contentId)}/attachments`;
+  const modified = contentHandlerId(content) === "resource/x-bb-file" ? asString(content.modified) : "";
+  const prior = scan.priorFiles?.get(contentId);
+  if (timestampValue(modified) && prior?.length && prior.every(file =>
+    file.sourceModified === modified && isFresh(file.attachmentCheckedAt, ATTACHMENT_RECHECK_MS) &&
+    materialPrefixesFor(courseId).some(prefix =>
+      file.downloadUrl === `${API_ORIGIN}${prefix}${suffix}/${encodeURIComponent(file.attachmentId)}/download`))) {
+    return prior.map(file => ({ ...file, ...location, title: materialFolderName(content) || file.fileName }));
+  }
   try {
     const { items, base } = await fetchMaterialEndpoint(courseId, async (prefix) => {
       const base = `${API_ORIGIN}${prefix}${suffix}`;
-      const items = await fetchAllResults(`${base}?limit=${MATERIALS_PAGE_SIZE}`, scan.tabId, "添付資料");
+      const items = await fetchAllResults(`${base}?limit=${MATERIALS_PAGE_SIZE}`, scan.tabId, "添付資料", undefined, { strict: true, material: true });
       return { items, base };
     });
     return items.flatMap((attachment): CleMaterial[] => {
@@ -1963,6 +2229,7 @@ async function fetchAttachmentList(
         mimeType: asString(attachment.mimeType) || "application/octet-stream",
         size: asNumber(attachment.size),
         addedAt: asString(content.modified) || asString(content.created),
+        ...(timestampValue(modified) ? { sourceModified: modified, attachmentCheckedAt: new Date().toISOString() } : {}),
         ...location,
         downloadUrl: `${base}/${encodeURIComponent(attachmentId)}/download`,
       }];
@@ -2016,7 +2283,7 @@ async function fetchMaterialFolder(
   try {
     contents = parentId && scan.tree
       ? scan.tree.get(parentId) || []
-      : await fetchContents(courseId, scan.tabId, parentId || undefined);
+      : await fetchContents(courseId, scan, parentId || undefined);
   } catch (error) {
     if (!parentId) scan.rootFailed = true;
     throw error;
@@ -2025,9 +2292,9 @@ async function fetchMaterialFolder(
     const contentId = asString(content.id);
     if (contentId) scan.observedContents.add(contentId);
   }
-  if (!parentId && contents.some(contentHasChildren)) {
+  if (!parentId && !scan.ultra && contents.some(contentHasChildren)) {
     try {
-      scan.tree = validateMaterialTree(contents, await fetchContents(courseId, scan.tabId, undefined, true));
+      scan.tree = validateMaterialTree(contents, await fetchContents(courseId, scan, undefined, true));
     } catch (error) {
       if (shouldStopOptionalReads(error)) {
         if (isMaterialAuthenticationError(error)) throw error;
@@ -2061,24 +2328,25 @@ async function fetchMaterialFolder(
     mapWithConcurrency(folders, MATERIAL_FETCH_CONCURRENCY,
       (content) => fetchMaterialChildren(courseId, content, location, depth, scan)),
     mapWithConcurrency(contents, MATERIAL_FETCH_CONCURRENCY,
-      (content) => fetchContentAttachments(courseId, content, location, scan)),
+      async (content) => {
+        const files = await fetchContentAttachments(courseId, content, location, scan);
+        scan.preview?.(files);
+        return files;
+      }),
   ]);
   return [...directMaterials, ...childMaterials].flat();
 }
 
 async function fetchUnownedMaterials(
   courseId: string,
-  tabId?: number,
-  force = false,
+  tabId: number | undefined,
+  cached: CleMaterialList | null,
+  preview?: MaterialPreview,
 ): Promise<CleMaterialList> {
-  const cached = getCachedCourseMaterials(courseId);
-  if (cached && !force && isMaterialCacheFresh(cached)) return cached;
-  const existing = materialRequests.get(courseId);
-  if (existing) return existing;
   const documents = new Map<string, CleDocumentStub>();
   const warnings: string[] = [];
   const scan: MaterialScan = {
-    tabId, documents, warnings, observedContents: new Set(), failedContents: new Set(), failedFolders: new Set(),
+    tabId, preview, documents, warnings, observedContents: new Set(), failedContents: new Set(), failedFolders: new Set(),
     foldersByPath: new Map(), rootFailed: false,
   };
   const request = (async () => {
@@ -2090,7 +2358,7 @@ async function fetchUnownedMaterials(
         0,
         scan,
       );
-      const namedMaterials = await resolveMaterialNames(courseId, materials, tabId, documents);
+      const namedMaterials = await resolveMaterialNames(courseId, materials, tabId, documents, cached?.materials);
       const uniqueByResource = new Map<string, CleMaterial>();
       namedMaterials.forEach((material) => {
         const key = materialIdentity(material);
@@ -2108,8 +2376,8 @@ async function fetchUnownedMaterials(
         .sort((left, right) => {
           const dateOrder = timestampValue(right.addedAt) - timestampValue(left.addedAt);
           if (dateOrder) return dateOrder;
-          const folderOrder = left.folderPath.join("/").localeCompare(right.folderPath.join("/"), "ja");
-          return folderOrder || left.title.localeCompare(right.title, "ja");
+          const folderOrder = jaCollator.compare(left.folderPath.join("/"), right.folderPath.join("/"));
+          return folderOrder || jaCollator.compare(left.title, right.title);
         });
       const result = {
         courseId,
@@ -2143,15 +2411,20 @@ async function fetchUnownedMaterials(
 }
 
 export async function fetchCourseMaterials(
-  courseId: string, tabId?: number, force = false,
+  courseId: string, tabId?: number, force = false, onPreview?: MaterialPreview,
 ): Promise<CleMaterialList> {
-  const cached = getCachedCourseMaterials(courseId);
+  let cacheRaw = readCoordinationValue(CLE_MATERIALS_CACHE_KEY);
+  let cache = asRecord(loadCleMaterialsCache<unknown>());
+  const raw = normalizeMaterialList(courseId, cache[courseId]) ?? undefined;
+  const owner = loadCleOwnerHash();
+  loadMaterialPrefixes(owner);
+  const cached = visibleCourseMaterials(courseId, raw, owner || undefined);
+  const previousNames = owner && resourceOwner(cached || {}, "materials") === owner ? cached?.materials : undefined;
   if (cached && !force && isMaterialCacheFresh(cached)) return cached;
   const existing = materialRequests.get(courseId);
   if (existing) return existing;
-  const raw = loadMaterialCache(courseId)[courseId];
-  const owner = loadCleCache()?.ownerHash || null;
-  if (!owner && !raw?.ownerHash && !raw?.crawl) return fetchUnownedMaterials(courseId, tabId, force);
+  const preview = cached?.materials.length || (!owner && raw?.ownerHash) ? undefined : materialPreview(owner, onPreview);
+  if (!owner && !raw?.ownerHash && !raw?.crawl) return fetchUnownedMaterials(courseId, tabId, cached, preview);
   const oldUnknown = raw?.unownedCrawl;
   const completedUnknown = !owner && oldUnknown?.stable && !oldUnknown.queue.length;
   const oldCrawl = owner ? cached?.crawl : completedUnknown ? undefined : oldUnknown || cached?.crawl;
@@ -2174,14 +2447,20 @@ export async function fetchCourseMaterials(
       byId.set(key, old ? preferNamedMaterial(old, item) : item);
     }
     return [...byId.values()].sort((left, right) => timestampValue(right.addedAt) - timestampValue(left.addedAt) ||
-      left.folderPath.join("/").localeCompare(right.folderPath.join("/"), "ja") || left.title.localeCompare(right.title, "ja"));
+      jaCollator.compare(left.folderPath.join("/"), right.folderPath.join("/")) || jaCollator.compare(left.title, right.title));
   };
   let result = cached || base;
-  const publish = (complete = false) => {
-    const latestOwner = loadCleCache()?.ownerHash;
-    if (stopped || (owner && latestOwner && owner !== latestOwner)) return false;
+  let lastSave = Date.now();
+  const publish = (complete = false, flush = false) => {
+    if (stopped) return false;
+    if (!flush && Date.now() - lastSave < CHECKPOINT_INTERVAL_MS) return true;
+    if (loadCleOwnerHash() !== owner) return false;
+    lastSave = Date.now();
     const next: CleMaterialList = {
-      courseId, materials: unique(complete ? state.materials : [...(cached?.materials || []), ...state.materials]),
+      courseId,
+      materials: !complete && cached?.materials.length
+        ? unique([...cached.materials, ...state.materials])
+        : state.materials,
       updatedAt: complete ? new Date().toISOString() : cached?.updatedAt || new Date().toISOString(),
       complete, warnings: [...new Set(warnings)], ...(complete ? {} : { crawl: state }),
     };
@@ -2193,10 +2472,19 @@ export async function fetchCourseMaterials(
       } else if (raw?.unownedCrawl) result.unownedCrawl = raw.unownedCrawl;
       result.unownedHistory = [...(raw?.unownedHistory || []), ...(completedUnknown && oldUnknown ? [oldUnknown] : [])];
     }
-    const nextCache = { ...loadMaterialCache(courseId), [courseId]: result };
-    const saved = complete ? persistMaterialCache(nextCache, courseId, warnings) : saveMaterialCache(nextCache, courseId).ok;
-    if (!saved) stopped = true;
-    return saved;
+    // Another course can finish during this scan. Reload only on a changed snapshot.
+    const latest = readCoordinationValue(CLE_MATERIALS_CACHE_KEY);
+    if (latest !== cacheRaw) cache = asRecord(loadCleMaterialsCache<unknown>());
+    const nextCache = { ...cache, [courseId]: result };
+    if (complete) {
+      stopped = !persistMaterialCache(nextCache, courseId, warnings);
+    } else {
+      cache = retainMaterialCache(nextCache, courseId);
+      const write = saveCleMaterialsCache(cache);
+      stopped = !write.ok;
+      if (write.ok) cacheRaw = write.serialized;
+    }
+    return !stopped;
   };
   const context: CleRefreshContext = {
     deadlineAt: Date.now() + CLE_REFRESH_DEADLINE_MS, ownerHash: owner,
@@ -2208,69 +2496,88 @@ export async function fetchCourseMaterials(
   const request = (async () => {
     try {
       const scan: MaterialScan = {
-        tabId, documents: new Map(state.documents), warnings, observedContents: new Set(), failedContents: new Set(),
+        tabId, ultra: state.ultra, documents: new Map(state.documents), warnings, observedContents: new Set(), failedContents: new Set(),
         failedFolders: new Set(), foldersByPath: new Map(), rootFailed: false,
       };
+      if (!force && !resume && owner && cached?.complete && resourceOwner(cached, "materials") === owner) {
+        scan.priorFiles = new Map();
+        for (const file of cached.materials) {
+          const group = scan.priorFiles.get(file.contentId) || [];
+          group.push(file);
+          scan.priorFiles.set(file.contentId, group);
+        }
+      }
       while (state.queue.length) {
         ensureRefreshTime(context);
-        const folder = state.queue[0], folderKey = folder.contentId || "root";
-        if (folder.depth > MAX_MATERIAL_FOLDER_DEPTH) {
-          state.stable = false;
-          warnings.push(`資料フォルダが${MAX_MATERIAL_FOLDER_DEPTH}階層を超えたため省略しました`);
-          state.queue.shift();
-          if (!publish()) throw new Error("資料の途中保存に失敗しました。");
-          continue;
-        }
-        const contents = folder.contentId && scan.tree ? scan.tree.get(folder.contentId) || []
-          : await fetchContents(courseId, tabId, folder.contentId || undefined, false, context);
-        if (!folder.contentId && contents.some(item => contentHasChildren(item) && contentHandlerId(item)) && !resume) {
-          try {
-            scan.tree = validateMaterialTree(contents, await fetchContents(courseId, tabId, undefined, true));
-          } catch (error) {
-            if (shouldStopOptionalReads(error)) throw error;
-          }
-        }
-        let failure: unknown;
-        await mapWithConcurrency(contents, MATERIAL_FETCH_CONCURRENCY, async content => {
-          const contentId = asString(content.id), key = `${folderKey}:${contentId}`;
-          if (failure || state.doneContents.includes(key)) return;
-          try {
-            if (!contentId) throw new Error("資料項目の識別情報を確認できませんでした。");
-            const itemWarnings: string[] = [];
-            const files = await fetchContentAttachments(courseId, content,
-              { folderPath: folder.path, folderIds: folder.ids || [] }, { ...scan, warnings: itemWarnings });
-            if (itemWarnings.length) throw new Error(itemWarnings.join(" / "));
-            state.materials = unique([...state.materials, ...files]);
-            if (folder.contentId && isDocumentContent(content)) {
-              state.documents.push([contentId, { contentId, parentId: folder.contentId }]);
-            }
-            if (contentHasChildren(content)) {
-              if (state.doneFolders.includes(contentId) || state.queue.some(entry => entry.contentId === contentId)) {
-                state.stable = false;
-                warnings.push("資料フォルダの重複・循環を検出したため削除を保留します。");
-              } else state.queue.push({ contentId, ids: [...(folder.ids || []), contentId], path: [...folder.path, materialFolderName(content)].filter(Boolean), depth: folder.depth + 1 });
-            }
-            state.doneContents.push(key);
+        // Keep running folders in the durable queue until all their items succeed.
+        const depth = state.queue[0].depth;
+        const batch = state.queue.filter(folder => folder.depth === depth).slice(0, MATERIAL_FETCH_CONCURRENCY);
+        await mapWithConcurrency(batch, MATERIAL_FETCH_CONCURRENCY, async folder => {
+          const folderKey = folder.contentId || "root";
+          if (folder.depth > MAX_MATERIAL_FOLDER_DEPTH) {
+            state.stable = false;
+            warnings.push(`資料フォルダが${MAX_MATERIAL_FOLDER_DEPTH}階層を超えたため省略しました`);
+            state.queue.splice(state.queue.indexOf(folder), 1);
             if (!publish()) throw new Error("資料の途中保存に失敗しました。");
-          } catch (error) { failure ||= error; }
+            return;
+          }
+          const contents = folder.contentId && scan.tree ? scan.tree.get(folder.contentId) || []
+            : await fetchContents(courseId, scan, folder.contentId || undefined, false, context);
+          if (scan.ultra) state.ultra = true;
+          if (!folder.contentId && !scan.ultra && contents.some(item => contentHasChildren(item) && contentHandlerId(item)) && !resume) {
+            try {
+              scan.tree = validateMaterialTree(contents, await fetchContents(courseId, scan, undefined, true));
+            } catch (error) {
+              if (shouldStopOptionalReads(error)) throw error;
+            }
+          }
+          let failure: unknown;
+          await mapWithConcurrency(contents, MATERIAL_FETCH_CONCURRENCY, async content => {
+            const contentId = asString(content.id), key = `${folderKey}:${contentId}`;
+            if (failure || state.doneContents.includes(key)) return;
+            try {
+              if (!contentId) throw new Error("資料項目の識別情報を確認できませんでした。");
+              const itemWarnings: string[] = [];
+              const files = await fetchContentAttachments(courseId, content,
+                { folderPath: folder.path, folderIds: folder.ids || [] }, { ...scan, warnings: itemWarnings });
+              if (itemWarnings.length) throw new Error(itemWarnings.join(" / "));
+              state.materials.push(...files);
+              if (folder.contentId && isDocumentContent(content)) {
+                state.documents.push([contentId, { contentId, parentId: folder.contentId }]);
+              }
+              if (contentHasChildren(content)) {
+                if (state.doneFolders.includes(contentId) || state.queue.some(entry => entry.contentId === contentId)) {
+                  state.stable = false;
+                  warnings.push("資料フォルダの重複・循環を検出したため削除を保留します。");
+                } else state.queue.push({ contentId, ids: [...(folder.ids || []), contentId], path: [...folder.path, materialFolderName(content)].filter(Boolean), depth: folder.depth + 1 });
+              }
+              state.doneContents.push(key);
+              // Folder and link entries need no extra request to reconstruct.
+              // Save them with the next attachment or folder boundary.
+              if (contentMayHaveFiles(content)) {
+                if (!publish()) throw new Error("資料の途中保存に失敗しました。");
+                preview?.(files);
+              }
+            } catch (error) { failure ||= error; }
+          });
+          if (failure) throw failure;
+          state.doneFolders.push(folderKey);
+          state.queue.splice(state.queue.indexOf(folder), 1);
+          if (!publish()) throw new Error("資料の途中保存に失敗しました。");
         });
-        if (failure) throw failure;
-        state.doneFolders.push(folderKey);
-        state.queue.shift();
-        if (!publish()) throw new Error("資料の途中保存に失敗しました。");
       }
-      state.materials = unique(await resolveMaterialNames(courseId, state.materials, tabId, new Map(state.documents)));
+      state.materials = unique(await resolveMaterialNames(courseId, state.materials, tabId, new Map(state.documents), previousNames));
       const complete = state.stable && !warnings.length;
       if (!complete) state.retryAt = Date.now() + MANUAL_REFRESH_TTL_MS;
-      if (!publish(complete)) throw new Error("資料一覧の保存に失敗しました。");
+      if (!publish(complete, true)) throw new Error("資料一覧の保存に失敗しました。");
       return withMaterialCacheWarnings(ownerView(result, { courseId, materials: [], updatedAt: "" }, MATERIAL_OWNER_RESOURCES, owner || undefined), warnings);
     } catch (error) {
-      if (isCleAuthenticationError(error)) throw error;
+      if (isCleAuthenticationError(error)) { publish(false, true); throw error; }
       warnings.push(error instanceof Error ? error.message : "資料一覧を取得できませんでした。");
       state.retryAt = Date.now() + MANUAL_REFRESH_TTL_MS;
-      if (!stopped) publish();
+      if (!stopped) publish(false, true);
       const fallback = getCachedCourseMaterials(courseId) || { courseId, materials: [], updatedAt: "", complete: false };
-      return withMaterialCacheWarnings({ ...(stopped || (owner && loadCleCache()?.ownerHash !== owner)
+      return withMaterialCacheWarnings({ ...(stopped || (owner && loadCleOwnerHash() !== owner)
         ? fallback : ownerView(result, { courseId, materials: [], updatedAt: "" }, MATERIAL_OWNER_RESOURCES, owner || undefined)),
         complete: false }, warnings);
     }
@@ -2279,6 +2586,8 @@ export async function fetchCourseMaterials(
   try { return await request; }
   finally { if (materialRequests.get(courseId) === request) materialRequests.delete(courseId); }
 }
+
+export class DownloadStatusUnknown extends Error {}
 
 export async function downloadCourseMaterial(material: CleMaterial, filePath = material.fileName) {
   const downloadUrl = new URL(material.downloadUrl);
@@ -2289,17 +2598,23 @@ export async function downloadCourseMaterial(material: CleMaterial, filePath = m
   const existing = downloadRequests.get(requestKey);
   if (existing) return existing;
   const request = (async () => {
-    const result = await withTimeout(
-      chrome.runtime.sendMessage({
-        type: "cle-download",
-        url: material.downloadUrl,
-        fileName: filePath,
-      }) as Promise<CleTabMessage>,
-      REQUEST_TIMEOUT_MS,
-    );
-    if (!result?.ok || !Number.isInteger(result.downloadId)) {
-      throw new Error(result?.error || `「${material.fileName}」のダウンロードに失敗しました。拡張機能を再読み込みしてください。`);
+    let result: CleTabMessage;
+    try {
+      result = await withTimeout(
+        chrome.runtime.sendMessage({
+          type: "cle-download",
+          url: material.downloadUrl,
+          fileName: filePath,
+        }) as Promise<CleTabMessage>,
+        REQUEST_TIMEOUT_MS,
+      );
+    } catch {
+      throw new DownloadStatusUnknown();
     }
+    if (result?.ok === false) {
+      throw new Error(result.error || `「${material.fileName}」のダウンロードに失敗しました。拡張機能を再読み込みしてください。`);
+    }
+    if (!result?.ok || !Number.isInteger(result.downloadId)) throw new DownloadStatusUnknown();
     return result.downloadId as number;
   })();
   downloadRequests.set(requestKey, request);
@@ -2475,6 +2790,7 @@ function applyTaskStatus(
     statusFailureCount: 0,
     statusNextRetryAt: 0,
   };
+  delete next.statusReadIssue;
   // Clear unproven legacy scores only after a successful recheck. Failed
   // requests return the original task, including its score and timestamp.
   if (evidence.score !== null) next.score = evidence.score;
@@ -2491,19 +2807,17 @@ type TaskStatusFetchResult = {
 type StudentGrade = {
   task?: CleTask;
   grade?: JsonRecord;
-  synthetic: boolean;
-  shortcut?: "graded" | "unopened";
+  shortcut?: "graded" | "unopened" | "submitted" | "draft";
 };
 
 type CourseGradeEvidence = {
   student?: Map<string, StudentGrade>;
   bulk?: Map<string, JsonRecord | undefined>;
-  studentScoresComplete?: boolean;
   error?: unknown;
 };
 
 const STUDENT_GRADE_FIELDS = [
-  "userId", "columnId", "submissionStatus.status", "canStudentViewGradeResults", "isExempt", "displayGrade.score",
+  "userId", "columnId", "status", "submissionStatus.status", "canStudentViewGradeResults", "isExempt", "displayGrade.score",
   "column.id", "column.columnName", "column.contentId", "column.dueDate", "column.possible", "column.visible",
   "column.groupContent", "column.anonymousGrading", "column.permanentAnonymous",
   "lastAttempt.id", "lastAttempt.userId", "lastAttempt.status", "lastAttempt.creationDate", "lastAttempt.attemptDate", "lastAttempt.modifiedDate",
@@ -2532,18 +2846,28 @@ function parseStudentGrade(row: JsonRecord, course: CleCourse, userId: string): 
     ? { score, exempt: isYes(row.isExempt) }
     : undefined;
   const result: StudentGrade = {
-    grade,
-    synthetic: row.displayGrade === undefined && row.userId === undefined && unopened && !isYes(row.isExempt),
+    grade: grade ?? (row.canStudentViewGradeResults === false ? { exempt: isYes(row.isExempt) } : undefined),
   };
   if (!column.visible || !asString(column.contentId) || asBoolean(column.externalGrade)) return result;
   const title = asString(column.columnName);
   if (!title) return result;
-  result.task = gradebookTask(course, columnId, title, asString(column.dueDate) || null, finiteNumber(column.possible));
+  result.task = gradebookTask(course, columnId, asString(column.contentId), title, asString(column.dueDate) || null, finiteNumber(column.possible));
   if (isYes(row.isExempt) ||
     [column.groupContent, column.anonymousGrading, column.permanentAnonymous].some((flag) => flag !== false)) {
     return result;
   }
-  if (unopened && score === null) result.shortcut = "unopened";
+  if (last.userId !== undefined && last.userId !== userId) return result;
+  if (unopened && (score === null || row.canStudentViewGradeResults === false)) {
+    result.shortcut = "unopened";
+    if (row.userId === undefined && row.displayGrade === undefined) result.grade ??= {};
+  }
+  if (state !== "GRADED") {
+    if (state === "SUBMITTED" || last.status === "NEEDS_GRADING" || row.status === "NEEDS_GRADING") {
+      result.shortcut = "submitted";
+    } else if (state === "DRAFT_SAVED_STUDENT" || last.status === "IN_PROGRESS") {
+      result.shortcut = "draft";
+    }
+  }
   const attemptTime = asString(last.modifiedDate) || asString(last.attemptDate) || asString(last.creationDate);
   if (state === "GRADED" && visible && asString(last.id) && last.userId === userId &&
     asString(last.status).toLowerCase() === "completed" && Number.isFinite(Date.parse(attemptTime))) {
@@ -2599,10 +2923,7 @@ async function fetchStudentGradeEvidence(
     const rows = await fetchAllResults(`${API_ORIGIN}/v1${coursePath}/grades?${params}`, tabId,
       "CLEの学生用成績", context, { strict: true });
     const student = indexGradeRows(rows, (row) => parseStudentGrade(row, course, userId));
-    const grades = [...student.values()];
-    const studentScoresComplete = grades.some((row) => row.grade) &&
-      grades.every((row) => !row.task || row.synthetic || row.grade);
-    return { student, studentScoresComplete };
+    return { student };
   } catch (error) {
     if (!isRestrictedEndpoint(error) && isCleAuthenticationError(error)) throw error;
     if (isUnsupportedGradeEndpoint(error)) {
@@ -2622,10 +2943,9 @@ async function fetchCourseGradeEvidence(
 ): Promise<CourseGradeEvidence> {
   const evidence = discovered ?? (course ? await fetchStudentGradeEvidence(course, tabId, context) : {});
   if (evidence.error) return evidence;
-  if (evidence.studentScoresComplete && tasks.every((task) => evidence.student?.has(task.id))) return evidence;
-  // Check public scores when the student response cannot confirm the projection or misses calendar tasks.
-  if (unsupportedBulkGrades.has(courseId) ||
-    (tasks.length < 2 && !tasks.some((task) => evidence.student?.get(task.id)?.synthetic))) return evidence;
+  // Coverage is about target columns, independent of score visibility.
+  if (tasks.every(task => evidence.student?.has(task.id))) return evidence;
+  if (unsupportedBulkGrades.has(courseId) || (!evidence.student && tasks.length < 2)) return evidence;
   const coursePath = `/courses/${encodeURIComponent(courseId)}/gradebook`;
   try {
     const params = new URLSearchParams({ limit: String(MATERIALS_PAGE_SIZE), fields: BULK_GRADE_FIELDS });
@@ -2655,14 +2975,14 @@ async function fetchCourseGradeEvidence(
 
 function taskGradeFromCourse(task: CleTask, course: CourseGradeEvidence) {
   const student = course.student?.get(task.id);
-  const grade = course.studentScoresComplete && student ? student.grade : course.bulk?.get(task.id) ?? student?.grade;
-  // Synthetic UNOPENED rows alone cannot confirm that CLE returned the score projection.
-  if (!grade && student?.synthetic && (course.studentScoresComplete || (course.bulk && !course.bulk.has(task.id)))) return {};
-  return grade;
+  return student ? student.grade : course.bulk?.get(task.id);
 }
 
 function studentTaskStatus(task: CleTask, student: StudentGrade | undefined, grade: JsonRecord | undefined) {
-  if (!grade || isYes(grade.exempt) || isYes(grade.isExempt)) return null;
+  if (isYes(grade?.exempt) || isYes(grade?.isExempt)) return null;
+  if (student?.shortcut === "submitted") return "提出済み";
+  if (student?.shortcut === "draft") return "一時保存";
+  if (!grade) return null;
   if (student?.shortcut === "graded") return "採点済み";
   if (student?.shortcut === "unopened" && !["採点済み", "提出済み", "一時保存"].includes(resolveTaskStatus(null, grade, null))) {
     return unsubmittedTaskStatus(task.dueAt);
@@ -2721,13 +3041,13 @@ async function fetchTaskStatus(
   // userId makes an otherwise valid empty attempt list return 404 on CLE.
   let attempts: JsonRecord[];
   try {
-    attempts = await fetchAllResults(`${path}/attempts?limit=10`, tabId, "CLEの提出履歴", context, { strict: true });
+    attempts = await fetchAllResults(`${path}/attempts?limit=100`, tabId, "CLEの提出履歴", context, { strict: true });
   } catch (error) {
     if (isCleAuthenticationError(error) || error instanceof CleDeadlineError) throw error;
     return { task, verified: false, error };
   }
   const evidence = resolveTaskStatusEvidence({
-    attemptsResponse: { results: attempts },
+    attemptsResponse: { results: attempts, paging: { nextPage: null } },
     attemptsSucceeded: true,
     dueAt: task.dueAt,
     gradeResponse: grade,
@@ -2740,12 +3060,14 @@ async function fetchTaskStatus(
 function gradebookTask(
   course: Pick<CleCourse, "courseId" | "name">,
   id: string,
+  contentId: string,
   title: string,
   dueAt: string | null,
   possibleScore: number | null,
 ): CleTask {
   return {
     id,
+    contentId,
     courseId: course.courseId,
     courseName: course.name,
     title,
@@ -2762,7 +3084,7 @@ export function gradebookColumnsToTasks(
   return columns
     .filter((item) => asString(item.contentId))
     .filter((item) => !asBoolean(item.externalGrade))
-    .map((item) => gradebookTask(course, asString(item.id), asString(item.name) || asString(item.displayName),
+    .map((item) => gradebookTask(course, asString(item.id), asString(item.contentId), asString(item.name) || asString(item.displayName),
       asString(asRecord(item.grading).due) || null, finiteNumber(asRecord(item.score).possible)))
     .filter((task) => task.id && task.courseId && task.title);
 }
@@ -2823,7 +3145,7 @@ async function fetchGradebookTasks(
 }
 
 function compareTaskDueAt(left: CleTask, right: CleTask) {
-  if (!left.dueAt && !right.dueAt) return left.title.localeCompare(right.title, "ja");
+  if (!left.dueAt && !right.dueAt) return jaCollator.compare(left.title, right.title);
   if (!left.dueAt) return 1;
   if (!right.dueAt) return -1;
   return left.dueAt.localeCompare(right.dueAt);
@@ -2931,11 +3253,53 @@ function mergeCachedTaskStatuses(tasks: CleTask[], previousTasks: CleTask[]) {
           possibleScore: task.possibleScore ?? previous.possibleScore,
           statusUpdatedAt: previous.statusUpdatedAt,
         } : {}),
+        release: task.contentId && task.contentId === previous.contentId ? previous.release : undefined,
+        statusReadIssue: previous.statusReadIssue,
         statusFailureCount: previous.statusFailureCount,
         statusNextRetryAt: previous.statusNextRetryAt,
       }
       : task;
   });
+}
+
+async function refreshTaskReleases(tasks: CleTask[], force: boolean, tabId: number | undefined, context: CleRefreshContext) {
+  const now = Date.now();
+  const groups = new Map<string, CleTask[]>();
+  for (const task of tasks) {
+    if (!task.contentId || ["提出済み", "採点済み", "一時保存"].includes(task.status)) continue;
+    if (task.dueAt && Date.parse(task.dueAt) < now - TASK_STATUS_LOOKBACK_MS) continue;
+    const group = groups.get(task.courseId) ?? [];
+    group.push(task);
+    groups.set(task.courseId, group);
+  }
+  const pending = [...groups].filter(([, group]) =>
+    group.some(task => (task.dueAt || task.status === "状態不明") &&
+      (force || !isFreshAt(task.release?.checkedAt, RELEASE_TTL_MS, now))));
+  if (!pending.length) return tasks;
+  const updates = new Map<CleTask, TaskRelease>();
+  const params = new URLSearchParams({
+    "@view": "Summary",
+    recursive: "true",
+    // CLE omits adaptiveReleaseRules unless the projection also requests contentDetail.
+    fields: "id,visibility,adaptiveReleaseRules,contentDetail.id,parentId",
+    limit: String(MATERIALS_PAGE_SIZE),
+  });
+  let stopped = false;
+  await mapWithConcurrency(pending.slice(0, MAX_STATUS_COURSES_PER_REFRESH), SYNC_CONCURRENCY, async ([courseId, group]) => {
+    if (stopped || context.ownerConflict || refreshRemaining(context) < 1000) return;
+    try {
+      const url = `${API_ORIGIN}/v1${materialContentsPath(courseId)}/ROOT/children?${params}`;
+      // Keep the outline transient. Only matched release bounds enter the task cache.
+      const rows = await readTransientList(url, tabId, "課題の公開条件", context, { strict: true, material: true });
+      const byId = new Map(rows.map(row => [asString(row.id), row]));
+      const checkedAt = new Date().toISOString();
+      for (const task of group) updates.set(task, taskRelease(byId.get(task.contentId!), checkedAt));
+    } catch (error) {
+      if (isCleAuthenticationError(error)) throw error;
+      if (shouldStopOptionalReads(error)) stopped = true;
+    }
+  });
+  return tasks.map(task => updates.has(task) ? { ...task, release: updates.get(task) } : task);
 }
 
 function taskStatusTtl(task: CleTask) {
@@ -2993,7 +3357,12 @@ function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
         taskStatusPriority(left, now) - taskStatusPriority(right, now) ||
         cachedTaskKey(left).localeCompare(cachedTaskKey(right));
     });
-  const ready = options.force ? candidates : candidates.filter((task) => (task.statusNextRetryAt || 0) <= now);
+  const ready = options.force ? candidates : candidates.filter((task) => {
+    const start = task.release?.start;
+    if (task.status === "状態不明" && start != null && start > now &&
+        isFreshAt(task.release?.checkedAt, RELEASE_TTL_MS, now)) return false;
+    return (task.statusNextRetryAt || 0) <= now;
+  });
   return { candidates, ready };
 }
 
@@ -3039,16 +3408,19 @@ async function refreshTaskStatuses(
     if (group) group.push(task);
     else byCourse.set(task.courseId, [task]);
   }
-  const courseGrades = new Map<string, CourseGradeEvidence>();
+  // Limit additional course reads, but use rows already verified during task discovery for every course.
+  const courseGrades = new Map(discoveredGrades);
   await mapWithConcurrency([...byCourse].slice(0, MAX_STATUS_COURSES_PER_REFRESH), SYNC_CONCURRENCY, async ([courseId, group]) => {
     const evidence = await fetchCourseGradeEvidence(courseId, group, byId.get(courseId), discoveredGrades.get(courseId), tabId, context);
     courseGrades.set(courseId, evidence);
-    for (const task of group) {
-      const grade = taskGradeFromCourse(task, evidence);
-      const status = studentTaskStatus(task, evidence.student?.get(task.id), grade);
-      if (status) statuses.set(cachedTaskKey(task), applyTaskStatus(task, studentEvidence(status, grade)));
-    }
   });
+  for (const task of ready) {
+    const evidence = courseGrades.get(task.courseId);
+    if (!evidence) continue;
+    const grade = taskGradeFromCourse(task, evidence);
+    const status = studentTaskStatus(task, evidence.student?.get(task.id), grade);
+    if (status) statuses.set(cachedTaskKey(task), applyTaskStatus(task, studentEvidence(status, grade)));
+  }
 
   let verifiedCount = statuses.size;
   let failedCount = 0;
@@ -3058,13 +3430,20 @@ async function refreshTaskStatuses(
     targets,
     SYNC_CONCURRENCY,
     async (task): Promise<TaskStatusFetchResult> => {
+      if (task.statusReadIssue) task = { ...task, statusReadIssue: undefined };
       try {
         ensureRefreshTime(context);
         if (context?.taskOwnerHash && context.ownerHash && context.taskOwnerHash !== context.ownerHash) return { task, verified: false };
         const grades = courseGrades.get(task.courseId) ?? {};
-        const error = grades.error ?? discoveredGrades.get(task.courseId)?.error;
+        const error = grades.error;
         if (error) return { task, verified: false, error };
-        return await fetchTaskStatus(task, grades, tabId, context);
+        const result = await fetchTaskStatus(task, grades, tabId, context);
+        // Only a task-specific read can establish an access issue for this row.
+        const kind = result.error instanceof CleRequestError ? result.error.kind : undefined;
+        if (!result.verified && (kind === "permission" || kind === "unavailable")) {
+          return { ...result, task: { ...task, statusReadIssue: kind } };
+        }
+        return result;
       } catch (error) {
         if (isCleAuthenticationError(error)) throw error;
         return { task, verified: false, error };
@@ -3240,8 +3619,7 @@ export async function fetchMessages(
     ? "メッセージの続きカーソルが不正だったため、先頭から再開しました。"
     : "";
   const resumedFromCursor = Boolean(resumeUrl && resumeUrl !== firstUrl);
-  let nextUrl = firstUrl;
-  let nextAfterHead = resumeUrl && resumeUrl !== firstUrl ? resumeUrl : null;
+  let nextUrl = resumeUrl || firstUrl;
   let scannedPages = 0;
   const visited = new Set<string>();
   const pageSignatures = new Set<string>();
@@ -3272,7 +3650,7 @@ export async function fetchMessages(
       [...messages.values()],
       true,
       seenCourseIds,
-    resumedFromCursor && scannedPages > 1,
+      resumedFromCursor,
     ),
     complete: true,
     nextPage: null,
@@ -3400,11 +3778,11 @@ export async function fetchMessages(
         "CLEメッセージの次ページ情報が不正だったため、取得済み分だけを保持しました。",
       );
     }
+    const currentOffset = messageCursorOffset(nextUrl);
+    const returnedNext = typeof rawNextPage === "string" ? validateMessageCursor(rawNextPage) : null;
     if (terminalProbeSource && !items.length) {
-      const offset = messageCursorOffset(nextUrl);
-      const returnedNext = typeof rawNextPage === "string" ? validateMessageCursor(rawNextPage) : null;
-      const verifiedBoundary = offset !== null && paging?.offset === offset && paging?.limit === 1 &&
-        (explicitEnd || (returnedNext !== null && messageCursorOffset(returnedNext) === offset));
+      const verifiedBoundary = currentOffset !== null && paging?.offset === currentOffset && paging?.limit === 1 &&
+        (explicitEnd || (returnedNext !== null && messageCursorOffset(returnedNext) === currentOffset));
       if (verifiedBoundary) return complete();
       return partial(terminalProbeSource, "pagination", "CLEメッセージの終端を確認できなかったため、取得済み分を保持しました。");
     }
@@ -3419,8 +3797,6 @@ export async function fetchMessages(
       );
     }
 
-    const currentOffset = messageCursorOffset(nextUrl);
-    const returnedNext = typeof rawNextPage === "string" ? validateMessageCursor(rawNextPage) : null;
     const boundaryMatches = !items.length && currentOffset !== null &&
       returnedNext !== null && messageCursorOffset(returnedNext) === currentOffset &&
       paging?.offset === currentOffset && Number.isSafeInteger(paging?.limit) && Number(paging?.limit) > 0;
@@ -3456,7 +3832,7 @@ export async function fetchMessages(
       : "";
     let pageNextUrl: string | null = null;
     if (rawNext) {
-      pageNextUrl = validateMessageCursor(rawNext);
+      pageNextUrl = returnedNext;
       if (!pageNextUrl) {
         return partial(
           nextUrl,
@@ -3470,7 +3846,6 @@ export async function fetchMessages(
         normalPage.searchParams.set("limit", String(MESSAGE_PAGE_SIZE));
         pageNextUrl = validateMessageCursor(normalPage.toString())!;
       }
-      const currentOffset = messageCursorOffset(nextUrl);
       const nextOffset = pageNextUrl === null ? null : messageCursorOffset(pageNextUrl);
       if (
         currentOffset !== null &&
@@ -3512,22 +3887,7 @@ export async function fetchMessages(
       }
     }
 
-    if (scannedPages === 1 && !pageNextUrl && explicitEnd) return complete();
-    if (scannedPages === 1 && nextAfterHead) {
-      // Always scan the head page, then spend the remaining budget at the
-      // cursor saved by the previous partial run.
-      if (awaitingRecovery) {
-        // A known persisted cursor is preferable to a recovery cursor derived
-        // from the head response. It was not requested, so do not treat it as
-        // an awaited recovery result.
-        awaitingRecovery = false;
-        recoverySourceUrl = null;
-      }
-      nextUrl = nextAfterHead;
-      nextAfterHead = null;
-    } else {
-      nextUrl = pageNextUrl || "";
-    }
+    nextUrl = pageNextUrl || "";
     if (!nextUrl) {
       return complete();
     }
@@ -3737,6 +4097,10 @@ export async function refreshCle(
     listErrors: new Map(),
     requiresOwner: Boolean(storedPrevious.ownerHash),
   };
+  const preview = (patch: Partial<CleData>) => {
+    if (context.ownerConflict || (storedPrevious.ownerHash && storedPrevious.ownerHash !== context.ownerHash)) return;
+    options.onPreview?.(patch);
+  };
   const resourceEvidence = new Map<string, string | null>();
   const markResource = (resource: string, complete: boolean) => {
     (complete ? completedResources : partialResources).add(resource);
@@ -3776,11 +4140,14 @@ export async function refreshCle(
       isFresh(clePartUpdatedAt(previous, "taskStatusesUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASK_STATUSES_TTL_MS);
     const activeCourses = options.activeCourses || [];
     const courseFailure = readFailureState(CLE_COURSES_FAILURE_KEY);
+    const verifySession = () => fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
     // A cached membership and a gradebook queried by userId do not establish
-    // who is signed in. Verify the current session before resuming its tasks.
-    if (coursesFresh && previous.ownerHash && previous.taskStatusPendingCount &&
-        courseFailure.nextRetryAt <= Date.now() && selectTaskStatusTargets(previous.tasks, { force: false }).targets.length) {
-      await fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
+    // who is signed in. Verify before using an account-specific continuation.
+    const resumeMessages = willFetchMessages && previous.messagesComplete === false
+      ? validateMessageCursor(previous.messagesNextPage) : null;
+    if (coursesFresh && previous.ownerHash && courseFailure.nextRetryAt <= Date.now() &&
+        (resumeMessages || (previous.taskStatusPendingCount && selectTaskStatusTargets(previous.tasks, { force: false }).targets.length))) {
+      await verifySession();
       if (!context.ownerHash || context.ownerHash !== previous.ownerHash) {
         return { ...storedPrevious, warnings: ["利用者を確認できないため、以前のデータを保持しました。"] };
       }
@@ -3816,6 +4183,7 @@ export async function refreshCle(
           }
           removeCoordinationValue(CLE_COURSES_FAILURE_KEY);
           markResource("courses", true);
+          preview({ courses });
           markDone("コース");
           return { courses, updatedAt: now, coursesVerified: courses.length > 0 };
         })
@@ -3830,10 +4198,24 @@ export async function refreshCle(
             coursesVerified: false,
           };
         });
-    const scopePromise = coursesPromise.then((result) => ({
-      ...result,
-      resolvedCourses: resolveActiveCleCourses(result.courses, activeCourses),
-    }));
+    const scopePromise = coursesPromise.then((result) => {
+      const resolvedCourses = resolveActiveCleCourses(result.courses, activeCourses);
+      const getFocus = options.focus;
+      if (getFocus) {
+        const code = getFocus().courseCode;
+        const index = resolvedCourses.findIndex(course => courseMatchesCode(course, code));
+        if (index > 0) resolvedCourses.unshift(...resolvedCourses.splice(index, 1));
+        const ids = new Map(result.courses.map(course => [encodeURIComponent(course.courseId), course]));
+        context.prioritize = path => {
+          const focus = getFocus();
+          if (focus.tasks && /\/(gradebook|calendars)\//.test(path)) return true;
+          const id = path.match(/\/courses\/([^/]+)\//)?.[1];
+          const course = id && ids.get(id);
+          return Boolean(course && focus.courseCode && courseMatchesCode(course, focus.courseCode));
+        };
+      }
+      return { ...result, resolvedCourses };
+    });
     const discoveredGrades = new Map<string, CourseGradeEvidence>();
     const tasksPromise =
       tasksFresh || (!force && !retryAvailable(CLE_TASKS_FAILURE_KEY))
@@ -3897,6 +4279,20 @@ export async function refreshCle(
               updatedAt: clePartUpdatedAt(previous, "tasksUpdatedAt"),
             };
           });
+    const readMessages = async () => {
+      // Only a saved cursor is account-specific. Fresh scans can start immediately.
+      if (resumeMessages && storedPrevious.ownerHash && !context.ownerHash) await coursesPromise;
+      const resume = previous?.messagesComplete === false &&
+        (!storedPrevious.ownerHash || context.ownerHash === storedPrevious.ownerHash) ? previous.messagesNextPage : null;
+      if (resume || !storedPrevious.ownerHash) return fetchMessages(tabId, previous?.messages, context, resume);
+      // A membership response may switch the owner view while the scan is running.
+      const result = await fetchMessages(tabId, [], context);
+      await coursesPromise;
+      if (!result.complete) {
+        result.messages = mergeMessages(previous?.messages || [], result.messages, false, result.seenCourseIds);
+      }
+      return result;
+    };
     const messagesPromise =
       !willFetchMessages
         ? Promise.resolve({
@@ -3913,12 +4309,8 @@ export async function refreshCle(
           markDone("メッセージキャッシュ");
           return result;
         })
-        : coursesPromise.then(() => fetchMessages(
-          tabId,
-          previous?.messages || [],
-          context,
-          previous?.messagesComplete === false ? previous.messagesNextPage : null,
-        )).then((result) => {
+        : readMessages().then((result) => {
+          preview({ messages: result.messages, unreadMessages: result.messages.reduce((sum, item) => sum + item.unreadCount, 0) });
           if (result.warning) warnings.push(`メッセージ: ${result.warning}`);
           if (!result.complete) {
             markResource("messages", false);
@@ -3970,11 +4362,9 @@ export async function refreshCle(
         !completedResources.has("tasks") && !partialResources.has("tasks")) result.tasks = previous?.tasks || [];
       context.taskOwnerHash = completedResources.has("tasks") || partialResources.has("tasks")
         ? context.ownerHash || undefined : resourceOwner(storedPrevious, "tasks");
-      return {
-        ...scope,
-        taskResult: result,
-        tasks: mergeCachedTaskStatuses(result.tasks, previous?.tasks || []),
-      };
+      const tasks = mergeCachedTaskStatuses(result.tasks, previous?.tasks || []);
+      if (completedResources.has("tasks") || partialResources.has("tasks")) preview({ tasks });
+      return { ...scope, taskResult: result, tasks };
     });
     const statusPromise = scopeAndTasks.then(({ courses, resolvedCourses, tasks }) =>
       refreshTaskStatuses(
@@ -3984,12 +4374,18 @@ export async function refreshCle(
         tabId,
         force,
         previous?.taskStatusCursor || 0,
-        resolvedCourses.find((course) => courseMatchesCode(course, options.priorityCourseCode))?.courseId,
+        resolvedCourses.find((course) => courseMatchesCode(course, options.focus?.().courseCode ?? options.priorityCourseCode))?.courseId,
         context,
         !clePartUpdatedAt(previous, "tasksUpdatedAt"),
       ),
-    );
-    const announcementPromise = scopeAndTasks.then(async ({ courses, resolvedCourses, tasks }) => {
+    ).then(result => {
+      if (result.verifiedCount) preview({ tasks: result.tasks });
+      return result;
+    });
+    const announcementScope = activeCourses.length
+      ? scopePromise.then(scope => ({ ...scope, tasks: previous?.tasks || [] }))
+      : scopeAndTasks;
+    const announcementPromise = announcementScope.then(async ({ courses, resolvedCourses, tasks }) => {
       // A grade may be the first response identifying the current account.
       if (storedPrevious.ownerHash && !context.ownerHash) await statusPromise;
       const previousCache = cachedAnnouncementCourses(previous);
@@ -4007,11 +4403,22 @@ export async function refreshCle(
       const recentCourseIds = new Set([...tasks.map((task) => task.courseId), ...recentMessages.map((message) => message.courseId)]);
       const candidates = activeCourses.length ? resolvedCourses : courses.filter((course) => recentCourseIds.has(course.courseId));
       onProgress?.("連絡事項を取得中");
-      return refreshAnnouncements(candidates, previousCache, recentCourseIds, options.priorityCourseCode || "", tabId, context);
+      const result = await refreshAnnouncements(candidates, previousCache, recentCourseIds,
+        options.focus?.().courseCode ?? options.priorityCourseCode ?? "", tabId, context);
+      preview({ announcements: result.announcements });
+      return result;
     });
     const [{ courses, updatedAt: coursesUpdatedAt, taskResult }, messagesResult, statusResult, announcementResult] =
       await allOrDrain([scopeAndTasks, messagesPromise, statusPromise, announcementPromise]);
-    const { tasks } = statusResult;
+    // Cached courses and message-only responses can leave the session unidentified.
+    // Reuse grade evidence when available, and respect the membership retry window.
+    if (coursesFresh && storedPrevious.ownerHash && !context.ownerHash && !context.ownerConflict &&
+        courseFailure.nextRetryAt <= Date.now()) {
+      await verifySession();
+    }
+    const tasks = discoveredGrades.size && !context.ownerConflict
+      ? await refreshTaskReleases(statusResult.tasks, force, tabId, context)
+      : statusResult.tasks;
     const { messages } = messagesResult;
     let taskStatusesUpdatedAt = clePartUpdatedAt(previous, "taskStatusesUpdatedAt");
     if (statusResult.targetCount === 0) {
@@ -4048,6 +4455,7 @@ export async function refreshCle(
     const tasksUpdatedAt = taskResult.updatedAt;
     const messagesUpdatedAt = messagesResult.updatedAt;
     removeCoordinationValue(CLE_FAILURE_KEY);
+    const checkpoints = loadCleCache();
     const next: CleData = {
       courses,
       tasks,
@@ -4070,18 +4478,23 @@ export async function refreshCle(
       announcementsPendingCount: announcementResult.pendingCount,
       taskStatusPendingCount: statusResult.pendingCount,
       warnings,
-      listCrawls: loadCleCache()?.listCrawls || {},
-      listCrawlHistory: loadCleCache()?.listCrawlHistory || {},
+      listCrawls: checkpoints?.listCrawls || {},
+      listCrawlHistory: checkpoints?.listCrawlHistory || {},
     };
-    if (context.ownerConflict) return { ...storedPrevious, listCrawls: loadCleCache()?.listCrawls,
-      listCrawlHistory: loadCleCache()?.listCrawlHistory,
+    if (context.ownerConflict) return { ...storedPrevious, listCrawls: checkpoints?.listCrawls,
+      listCrawlHistory: checkpoints?.listCrawlHistory,
       warnings: ["取得中にアカウントが変わったため、以前のデータを保持します。"] };
     const identifiedSwitch = Boolean(context.ownerHash && storedPrevious.ownerHash && context.ownerHash !== storedPrevious.ownerHash);
+    // Retained data must retain its freshness timestamps too.
     const confirmed = (resources: Set<string>) => [...resources].filter(resource =>
-      !identifiedSwitch || resourceEvidence.get(resource) === context.ownerHash);
+      (!storedPrevious.ownerHash || context.ownerHash) &&
+      (!identifiedSwitch || resourceEvidence.get(resource) === context.ownerHash));
     const owned = applyCacheOwnership(storedPrevious, next, context.ownerHash || null,
       confirmed(completedResources), CLE_OWNER_RESOURCES, confirmed(partialResources));
-    if (!context.ownerHash && storedPrevious.ownerHash) owned.warnings = [...(owned.warnings || []), "利用者を確認できないため、以前のデータを保持しました。"];
+    if (!context.ownerHash && storedPrevious.ownerHash) {
+      owned.updatedAt = storedPrevious.updatedAt;
+      owned.warnings = [...(owned.warnings || []), "利用者を確認できないため、以前のデータを保持しました。"];
+    }
     owned.listCrawls = Object.fromEntries(Object.entries(next.listCrawls || {}).filter(([, state]) =>
       !state.complete || Boolean(storedPrevious.ownerHash &&
         (!context.ownerHash || (identifiedSwitch ? state.ownerHash !== context.ownerHash : state.ownerHash && state.ownerHash !== context.ownerHash)))));
@@ -4089,6 +4502,7 @@ export async function refreshCle(
     if (!context.ownerHash && !storedPrevious.ownerHash && (completedResources.has("tasks") || completedResources.has("courses"))) owned.tasks = next.tasks;
     owned.unreadMessages = owned.messages.reduce((sum, message) => sum + message.unreadCount, 0);
     if (owned.ownerHash && storedPrevious.ownerHash && owned.ownerHash !== storedPrevious.ownerHash) {
+      loadMaterialPrefixes(owned.ownerHash);
       owned.warnings = [...(owned.warnings || []), "アカウント切り替え後の未確認データは表示しません。"];
     }
     return owned;

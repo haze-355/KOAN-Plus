@@ -169,6 +169,16 @@ describe("task status cache rechecks", () => {
     expect(sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it("trusts a fully paged attempt history longer than the legacy ten-row limit", async () => {
+    const { previous, sendMessage } = stubStatusRefresh(task(), {}, {
+      results: Array.from({ length: 12 }, (_, i) => ({ id: String(i), status: "Completed" })),
+      paging: { nextPage: null },
+    });
+    const result = await refreshCle(previous, undefined, undefined, false, { bypassBackoff: true });
+    expect(result.tasks[0].status).toBe("提出済み");
+    expect(new URL(sendMessage.mock.calls[1][0].request.url).searchParams.get("limit")).toBe("100");
+  });
+
   it("replaces a legacy graded value with submitted and removes the unpublished score after a successful recheck", async () => {
     const { previous, sendMessage } = stubStatusRefresh(
       task({ status: "採点済み", score: 19 }), {}, { results: [{ status: "Completed", score: 19 }] },

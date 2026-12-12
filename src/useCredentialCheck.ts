@@ -1,3 +1,4 @@
+import { useLocale } from "./i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { requestAuthenticationInfoPermission } from "./auth";
 
@@ -16,12 +17,13 @@ export const checkMessages = {
   cancelled: "認証タブが閉じられました。もう一度お試しください。",
   permission: "Firefoxで認証情報の利用を許可してから再確認してください。",
   busy: "別の認証が進行中です。完了後に再確認してください。",
-};
+} as const;
 
 type Attempt = { onStop?: (ok: boolean) => void; port?: ReturnType<typeof chrome.runtime.connect>; timer?: number };
 type Phase = keyof typeof checkMessages;
 
 export function useCredentialCheck(nextAction: "保存して利用開始" | "次へ" | "保存") {
+  const { t, msg } = useLocale();
   const [phase, setPhase] = useState<Phase>("idle");
   const [diagnostic, setDiagnostic] = useState("");
   const current = useRef<Attempt | null>(null);
@@ -53,8 +55,8 @@ export function useCredentialCheck(nextAction: "保存して利用開始" | "次
     });
   };
 
-  const start = async (id: string, password: string, onboarding = false) => {
-    if (current.current || !id.trim() || !password) return;
+  const start = async (id: string, password: string, onboarding = false, savedGeneration?: string) => {
+    if (current.current || (!id.trim() && !savedGeneration) || !password) return;
     const attempt: Attempt = {};
     current.current = attempt;
     setDiagnostic("");
@@ -108,7 +110,7 @@ export function useCredentialCheck(nextAction: "保存して利用開始" | "次
           finish(failure.phase, failure.code);
         } else finish("unknown", "CC-11");
       });
-      port.postMessage({ id: id.trim(), password, onboarding });
+      port.postMessage({ id: id.trim(), password, onboarding, ...(savedGeneration && { savedGeneration }) });
     } catch {
       finish("unknown", "CC-11");
     }
@@ -117,17 +119,17 @@ export function useCredentialCheck(nextAction: "保存して利用開始" | "次
   const unverified = phase === "sso" || phase === "manualReturn";
   const ready = phase === "complete" || unverified;
   const message = phase === "complete"
-    ? `${checkMessages.complete}「${nextAction}」を押してください。`
-    : checkMessages[phase];
+    ? msg.verified(t(nextAction))
+    : phase === "idle" ? "" : t(checkMessages[phase]);
   const labels: Partial<Record<Phase, string>> = {
-    idle: "ログインを確認",
-    checking: "確認中…",
-    mfa: "二段階認証待ち…",
-    manual: "大学でのログイン待ち…",
-    complete: nextAction,
+    idle: t("ログインを確認"),
+    checking: t("確認中…"),
+    mfa: t("二段階認証待ち…"),
+    manual: t("大学でのログイン待ち…"),
+    complete: t(nextAction),
   };
   const confirmLabel = unverified
-    ? (nextAction === "保存して利用開始" ? "このまま保存して開始" : `このまま${nextAction}`)
-    : labels[phase] ?? "再確認";
+    ? (nextAction === "保存して利用開始" ? t("このまま保存して開始") : msg.unverified(t(nextAction)))
+    : labels[phase] ?? t("再確認");
   return { phase, reset, start, stopManual, active, ready, message, diagnostic, confirmLabel };
 }

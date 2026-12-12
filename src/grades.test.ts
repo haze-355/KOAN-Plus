@@ -111,3 +111,14 @@ it("preserves every official GPA cell in the table, including ambiguous zeros an
   expect(sortTermGpaRows(input).map(({ gpa }) => gpa)).toEqual(["", "3.390", "0.00", "不明"]);
   expect(buildGpaTrendPoints(input).map(({ value }) => value)).toEqual([null, 3.39]);
 });
+
+it("groups English KOAN semesters using the same GPA periods as Japanese", () => {
+  const rows = [
+    { year: "2026", term: "Fall / Winter", gpa: "3.30" },
+    { year: "2026", term: "Spring / Summer", gpa: "3.10" },
+    { year: "2026", term: "Spring", gpa: "2.80" },
+  ];
+  expect(buildGpaTrendPoints(rows)).toMatchObject([
+    { term: "春・夏", value: 3.1 }, { term: "秋・冬", value: 3.3 },
+  ]);
+});

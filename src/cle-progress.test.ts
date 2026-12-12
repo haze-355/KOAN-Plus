@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashCacheOwner } from "./cache-owner";
-import { EMPTY_CLE_DATA, fetchCourseMaterials, getCachedCourseMaterials, refreshCle, visibleCleData, type CleData, type CleMaterial, type CleMaterialList } from "./cle";
+import { EMPTY_CLE_DATA, fetchAllResults, fetchCourseMaterials, getCachedCourseMaterials, refreshCle, visibleCleData, type CleData, type CleMaterial, type CleMaterialList } from "./cle";
 import { CLE_CACHE_KEY, CLE_MATERIALS_CACHE_KEY, loadCleMaterialsCache, saveCleCache, saveCleMaterialsCache } from "./storage";
 
 let values: Map<string, string>;
@@ -54,6 +54,91 @@ async function materialFixture(switchOwner = false) {
 }
 
 describe("durable material folders", () => {
+  it.each([true, false])("shows named files while another attachment is pending (owner known %s)", async known => {
+    if (known) saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: (await hashCacheOwner("cle", "fixture"))! });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const preview = vi.fn();
+    const sendMessage = vi.fn(async ({ request }: { request: { url: string; options: { method: string } } }) => {
+      expect(request.options.method).toBe("GET");
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/contents")) return envelope({ results: ["first", "slow"].map(id => ({
+        id, title: id, contentHandler: "resource/x-bb-file",
+      })) });
+      if (path.endsWith("/slow/attachments")) await blocked;
+      return envelope({ results: [{ id: "attachment", fileName: path.includes("/slow/") ? "slow.pdf" : "first.pdf" }] });
+    });
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    const finished = vi.fn();
+    const request = fetchCourseMaterials("preview", undefined, false, preview).then(result => {
+      finished();
+      return result;
+    });
+    try {
+      await vi.waitFor(() => expect(preview).toHaveBeenCalledWith([expect.objectContaining({ fileName: "first.pdf" })]));
+      expect(finished).not.toHaveBeenCalled();
+      expect(getCachedCourseMaterials("preview")?.complete).not.toBe(true);
+    } finally { release(); }
+    const result = await request;
+    expect(result.complete).toBe(true);
+    expect(result.materials).toHaveLength(2);
+    expect(sendMessage).toHaveBeenCalledTimes(3);
+    const cachedPreview = vi.fn();
+    await fetchCourseMaterials("preview", undefined, true, cachedPreview);
+    expect(cachedPreview).not.toHaveBeenCalled();
+  });
+
+  it("coalesces fast page and folder checkpoints into the final write", async () => {
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: (await hashCacheOwner("cle", "fixture"))! });
+    const writes = vi.spyOn(localStorage, "setItem");
+    const results = Array.from({ length: 80 }, (_, n) => ({ id: String(n), title: "Link", contentHandler: "resource/x-bb-link" }));
+    const sendMessage = vi.fn(async () => envelope({ results }));
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    const result = await fetchCourseMaterials("links");
+    expect(result.complete).toBe(true);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(writes.mock.calls.filter(([key]) => key === CLE_MATERIALS_CACHE_KEY)).toHaveLength(1);
+  });
+
+  it("reads only the owner index during preview, final publication and cached display", async () => {
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "a".repeat(64) });
+    const reads = vi.spyOn(localStorage, "getItem");
+    const writes = vi.spyOn(localStorage, "setItem");
+    const preview = vi.fn();
+    const files = Array.from({ length: 40 }, (_, i) => ({ id: String(i), title: "file", contentHandler: "resource/x-bb-file" }));
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async ({ request }: { request: { url: string } }) =>
+      envelope({ results: new URL(request.url).pathname.endsWith("/contents") ? files : [{ id: "attachment", fileName: "file.pdf" }] })
+    } });
+    await fetchCourseMaterials("indexed", undefined, false, preview);
+    expect(preview).toHaveBeenCalled();
+    expect(getCachedCourseMaterials("indexed")?.materials).toHaveLength(40);
+    expect(reads.mock.calls.some(([key]) => key === CLE_CACHE_KEY)).toBe(false);
+    expect(writes.mock.calls.filter(([key]) => key === CLE_MATERIALS_CACHE_KEY)).toHaveLength(1);
+  });
+
+  it("preserves a concurrently saved course and flushes slow progress before completion", async () => {
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "a".repeat(64) });
+    const now = vi.spyOn(Date, "now");
+    const start = Date.now();
+    const writes = vi.spyOn(localStorage, "setItem");
+    const snapshots: number[] = [];
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async ({ request }: { request: { url: string } }) => {
+      if (new URL(request.url).pathname.endsWith("/contents")) {
+        saveCleMaterialsCache({ other: { courseId: "other", updatedAt: new Date().toISOString(), materials: [] } });
+        now.mockReturnValue(start + 1600);
+        return envelope({ results: [{ id: "leaf", title: "file", contentHandler: "resource/x-bb-file" }] });
+      }
+      snapshots.push(Object.keys(getCachedCourseMaterials("slow")?.crawl?.pages || {}).length);
+      return envelope({ results: [{ id: "a", fileName: "file.pdf" }] });
+    } } });
+    try {
+      expect((await fetchCourseMaterials("slow")).complete).toBe(true);
+      expect(snapshots).toEqual([1]);
+      expect(getCachedCourseMaterials("other")?.materials).toEqual([]);
+      expect(writes.mock.calls.filter(([key]) => key === CLE_MATERIALS_CACHE_KEY)).toHaveLength(3);
+    } finally { now.mockRestore(); }
+  });
+
   it("keeps finished units, resumes the failed folder, and deletes only after stable completion", async () => {
     const f = await materialFixture();
     const first = await fetchCourseMaterials("course-1", undefined, true);
@@ -168,6 +253,52 @@ describe("durable material folders", () => {
   });
 });
 
+it("saves long listings at intervals and completion, preserving intervening updates", async () => {
+  saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "a".repeat(64) });
+  const start = Date.now();
+  const now = vi.spyOn(Date, "now").mockReturnValue(start);
+  const writes = vi.spyOn(localStorage, "setItem");
+  const root = "https://www.cle.osaka-u.ac.jp/learn/api/v1/fixture?limit=1";
+  vi.stubGlobal("chrome", { runtime: { sendMessage: async ({ request }: { request: { url: string } }) => {
+    const offset = Number(new URL(request.url).searchParams.get("offset"));
+    now.mockReturnValue(start + offset * 500);
+    if (offset === 5) {
+      const latest = JSON.parse(values.get(CLE_CACHE_KEY)!);
+      expect(Object.values(latest.listCrawls)).toMatchObject([{ rows: [{ id: "0" }, { id: "1" }, { id: "2" }, { id: "3" }] }]);
+      values.set(CLE_CACHE_KEY, JSON.stringify({ ...latest, warnings: ["fixture"] }));
+    }
+    return envelope({ results: [{ id: String(offset) }], paging: { nextPage: offset < 6 ? root + "&offset=" + (offset + 1) : null } });
+  } } });
+  try {
+    const rows = await fetchAllResults(root, undefined, "合成一覧", { deadlineAt: start + 10000, persistLists: true });
+    expect(rows).toHaveLength(7);
+    expect(writes.mock.calls.filter(([key]) => key === CLE_CACHE_KEY)).toHaveLength(2);
+    expect(JSON.parse(values.get(CLE_CACHE_KEY)!).warnings).toEqual(["fixture"]);
+  } finally { now.mockRestore(); }
+});
+
+it("resumes the verified owner's messages at the saved offset and retains earlier unread rows", async () => {
+  const ownerHash = (await hashCacheOwner("cle", "fixture"))!;
+  const previous = { ...EMPTY_CLE_DATA, ownerHash, messagesComplete: false, messagesPendingCount: 1,
+    messagesNextPage: "/learn/api/v1/messages/summary?offset=100&limit=100",
+    messages: [{ courseId: "earlier", courseName: "合成", unreadCount: 1 }] };
+  saveCleCache(previous);
+  const offsets: string[] = [];
+  vi.stubGlobal("chrome", { runtime: { sendMessage: async ({ request }: { request: { url: string } }) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith("/users/me/courses")) return envelope({ results: [{ userId: "fixture", courseId: "course", course: { name: "合成" } }] });
+    if (url.pathname.endsWith("/messages/summary")) {
+      offsets.push(url.searchParams.get("offset")!);
+      return envelope({ results: [{ courseId: "later", numUnreadMessages: 1 }], paging: { nextPage: null } });
+    }
+    return envelope({ results: [] });
+  } } });
+  const result = await refreshCle(previous, undefined, undefined, true);
+  expect(offsets).toEqual(["100"]);
+  expect(result.messages.map(row => row.courseId).sort()).toEqual(["earlier", "later"]);
+  expect(result.messagesComplete).toBe(true);
+});
+
 it("detects an owner from an existing membership response without an identity request", async () => {
   const oldOwner = (await hashCacheOwner("cle", "synthetic-alpha"))!;
   const expected = await hashCacheOwner("cle", "synthetic-beta");
@@ -184,7 +315,9 @@ it("detects an owner from an existing membership response without an identity re
       course: { id: "new-course", name: "合成新科目" } }], paging: { nextPage: "" } });
     return envelope({ results: [], paging: { nextPage: "" } });
   }) } });
-  const result = await refreshCle(previous, undefined, undefined, true);
+  const onPreview = vi.fn();
+  const result = await refreshCle(previous, undefined, undefined, true, { onPreview });
+  expect(onPreview).not.toHaveBeenCalled();
   expect(result.ownerHash).toBe(expected);
   expect(visibleCleData(result).courses.map(item => item.courseId)).toEqual(["new-course"]);
   expect(visibleCleData(result).messages).toEqual([]);
@@ -277,4 +410,39 @@ it("does not promote old task data when a late grade response identifies a diffe
   expect(visibleCleData(result).tasks).toEqual([]);
   expect(visibleCleData(result).courses).toEqual([]);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each(["same", "unknown", "different"])("checks the session on a messages-only refresh with a cached course list (%s)", async mode => {
+  const now = new Date().toISOString();
+  const previous: CleData = {
+    ...EMPTY_CLE_DATA, ownerHash: (await hashCacheOwner("cle", "synthetic-alpha"))!,
+    coursesUpdatedAt: now, tasksUpdatedAt: now, taskStatusesUpdatedAt: now, announcementsUpdatedAt: now,
+    messages: [{ courseId: "old", courseName: "合成旧科目", unreadCount: 1 }], unreadMessages: 1,
+  };
+  saveCleCache(previous);
+  const requests: URL[] = [];
+  vi.stubGlobal("chrome", { runtime: { sendMessage: async (message: any) => {
+    const url = new URL(message.request.url);
+    requests.push(url);
+    if (url.pathname.endsWith("/users/me/courses")) {
+      return envelope({ results: mode === "unknown" ? [] : [{ userId: mode === "same" ? "synthetic-alpha" : "synthetic-beta" }] });
+    }
+    return envelope({ results: [], paging: { nextPage: "" } });
+  } } });
+  const result = await refreshCle(previous);
+  const probes = requests.filter(url => url.pathname.endsWith("/users/me/courses"));
+  expect(probes.map(url => Object.fromEntries(url.searchParams))).toEqual([{ limit: "1", fields: "userId" }]);
+  expect(requests.some(url => url.pathname.endsWith("/messages/summary"))).toBe(true);
+  if (mode === "same") {
+    expect(result.warnings).toEqual([]);
+    expect(result.messages).toEqual([]);
+    expect(result.messagesUpdatedAt).toBeTruthy();
+    expect(result.coursesUpdatedAt).toBe(now);
+  } else {
+    expect(result.warnings?.length).toBeGreaterThan(0);
+    expect(result.messages).toEqual(previous.messages);
+    expect(result.messagesUpdatedAt).toBeNull();
+    if (mode === "unknown") expect(result.updatedAt).toBe(previous.updatedAt);
+    if (mode === "different") expect(visibleCleData(result).messages).toEqual([]);
+  }
 });

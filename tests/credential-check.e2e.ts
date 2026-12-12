@@ -256,6 +256,9 @@ for (const outcome of ["stopped", "disconnected", "conflict", "withdraw"]) {
       expect(await counts()).toEqual([1, 1, outcome === "conflict" ? 1 : 0, 0]);
       return;
     }
+    await expect(page.getByText(/MFAの設定/)).toBeVisible();
+    await expect(button("ぽけはんのQRコードを読み取る")).toBeEnabled();
+    await button("あとで設定する").click();
     await expect.poll(counts).toEqual([1, 1, 1, 1]);
     await expect(page.getByText("自動ログイン失敗・設定で修正")).toBeVisible();
     await page.locator(".sync-details summary").click();
@@ -287,4 +290,37 @@ test("onboarding keeps a loading status visible while settings are pending", asy
   });
   await expect(page.locator(".onboarding-header .app-brand")).toHaveText("KOAN Plus");
   await expect(page.locator(".app-brand img")).toHaveCount(0);
+});
+
+test("password-only edit checks and saves the same stored account without returning the ID", async ({ page }) => {
+  await page.addInitScript(({ termsVersion, privacyVersion }) => {
+    localStorage.setItem("koan-plus-onboarding-v1", JSON.stringify({
+      completed: true, acceptedAt: new Date().toISOString(), termsVersion, privacyVersion,
+    }));
+    const state = window as any;
+    const runtime = {
+      sendMessage: async (message: any) => {
+        if (message.type === "auth-save") state.savedEdit = message.values.editGeneration;
+        return { ok: true, configured: true, enabled: false, idHint: "****", editGeneration: message.edit ? "fixture-version" : undefined };
+      },
+      connect: () => ({
+        onMessage: { addListener: (fn: (result: string) => void) => { state.finishEdit = fn; } },
+        onDisconnect: { addListener: () => {} }, disconnect: () => {},
+        postMessage: (message: any) => {
+          state.checkedEdit = [message.id, message.savedGeneration];
+          state.finishEdit("complete");
+        },
+      }),
+    };
+    Object.defineProperty(window, "chrome", { configurable: true, value: { runtime } });
+  }, { termsVersion: TERMS_VERSION, privacyVersion: PRIVACY_VERSION });
+  await page.goto("/");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("設定").click();
+  await button("ログイン情報を変更").click();
+  await page.locator('[autocomplete=current-password]').fill("fixture");
+  await button("ログインを確認").click();
+  expect(await page.evaluate(() => (window as any).checkedEdit)).toEqual(["", "fixture-version"]);
+  await button("保存").click();
+  await expect.poll(() => page.evaluate(() => (window as any).savedEdit)).toBe("fixture-version");
 });

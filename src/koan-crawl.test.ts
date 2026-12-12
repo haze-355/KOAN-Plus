@@ -105,6 +105,36 @@ const pages = (count: number) => Array.from({ length: count }, (_, index) => ["s
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("bulletin page checkpoints", () => {
+  it("batches fast pages and flushes on the interval and genre completion", async () => {
+    const h = fixture(pages(9));
+    h.latency = 500;
+    const checkpoint = vi.fn();
+    await refreshSnapshot(h.previous, undefined, checkpoint);
+    expect(checkpoint.mock.calls.map(([data]) => data.notices.length)).toEqual([5, 9, 9]);
+    expect(h.writes.map(data => data.notices.length)).toEqual([5, 9, 9]);
+    expect(checkpoint.mock.calls[0][0].snapshotGenres[genre].cursor.nextPage).toBe(6);
+  });
+
+  it("rebases a checkpoint on concurrent light updates without importing unsafe URLs", async () => {
+    const h = fixture(pages(4));
+    h.latency = 2500;
+    let step = 0;
+    const result = await refreshSnapshot(h.previous, undefined, () => {
+      const saved = loadCache<KoanData>()!;
+      if (++step === 1) {
+        saved.notices.push(item("light"));
+        saved.lightUpdatedAt = "2026-11-13T00:00:02Z";
+      } else if (step === 2) {
+        saved.notices.push({ ...item("unsafe"), href: "https://koan.osaka-u.ac.jp.example.invalid/fixture" });
+      } else return;
+      h.values.set(KOAN_CACHE_KEY, JSON.stringify(saved));
+    });
+    expect(result.notices.map(n => n.title)).toContain("合成掲示 light");
+    expect(result.notices).toHaveLength(5);
+    expect(loadCache<KoanData>()!.lightUpdatedAt).toBe("2026-11-13T00:00:02Z");
+    expect(h.writes.some(data => data.notices.some(n => n.title === "合成掲示 unsafe"))).toBe(false);
+  });
+
   it("separates a new owner's partial scan and retains old rows until stable completion", async () => {
     const h = fixture(pages(3), oldCache([item("old-account-row")]));
     h.previous.ownerHash = (await hashCacheOwner("koan", h.account))!;
@@ -186,6 +216,7 @@ describe("bulletin page checkpoints", () => {
 
   it.each(["network", "structure"])("keeps each successful page when the next page has a %s failure", async kind => {
     const h = fixture(pages(5), oldCache([item("old")]));
+    h.latency = 2500;
     if (kind === "network") h.failAt = 3; else h.malformedAt = 3;
     const result = await run(h);
     expect(result.snapshotGenres![genre]).toMatchObject({ state: "failed", count: 2, cursor: { nextPage: 3 } });
@@ -254,7 +285,7 @@ describe("bulletin page checkpoints", () => {
   });
 
   it("leaves the last atomic data-and-cursor checkpoint intact when storage fills", async () => {
-    const h = fixture(pages(4)); h.quotaAt = 2;
+    const h = fixture(pages(4)); h.quotaAt = 2; h.latency = 2500;
     const result = await run(h);
     expect(result.snapshotState).toBe("failed");
     expect(loadCache<KoanData>()!.notices).toHaveLength(1);

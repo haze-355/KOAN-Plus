@@ -4,9 +4,11 @@
 
 [日本語](./README.md) · [Chrome Web Store](https://chromewebstore.google.com/detail/koan-plus/mpppnbfaakngenflnnoclhbckmjdngkm) · [User guide (Japanese)](./docs/user-guide.md) · [Changelog (Japanese)](./CHANGELOG.md)
 
-KOAN Plus is an **unofficial browser extension for viewing Osaka University's KOAN and CLE information together**. Check assignment deadlines, class cancellations, room changes, announcements, and grades in a desktop dashboard.
+KOAN Plus is an **unofficial browser extension for viewing KOAN and CLE information from the University of Osaka together**. Check assignment deadlines, class cancellations, room changes, announcements, and grades in a desktop dashboard.
 
-It leaves the ordinary KOAN and CLE page designs unchanged. The source code is available under the MIT license. This README describes repository version **2.0.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
+Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean during setup or in Settings. When KOAN Plus detects bilingual text on a KOAN notice detail page, it shows the Japanese or English original to match your selection. Chinese and Korean settings show both originals. KOAN Plus does not translate notices.
+
+The source code is available under the MIT license. This README describes repository version **2.0.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
 
 **The September 7, 2026 record shows Chrome 1.5.0 published and 1.6.0 awaiting review.** Version 1.6.0 was submitted with automatic publication after approval. Firefox had not been submitted as of that date. See the [changelog](./CHANGELOG.md) and [Chrome submission record](./docs/chrome-submission-1.6.0.md) (Japanese) for details, and the Chrome Web Store link above for current availability.
 
@@ -14,7 +16,7 @@ For Firefox development and submission, see the [verification guide](./docs/fire
 
 ## What you can do
 
-The interface uses Japanese labels.
+Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean during setup or in Settings. Course names and messages stay in their original languages.
 
 | Screen | What it shows |
 | --- | --- |
@@ -23,9 +25,9 @@ The interface uses Japanese labels.
 | Assignments (課題) | Search all assignments by course or assignment title, filter by submission status, and sort by priority or deadline. |
 | Bulletins (掲示) | Search by keyword or category and filter by university importance, attention candidates, unread state, or benefits and rewards. |
 | Grades (成績) | Earned credits, cumulative GPA, a term GPA chart, course grades, and academic history. Select a course category on the left to see its credit details on the right. |
-| Settings (設定) | Optional auto-login and two-factor authentication assistance. Expand Data management (データ管理) to export or delete cached academic data. |
+| Settings (設定) | Optional auto-login and two-factor authentication assistance. Select Data management (データ管理) to export or delete cached academic data. |
 
-Home shows CLE communications and KOAN bulletins together, with unread CLE messages at the top when there are any. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
+Home lets you filter messages by current courses or personal KOAN messages. University and department bulletins appear under Notices. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
 
 **Important (重要) means the university marked the bulletin as important.** Attention (要確認) and Benefits/rewards (特典・謝礼) are discovery aids. They do not establish personal relevance or eligibility; check the original bulletin for conditions.
 
@@ -56,7 +58,7 @@ University service changes or network conditions can delay or prevent retrieval.
 - Storing two-factor authentication information on the login device can weaken MFA protection. Review the university rules that apply to you and the [terms](./TERMS.md) before enabling it. Use a device you control.
 - Opening Contact (お問い合わせ) sends the extension version to Google Forms. The browser User-Agent, which includes browser and OS information, is always included in Chrome and is included in Firefox only when the corresponding data permission is granted. Filling in and submitting the form is optional.
 
-See the bilingual [privacy policy](./PRIVACY.md) for data categories, permission purposes, storage, and deletion. Cache deletion in Settings → Data management preserves saved login information, MFA settings, theme, and terms acceptance. Credentials and MFA have separate deletion controls.
+See the [privacy policy](./PRIVACY.md), available in all five interface languages, for data categories, permission purposes, storage, and deletion. Cache deletion in Settings → Data management preserves saved login information, MFA settings, theme, and terms acceptance. Credentials and MFA have separate deletion controls.
 
 ## Install from source
 
@@ -95,6 +97,6 @@ The development server alone cannot reproduce all extension authentication and t
 
 ## License and terms
 
-The code and accompanying documentation are licensed under [MIT](./LICENSE). [TERMS.md](./TERMS.md) describes conditions for accessing university services and related matters; it does not restrict the rights to use, modify, or redistribute the software granted by MIT. KOAN Plus is not provided, endorsed, or guaranteed by Osaka University. Changes to KOAN, CLE, or the authentication services may stop features from working.
+The code and accompanying documentation are licensed under [MIT](./LICENSE). [TERMS.md](./TERMS.md) describes conditions for accessing university services and related matters; it does not restrict the rights to use, modify, or redistribute the software granted by MIT. KOAN Plus is not provided, endorsed, or guaranteed by the University of Osaka. Changes to KOAN, CLE, or the authentication services may stop features from working.
 
 See [Third-party notices](./THIRD_PARTY_NOTICES.md) for dependency and icon attribution. Builds and distribution ZIPs include the project license and full third-party license texts.

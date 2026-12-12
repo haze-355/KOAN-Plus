@@ -96,6 +96,33 @@ async function seed(page: Page, value = fixture(), now = demoNow) {
 
 const nav = (page: Page, name: string) => page.getByRole("navigation", { name: "画面切替" }).getByRole("button", { name, exact: true });
 
+for (const [field, teacherAndRoom, period] of [
+  ["room", "担当教員 / 合成キャンパス共同学習スペース（第５教室）", "月2,水3"],
+  ["period", "担当教員 / A101", "月2,火3,水4,木5,金6"],
+  ["teacher", "合成教員甲・合成教員乙・合成教員丙・合成教員丁 / A101", "月2"],
+  ["all", `${"LongName".repeat(8)} / ${"LongRoom".repeat(8)}`, "月2,火3,水4,木5,金6,土1"],
+]) {
+  test(`home course metadata shares width for long fields: ${field}`, async ({ page }) => {
+    const value = fixture();
+    Object.assign(value.data.koan.courses[0], { teacherAndRoom, period });
+    await page.setViewportSize({ width: field === "all" ? 840 : 1050, height: 800 });
+    await seed(page, value);
+    await page.locator(".daily-schedule").getByRole("button", { name: /データサイエンス入門/ }).first().click();
+    const meta = page.locator(".home-content .desktop-course-meta");
+    await expect(meta).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const lines = await meta.locator("dd").evaluateAll(values => values.map(value => {
+      const range = document.createRange();
+      range.selectNodeContents(value);
+      return new Set([...range.getClientRects()].map(rect => rect.top)).size;
+    }));
+    if (field === "all") expect(lines.every(count => count > 1)).toBe(true);
+    else expect(lines).toEqual([1, 1, 1]);
+    expect(await meta.evaluate(element => [element, ...element.querySelectorAll("dd, dl, dt")].every(
+      node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+  });
+}
+
 test("top navigation keeps all six destinations clear of sync controls", async ({ page }) => {
   await seed(page);
   const navigation = page.getByRole("navigation", { name: "画面切替" });
@@ -152,39 +179,44 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await expect(page.getByRole("tab", { name: "課題 1" })).toHaveAttribute("aria-selected", "true");
     await expectFullWidthCourseTabs(page);
     await shot("02-home-course");
-    await page.getByRole("button", { name: "閉じる", exact: true }).click();
+    await page.getByRole("button", { name: "授業詳細を閉じる", exact: true }).click();
     await expect(tuesday).toHaveAttribute("aria-pressed", "true");
     await expect(classRow).toBeFocused();
     await page.getByRole("button", { name: /課題一覧/ }).click();
     await expect(nav(page, "課題")).toHaveAttribute("aria-current", "page");
-    const taskSearch = page.getByRole("textbox", { name: /課題名・科目名/ });
-    const searchBox = (await taskSearch.boundingBox())!;
-    const rowTop = (await page.getByLabel("並べ替え", { exact: true }).boundingBox())!.y;
-    expect(Math.abs(rowTop - searchBox.y)).toBeLessThan(3);
-    await expect(page.getByRole("columnheader", { name: "移動先" })).toHaveCount(0);
+    const heading = page.locator(".task-detail .pane-heading");
+    const taskSearch = heading.getByRole("textbox", { name: /課題名・科目名/ });
+    const taskInputHeight = (await taskSearch.boundingBox())!.height;
+    const searchBox = (await heading.locator(".desktop-search").boundingBox())!;
+    const title = (await heading.getByRole("heading", { name: "すべての授業" }).boundingBox())!;
+    expect(Math.abs(title.y + title.height / 2 - searchBox.y - searchBox.height / 2)).toBeLessThan(3);
+    expect(searchBox.width).toBeGreaterThanOrEqual(220);
+    expect(searchBox.width).toBeLessThanOrEqual(260);
+    expect(searchBox.height).toBeGreaterThanOrEqual(36);
+    await expect(page.locator(".all-tasks table, .all-tasks .desktop-toolbar")).toHaveCount(0);
+    await expect(page.getByRole("combobox", { name: "並べ替え" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "条件をリセット" })).toHaveCount(0);
     await shot("03-tasks");
     await taskSearch.fill("非該当");
     await expect(page.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
     await taskSearch.fill("データサイエンス 可視化");
     await page.getByRole("button", { name: /^期限切れ/ }).click();
-    const unknown = page.getByRole("row", { name: /期限を過ぎた可視化レポート/ });
+    const unknown = page.getByRole("link", { name: /期限を過ぎた可視化レポート/ });
     await expect(unknown).toContainText("期限超過");
     await expect(unknown).toContainText("状態不明");
-    await expect(page.getByRole("row", { name: /可視化の演習ノート/ })).toHaveCount(1);
+    await expect(page.getByRole("link", { name: /可視化の演習ノート/ })).toHaveCount(1);
     await shot("04-tasks-filtered");
     await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
-    const titleRows = page.locator(".desktop-task-table tbody th");
-    await page.getByLabel("並べ替え", { exact: true }).selectOption("earliest");
-    await expect(titleRows.first()).toContainText("可視化の演習ノート");
-    await page.getByLabel("並べ替え", { exact: true }).selectOption("latest");
+    const titleRows = page.locator(".task-row .row-subject strong");
     await expect(titleRows.first()).toContainText("第2回レポート");
+    await expect(page.locator('.task-row[data-group="overdue"] strong')).toHaveText([
+      "期限を過ぎた可視化レポート", "可視化の演習ノート",
+    ]);
     await page.getByRole("button", { name: "検索語を消去" }).click();
     await expect(taskSearch).toBeFocused();
     await expect(page.getByRole("button", { name: /^すべて（未提出）/ })).toHaveAttribute("aria-pressed", "true");
-    await page.getByRole("button", { name: "条件をリセット" }).click();
-    await expect(page.getByRole("button", { name: /^すべて（未提出）/ })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByLabel("並べ替え", { exact: true })).toHaveValue("priority");
-    await expect(page.getByRole("row", { name: /締切を確認できない課題/ })).toContainText("期限不明");
+    await expect(page.getByRole("button", { name: "条件をリセット" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: /締切を確認できない課題/ })).toContainText("期限不明");
 
     await nav(page, "授業").click();
     const grid = page.getByRole("table", { name: "授業時間割" });
@@ -221,19 +253,20 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await nav(page, "掲示").click();
     const noticeSearch = page.getByRole("textbox", { name: "掲示を検索" });
     const noticeBox = (await noticeSearch.boundingBox())!;
-    expect(noticeBox).toEqual(searchBox);
+    expect(noticeBox.height).toBe(taskInputHeight);
     await expect(page.getByText("移動先", { exact: true })).toHaveCount(0);
     await shot("10-notices");
-    await page.locator(".notice-filter summary").press("Enter");
-    await page.getByRole("combobox", { name: "状態" }).selectOption("important");
-    await page.getByRole("combobox", { name: "ジャンル" }).selectOption("教務");
+    await page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^重要/ }).press("Enter");
+    await page.getByRole("button", { name: /^教務/ }).click();
+    await expect(page.locator(".notice-genre")).toHaveCount(0);
     await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
     await shot("11-notices-filters");
-    await page.keyboard.press("Escape");
-    await expect(page.locator(".notice-filter")).not.toHaveAttribute("open", "");
+    await expect(page.getByRole("button", { name: /リセット|絞り込みを解除/ })).toHaveCount(0);
     await noticeSearch.fill("履修");
     await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
-    await page.getByRole("button", { name: "絞り込みを解除" }).click();
+    await page.getByRole("button", { name: /^全ジャンル/ }).click();
+    await page.getByRole("button", { name: /^すべて/ }).click();
+    await expect(page.locator(".desktop-notice-columns .notice-genre")).toBeVisible();
     await expect(noticeSearch).toHaveValue("履修");
 
     await nav(page, "成績").click();
@@ -255,8 +288,26 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await shot("14-gpa-dark");
+    await page.getByRole("tab", { name: "履修成績" }).click();
+    const historyTable = page.getByRole("table", { name: "履修成績" });
+    await expect(historyTable.getByRole("columnheader")).toHaveText(["科目名", "教員", "年度", "評語", "合否"]);
+    await expect(historyTable.locator("tbody tr")).toHaveCount(demo.grades.history.length);
+    await shot("14-history-dark");
     await nav(page, "課題").click();
     await shot("15-tasks-dark");
+    await nav(page, "掲示").click();
+    await noticeSearch.press("Escape");
+    const genres = page.getByRole("region", { name: "ジャンル" });
+    await expect(genres.getByRole("button", { name: /^(授業|個別連絡)/ })).toHaveCount(0);
+    const affairs = genres.getByRole("button", { name: /^教務/ });
+    await expect(affairs.locator("b")).toHaveText("1");
+    await page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^未読/ }).click();
+    await expect(affairs.locator("b")).toHaveText("1");
+    await affairs.click();
+    await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
+    await expect(page.locator(".desktop-notice-row")).toContainText("未読");
+    await expect(page.locator(".notice-genre")).toHaveCount(0);
+    await shot("15-notices-dark");
     await page.getByRole("button", { name: "ライトモードに切り替え" }).click();
     await nav(page, "設定").click();
     await expect(page.getByRole("heading", { name: "二段階認証", exact: true })).toBeVisible();
@@ -305,11 +356,44 @@ test("known live and cached notice links open without probing and blocked popups
   expect(await page.evaluate(() => (window as any).fixtureMessages.every((type: string) => type === "auth-settings"))).toBe(true);
 });
 
+for (const scenario of ["same name", "different name", "previous year", "unavailable child"] as const) {
+  test(`merged course opens the parent and its materials: ${scenario}`, async ({ page, context }) => {
+    const value = fixture();
+    const { koan, cle } = value.data;
+    koan.courses[0].code = "123456";
+    const child = { name: koan.courses[0].title, displayId: "2026-01-123456-TEST", timetableCode: "123456" };
+    Object.assign(cle.courses[0], {
+      name: scenario === "same name" ? child.name : "合成合同講義",
+      displayId: "2026-01-654321-TEST", timetableCode: "654321", mergedCourses: [child],
+    });
+    if (scenario === "previous year" || scenario === "unavailable child") {
+      cle.courses.push({ ...child, courseId: "other-section", available: scenario === "previous year",
+        displayId: scenario === "previous year" ? "2025-01-123456-TEST" : child.displayId });
+      cle.messages.push({ courseId: "other-section", courseName: child.name, unreadCount: 99 });
+    }
+    await context.route("https://www.cle.osaka-u.ac.jp/**", route => route.fulfill({ body: "Synthetic CLE" }));
+    await seed(page, value);
+    await nav(page, "授業").click();
+    await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
+    const detail = page.locator(".desktop-course-detail");
+    const link = detail.getByRole("link", { name: /^CLE ↗/ });
+    const destination = "https://www.cle.osaka-u.ac.jp/ultra/courses/demo-cle-0/outline";
+    await expect(link).toHaveAttribute("href", destination);
+    const [tab] = await Promise.all([context.waitForEvent("page"), link.click()]);
+    await expect(tab).toHaveURL(destination);
+    await tab.close();
+    await detail.getByRole("tab", { name: /^連絡/ }).click();
+    await expect(detail.getByRole("link", { name: /未読メッセージ/ })).toHaveAttribute("href", /demo-cle-0\/messages$/);
+    await detail.getByRole("tab", { name: /^資料/ }).click();
+    await expect(detail.getByRole("button", { name: "実習の手引きをダウンロード" })).toBeVisible();
+  });
+}
+
 test("home and course rows reuse a live notice URL from outside the displayed rows", async ({ page, context }) => {
   const value = fixture();
   const noticeUrl = "https://koan.osaka-u.ac.jp/campusweb/__fixture__/notice?keijitype=1&genrecd=2&seqNo=81";
   const liveUrl = noticeUrl + "&link=live";
-  const cached = { ...value.data.koan.notices[0], title: "データサイエンス入門のお知らせ",
+  const cached = { ...value.data.koan.notices[0], title: "データサイエンス入門のお知らせ", genre: "授業",
     href: noticeUrl + "&link=saved", unread: true, live: false };
   const live = { ...cached, title: "全学掲示の現行リンク", href: liveUrl, live: true, priority: "" };
   value.data.koan.notices = [cached, ...value.data.koan.notices.slice(1), live];
@@ -333,27 +417,194 @@ test("home and course rows reuse a live notice URL from outside the displayed ro
   expect(await page.evaluate(() => (window as any).fixtureMessages)).not.toContain("auth-ensure-koan");
 });
 
-for (const resolution of ["found", "missing", "failed"] as const) {
+test("pressing navigation and day buttons leaves a single moving highlight", async ({ page }) => {
+  await seed(page);
+  for (const selector of [".home-week", ".app-nav"]) {
+    const group = page.locator(selector);
+    const target = group.locator("button").nth(1);
+    await target.hover();
+    await page.mouse.down();
+    await expect(target).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await page.mouse.up();
+    await expect(target).toHaveAttribute(selector === ".app-nav" ? "aria-current" : "aria-pressed",
+      selector === ".app-nav" ? "page" : "true");
+    expect(await group.evaluate(el => getComputedStyle(el, "::before").backgroundColor))
+      .not.toBe("rgba(0, 0, 0, 0)");
+    await expect(target).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  }
+});
+
+test("filters transfer one fill and underlined tabs stay clear during a press", async ({ page }) => {
+  await seed(page);
+  const clear = "rgba(0, 0, 0, 0)";
+  const check = async (selector: string, underline = false) => {
+    const buttons = page.locator(selector);
+    const target = buttons.nth(1);
+    await target.hover();
+    await page.mouse.down();
+    expect(await target.evaluate(el => getComputedStyle(el).backgroundColor)).toBe(clear);
+    await page.mouse.up();
+    await expect(target).toHaveAttribute(underline ? "aria-selected" : "aria-pressed", "true");
+    const fills = await buttons.evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor));
+    expect(fills.filter(color => color !== clear)).toHaveLength(underline ? 0 : 1);
+    expect(fills[0]).toBe(clear);
+  };
+  await page.getByRole("button", { name: /連絡一覧/ }).click();
+  await check(".contact-filters button");
+  await nav(page, "授業").click();
+  await page.locator(".weekly-course-button").first().click();
+  await check(".pane-tabs button", true);
+  for (const name of ["課題", "掲示"]) {
+    await nav(page, name).click();
+    await check(".task-status-tabs button");
+    await check(".task-option");
+  }
+  await nav(page, "成績").click();
+  await check(".grade-group-button");
+  await check(".pane-tabs button", true);
+  await nav(page, "設定").click();
+  await check(".preferences-nav button", true);
+});
+
+test("selection markers follow rapid changes and resize without moving controls", async ({ page }) => {
+  await seed(page);
+  const marker = async (selector: string) => {
+    const group = page.locator(selector);
+    await expect.poll(() => group.evaluate(el => {
+      const css = getComputedStyle(el, "::before");
+      const selected = el.querySelector<HTMLElement>(
+        'button:is([aria-current=page], [aria-pressed=true], [aria-selected=true])'
+      )!;
+      const x = new DOMMatrix(css.transform).m41;
+      return Math.abs(x - selected.offsetLeft) < 1 && Math.abs(parseFloat(css.width) - selected.offsetWidth) < 1;
+    })).toBe(true);
+  };
+  await marker(".home-week");
+  await page.locator(".home-week button").last().click();
+  await marker(".home-week");
+  await nav(page, "課題").click();
+  await nav(page, "成績").click();
+  await marker(".app-nav");
+  await page.locator("#grades-tab-categories").press("End");
+  await marker(".pane-tabs");
+  await page.setViewportSize({ width: 900, height: 760 });
+  await marker(".app-nav");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await nav(page, "授業").click();
+  await marker(".app-nav");
+  expect(await page.locator(".app-nav").evaluate(el => getComputedStyle(el, "::before").transitionDuration)).toBe("0s");
+});
+
+test("reveal only the changed results, never replay a search or stack animations", async ({ page }) => {
+  await seed(page);
+  // Hold each reveal so a second selection happens halfway through the fade.
+  await page.evaluate(() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (frames, options) {
+      const animation = animate.call(this, frames, options);
+      if (animation.id === "result-reveal") {
+        animation.pause();
+        animation.currentTime = Number(animation.effect!.getComputedTiming().endTime) / 2;
+      }
+      return animation;
+    };
+  });
+  const count = (selector: string) => page.locator(selector).evaluate(el =>
+    el.getAnimations().filter(animation => animation.id === "result-reveal").length);
+  await page.getByRole("button", { name: /連絡一覧/ }).click();
+  await page.locator(".contact-filters button").nth(1).click();
+  expect(await count("#contact-results")).toBe(1);
+  await nav(page, "課題").click();
+  const search = page.getByRole("textbox", { name: /課題名・科目名/ });
+  await search.fill("可視化");
+  await expect(page.locator(".task-list-scroll")).toContainText("可視化");
+  expect(await count(".task-list-scroll")).toBe(0);
+  await page.locator(".task-status-tabs button").nth(1).click();
+  const reveal = await page.locator(".task-list-scroll").evaluateHandle(el =>
+    el.getAnimations().find(animation => animation.id === "result-reveal")!);
+  await page.locator(".task-status-tabs button").nth(2).click();
+  expect(await count(".task-list-scroll")).toBe(1);
+  expect(await reveal.evaluate(animation => animation.playState)).toBe("paused");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect.poll(() => count(".task-list-scroll")).toBe(0);
+  await page.locator(".task-status-tabs button").first().click();
+  expect(await count(".task-list-scroll")).toBe(0);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await nav(page, "掲示").click();
+  await page.locator(".task-status-tabs button[aria-pressed=false]").first().click();
+  expect(await count("#notice-results")).toBe(1);
+  await nav(page, "成績").click();
+  await page.locator(".grade-group-button").nth(1).click();
+  expect(await count("#grade-group-detail")).toBe(1);
+});
+
+test("grade tabs remain keyboard accessible during a reveal and respect reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await seed(page);
+  // Keep the reveal in flight without relying on the speed of the test runner.
+  await page.addStyleTag({ content: ".desktop-grades > [role=tabpanel] { animation-play-state: paused; }" });
+  await nav(page, "成績").click();
+  const panel = page.getByRole("tabpanel");
+  await expect(panel).toHaveCSS("animation-name", "content-reveal");
+  await expect(panel).toHaveCSS("transform", "none");
+  await page.locator("#grades-tab-categories").press("ArrowRight");
+  await expect(page.locator("#grades-tab-gpa")).toBeFocused();
+  await expect(panel).toHaveId("grades-panel-gpa");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(panel).toHaveCSS("animation-name", "none");
+  await expect(panel).toHaveCSS("opacity", "1");
+});
+
+test("startup respects dark theme and reduced motion while the app loads", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript(() => localStorage.setItem("koan-plus-theme", "dark"));
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/src/App.tsx*", async route => {
+    await pending;
+    await route.continue();
+  });
+  try {
+    await seed(page);
+    const startup = page.locator('[data-theme="dark"] .startup');
+    await expect(startup).toContainText("KOAN Plus を読み込んでいます…");
+    await expect(startup).toHaveCSS("display", "grid");
+    const sweep = () => startup.locator("span").evaluate(el => getComputedStyle(el, "::after").animationName);
+    expect(await sweep()).toBe("none");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await expect.poll(sweep).toBe("transition-sweep");
+  } finally {
+    release();
+  }
+  await expect(page.locator(".startup")).toHaveCount(0);
+});
+
+for (const resolution of ["found", "missing", "failed", "expired", "still-expired"] as const) {
   test(`unknown bulletin link resolves on click or falls back without marking read (${resolution})`, async ({ page, context }) => {
     const value = fixture();
     const notice = value.data.koan.notices[1];
     const destination = notice.href + "#fixture-individual";
+    const expired = resolution === "expired" || resolution === "still-expired";
+    const found = resolution === "found" || resolution === "expired";
+    let releaseLookup!: () => void;
+    const waiting = new Promise<void>(resolve => { releaseLookup = resolve; });
     let lookupRequests = 0;
     await context.route("https://koan.osaka-u.ac.jp/**", async (route) => {
       const request = route.request();
       if (request.isNavigationRequest()) return route.fulfill({ body: "Synthetic navigation" });
       expect(request.url()).toBe(BOARD_URL);
       lookupRequests++;
+      await waiting;
       const table = `<table><tr><th>表題</th><th>重要度</th><th>ジャンル</th><th>所属</th><th>氏名</th><th>掲示期間</th></tr>
         <tr><td><a href="${destination}">Synthetic notice</a></td><td></td><td>授業</td><td></td><td></td><td></td></tr></table>`;
       await route.fulfill({
-        status: resolution === "failed" ? 503 : 200,
+        status: resolution === "failed" ? 503 : resolution === "still-expired" || (expired && lookupRequests === 1) ? 401 : 200,
         headers: {
           "access-control-allow-origin": new URL(page.url()).origin,
           "access-control-allow-credentials": "true",
           "content-type": "text/html; charset=utf-8",
         },
-        body: resolution === "found" ? table : "<p>掲示はありません</p>",
+        body: found ? table : "<p>掲示はありません</p>",
       });
     });
     await seed(page, value);
@@ -363,31 +614,32 @@ for (const resolution of ["found", "missing", "failed"] as const) {
       mock.sendMessage = async (message: { type: string }) => {
         if (message.type !== "auth-ensure-koan") return original(message);
         (window as any).fixtureMessages.push(message.type);
-        return new Promise((resolve) => {
-          (window as any).releaseNoticeLogin = () => resolve({ ok: true, tabId: 1 });
-        });
+        return { ok: true, tabId: 1 };
       };
     });
-    await nav(page, "掲示").click();
+    await page.getByRole("button", { name: /連絡一覧/ }).click();
     const row = page.getByRole("button", { name: /線形代数学：次回授業の教室変更について/ });
     await expect(row).toHaveAccessibleName(/KOANで掲示を検索/);
     expect(lookupRequests).toBe(0);
     const opened = context.waitForEvent("page");
     await row.press("Enter");
     const tab = await opened;
-    await expect(tab.getByText("掲示のリンクを確認しています…")).toBeVisible();
+    const status = tab.getByRole("status");
+    await expect(status).toHaveCSS("display", "grid");
+    await expect(status.getByText("掲示のリンクを確認しています…")).toBeVisible();
+    await expect(status).toContainText("KOANの掲示一覧を開きます");
     await expect(row).toHaveAttribute("aria-disabled", "true");
     await expect(row).toContainText("未読");
     await row.dispatchEvent("click");
-    await page.evaluate(() => (window as any).releaseNoticeLogin());
-    await expect(tab).toHaveURL(resolution === "found" ? destination : BOARD_URL);
+    releaseLookup();
+    await expect(tab).toHaveURL(found ? destination : BOARD_URL);
     expect(await tab.evaluate(() => window.opener)).toBe(null);
     await expect(row).not.toHaveAttribute("aria-disabled", "true");
-    if (resolution === "found") await expect(row).not.toContainText("未読");
+    if (found) await expect(row).not.toContainText("未読");
     else await expect(row).toContainText("未読");
     if (resolution === "failed") await expect(page.getByRole("alert")).toContainText("掲示一覧を開きました");
-    expect(lookupRequests).toBe(1);
-    expect(await page.evaluate(() => (window as any).fixtureMessages.filter((type: string) => type === "auth-ensure-koan"))).toHaveLength(1);
+    expect(lookupRequests).toBe(expired ? 2 : 1);
+    expect(await page.evaluate(() => (window as any).fixtureMessages.filter((type: string) => type === "auth-ensure-koan"))).toHaveLength(expired ? 1 : 0);
     await tab.close();
   });
 }
@@ -399,26 +651,23 @@ test("both search tabs normalize width and retain independent filters when switc
   await nav(page, "課題").click();
   const taskSearch = page.getByRole("textbox", { name: /課題名・科目名/ });
   await taskSearch.fill("第２回　ﾃﾞｰﾀｻｲｴﾝｽ");
-  await page.getByRole("combobox", { name: "並べ替え" }).selectOption("latest");
   await page.getByRole("button", { name: /^期限前/ }).click();
   await expect(page.getByRole("link", { name: /第2回レポート/ })).toBeVisible();
   await nav(page, "掲示").click();
   const noticeSearch = page.getByRole("textbox", { name: "掲示を検索" });
   await noticeSearch.fill("テスト　abc");
-  await page.locator(".notice-filter summary").click();
-  await page.getByRole("combobox", { name: "状態" }).selectOption("important");
+  await page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^重要/ }).click();
   await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
   await nav(page, "課題").click();
   await expect(taskSearch).toHaveValue("第２回　ﾃﾞｰﾀｻｲｴﾝｽ");
-  await expect(page.getByRole("combobox", { name: "並べ替え" })).toHaveValue("latest");
   await expect(page.getByRole("button", { name: /^期限前/ })).toHaveAttribute("aria-pressed", "true");
   await nav(page, "掲示").click();
   await expect(noticeSearch).toHaveValue("テスト　abc");
-  await expect(page.locator(".notice-filter summary")).toContainText("1件適用中");
+  await expect(page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^重要/, pressed: true })).toBeVisible();
   await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
 });
 
-test("partial cache notices and assignments show no-match results and reset together", async ({ page }) => {
+test("partial cache notices and assignments recover from no matches by clearing search", async ({ page }) => {
   const value = fixture();
   value.data.koan.snapshotComplete = false;
   value.data.cle.warnings = ["課題: 合成の一部取得"];
@@ -428,14 +677,16 @@ test("partial cache notices and assignments show no-match results and reset toge
   const tasks = page.getByRole("region", { name: "全科目の課題" });
   await expect(tasks.getByText("課題を確認できていません")).toBeVisible();
   await expect(tasks.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
-  await tasks.locator(".empty-state").getByRole("button", { name: "条件をリセット" }).click();
+  await expect(page.getByRole("button", { name: /リセット/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "検索語を消去" }).click();
   await expect(tasks.getByRole("link", { name: /第2回レポート/ })).toBeVisible();
   await nav(page, "掲示").click();
   await page.getByRole("textbox", { name: "掲示を検索" }).fill("該当しない掲示");
   const notices = page.getByRole("region", { name: "掲示一覧" });
   await expect(notices.getByRole("status")).toHaveText("掲示を一部取得できませんでした");
   await expect(notices.getByRole("heading", { name: "条件に一致する掲示はありません" })).toBeVisible();
-  await notices.getByRole("button", { name: "条件をリセット" }).click();
+  await expect(page.getByRole("button", { name: /リセット/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "検索語を消去" }).click();
   await expect(notices.locator(".desktop-notice-row").first()).toBeVisible();
 });
 
@@ -545,8 +796,7 @@ test("a narrow desktop keeps search, notice filters and GPA empty state reachabl
   await expect(search).toHaveValue("");
   await expect(page.getByRole("button", { name: /^期限前/ })).toBeInViewport();
   await nav(page, "掲示").click();
-  await page.locator(".notice-filter summary").press("Enter");
-  await expect(page.getByRole("combobox", { name: "ジャンル" })).toBeInViewport();
+  await expect(page.getByRole("button", { name: /^全ジャンル/ })).toBeInViewport();
   if (testInfo.project.name === "chromium") {
     await page.screenshot({ animations: "disabled", path: testInfo.outputPath("17-narrow.png") });
   }
@@ -637,31 +887,70 @@ for (const [time, period, expected] of [
   });
 }
 
-test("task panes follow search, switch exclusively and open the matching course", async ({ page }, testInfo) => {
+test("task and grade list headings use the desktop type scale", async ({ page }) => {
+  await seed(page);
+  await nav(page, "課題").click();
+  await expect(page.locator("#task-course-title")).toHaveCSS("line-height", "24px");
+  await expect(page.locator(".task-section h3").first()).toHaveCSS("line-height", "16px");
+  await nav(page, "成績").click();
+  await expect(page.locator("#grade-group-title")).toHaveCSS("line-height", "24px");
+});
+
+test("task panes combine course and status, follow search and open the matching course", async ({ page }, testInfo) => {
   await seed(page);
   await nav(page, "課題").click();
   const sidebar = page.locator(".task-sidebar");
   const course = sidebar.getByRole("button", { name: /データサイエンス入門/ });
-  const headers = page.locator('th[scope="rowgroup"]');
+  const all = sidebar.getByRole("button", { name: /^すべての授業/ });
+  const tabs = page.getByRole("group", { name: "状況" });
+  const headers = page.locator(".task-section h3");
+  const list = page.locator(".task-list-scroll");
+  const reset = page.locator(".task-detail .pane-heading").getByRole("button", { name: "条件をリセット" });
   await expect(headers).toHaveText(["期限前 12", "期限切れ 2", "期限なし 2"]);
-  await page.locator(".task-table-scroll").evaluate(el => el.scrollTop = 300);
+  await expect(tabs.locator("button[aria-controls=task-detail] b")).toHaveText(["16", "12", "2", "2", "2"]);
+  await expect(list.locator(".row-subject small")).toHaveCount(16);
+  await expect(reset).toHaveCount(0);
+  await list.evaluate(el => el.scrollTop = 100);
+  await expect(list).toHaveJSProperty("scrollTop", 100);
   await course.click();
-  await expect(page.locator(".task-table-scroll")).toHaveJSProperty("scrollTop", 0);
-  await expect(sidebar.locator('[aria-pressed="true"]')).toHaveCount(1);
-  await expect(page.getByRole("columnheader", { name: "科目" })).toHaveCount(0);
-  await expect(headers.last()).toHaveText("提出済み・採点済み 1");
-  const graded = page.getByRole("row", { name: /第1回レポート：身近なデータを探す/ });
+  await expect(list).toHaveJSProperty("scrollTop", 0);
+  await expect(reset).toHaveCount(0);
+  await expect(course).toHaveAttribute("aria-pressed", "true");
+  await expect(all.locator("b")).toHaveText("16");
+  await expect(list.locator(".row-subject small")).toHaveCount(0);
+  await expect(headers).toHaveText(["期限前 5", "期限切れ 2"]);
+  await expect(tabs.locator("b")).toHaveText(["7", "5", "2", "0", "1"]);
+  await expect(page.locator(".task-detail .pane-heading")).toContainText("未提出 7件・提出済み 1件");
+  const done = tabs.getByRole("button", { name: /^提出済み/ });
+  await done.click();
+  await expect(headers).toHaveCount(0);
+  await expect(list.getByRole("link")).toHaveCount(1);
+  const graded = page.getByRole("link", { name: /第1回レポート：身近なデータを探す/ });
+  await expect(graded.locator('[data-status="採点済み"]')).toContainText("9/10");
   await expect(graded.locator(".task-due")).toHaveText("10/2 23:59");
   await expect(graded.locator(".task-due")).not.toHaveClass(/task-due-attention/);
   await expect(graded.locator(".task-due")).not.toContainText("期限超過");
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("course.png") });
-  await page.getByLabel("並べ替え", { exact: true }).selectOption("latest");
-  await expect(headers).toHaveCount(0);
+  await all.click();
+  await expect(done).toHaveAttribute("aria-pressed", "true");
+  await expect(list.getByRole("link")).toHaveCount(2);
+  await expect(list.getByRole("link").first()).toContainText("提出済み研究計画");
+  await course.click();
   await page.getByRole("textbox", { name: /課題名・科目名/ }).fill("可視化の演習ノート");
-  await expect(course).toContainText("超過1");
-  await expect(sidebar.getByRole("button", { name: /^期限前/ })).toHaveText("期限前0");
-  await sidebar.getByRole("button", { name: /^期限前/ }).click();
+  await expect(course.locator("b")).toHaveText("0");
+  await expect(all.locator("b")).toHaveText("0");
+  await expect(tabs.locator("b")).toHaveText(["1", "0", "1", "0", "0"]);
+  await tabs.getByRole("button", { name: /^期限前/ }).click();
   await expect(page.getByRole("heading", { name: "条件に一致する課題はありません" })).toBeVisible();
+  await tabs.getByRole("button", { name: /^期限切れ/ }).click();
+  await expect(list.getByRole("link")).toContainText("可視化の演習ノート");
+  await all.click();
+  await tabs.getByRole("button", { name: /^すべて/ }).click();
+  await page.getByRole("button", { name: "検索語を消去" }).click();
+  await expect(reset).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: /課題名・科目名/ })).toBeFocused();
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(headers).toHaveCount(3);
   await course.click();
   await page.getByRole("button", { name: /授業詳細を開く/ }).click();
   await expect(nav(page, "授業")).toHaveAttribute("aria-current", "page");
@@ -678,20 +967,548 @@ test("home opens new undated tasks and narrow panes retain their own scroll", as
     window.dispatchEvent(new StorageEvent("storage", { key }));
     if (!localStorage.getItem(seen)) throw new Error("missing baseline");
   }, [CLE_CACHE_KEY, TASK_FIRST_SEEN_KEY]);
+  await nav(page, "課題").click();
+  await page.locator(".task-courses").getByRole("button", { name: /データサイエンス入門/ }).click();
+  await nav(page, "ホーム").click();
   await page.getByRole("button", { name: "期限なし 3件（新着1） ›" }).click();
+  await expect(page.getByRole("button", { name: /^すべての授業/, pressed: true })).toBeVisible();
   await expect(page.getByRole("button", { name: /^期限なし/, pressed: true })).toContainText("新着1");
-  await expect(page.locator(".task-title-link .fresh")).toHaveCount(1);
-  await expect(page.locator('th[scope="rowgroup"]')).toHaveCount(0);
-  await page.setViewportSize({ width: 520, height: 760 });
-  const status = page.locator("#task-status-title");
+  await expect(page.locator(".task-row .fresh")).toHaveCount(1);
+  await expect(page.locator(".task-row").first()).toContainText("新規の演習");
+  await expect(page.locator(".task-section h3")).toHaveCount(0);
+  await page.setViewportSize({ width: 520, height: 480 });
+  await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
+  const status = page.locator(".task-status-tabs");
+  const all = page.getByRole("button", { name: /^すべての授業/ });
   const top = (await status.boundingBox())!.y;
-  await page.locator(".task-courses").evaluate(el => el.scrollTop = 100);
-  await expect(page.locator(".task-courses")).toHaveJSProperty("scrollTop", 100);
+  const sidebarTop = (await all.boundingBox())!.y;
+  const courses = page.locator(".task-courses");
+  const list = page.locator(".task-list-scroll");
+  await courses.evaluate(el => el.scrollTop = 40);
+  await expect(courses).toHaveJSProperty("scrollTop", 40);
+  await expect(list).toHaveJSProperty("scrollTop", 0);
+  await list.evaluate(el => el.scrollTop = 100);
+  await expect(list).toHaveJSProperty("scrollTop", 100);
+  await expect(courses).toHaveJSProperty("scrollTop", 40);
   expect((await status.boundingBox())!.y).toBe(top);
-  await page.locator(".task-courses").evaluate(el => el.scrollTop = 0);
-  await expect(page.getByRole("columnheader", { name: "提出状況" })).toBeInViewport();
+  expect((await all.boundingBox())!.y).toBe(sidebarTop);
+  await page.getByRole("textbox", { name: /課題名・科目名/ }).fill("演習");
+  await expect(list).toHaveJSProperty("scrollTop", 0);
+  await expect(page.getByRole("button", { name: /リセット/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "検索語を消去" }).click();
+  await courses.evaluate(el => el.scrollTop = 0);
+  await page.setViewportSize({ width: 520, height: 760 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(520);
+  for (const pane of [courses, list, status]) {
+    expect(await pane.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-light.png") });
   await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-dark.png") });
+  await courses.getByRole("button", { name: /データサイエンス入門/ }).click();
+  const heading = page.locator(".task-detail .pane-heading");
+  await heading.getByRole("textbox").fill("可視化");
+  await expect(heading.getByRole("button", { name: /授業詳細を開く/ })).toBeVisible();
+  await expect(heading.getByRole("button", { name: "条件をリセット" })).toHaveCount(0);
+  expect(await heading.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(520);
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-course.png") });
+});
+
+test("home and weekly details share the toolbar and official title while lists stay compact", async ({ page }) => {
+  const value = fixture();
+  const title = "【社会】特殊講義（合成地域研究）【旧→合成演習】";
+  const { koan, cle } = value.data;
+  for (const item of koan.schedule) if (item.title === koan.courses[0].title) item.title = title;
+  koan.courses[0].title = title;
+  cle.courses[0].name = title;
+  for (const task of cle.tasks) if (task.courseId === "demo-cle-0") task.courseName = title;
+  await seed(page, value);
+  const heading = page.locator("#selected-course-title");
+  await page.getByLabel("日別時間割").getByText("合成地域研究", { exact: true }).click();
+  const detail = page.locator(".desktop-course-detail");
+  const back = detail.getByRole("button", { name: "授業詳細を閉じる", exact: true });
+  const toolbar = async () => {
+    await expect(heading).toHaveText(title);
+    await expect(detail).toHaveCSS("animation-name", "none");
+    await expect(back).toBeVisible();
+    return detail.evaluate(panel => {
+      const bounds = panel.getBoundingClientRect();
+      return Array.from(panel.querySelectorAll(".course-toolbar button, .course-toolbar a"), el => {
+        const rect = el.getBoundingClientRect();
+        const inset = el.matches("button") ? rect.left - bounds.left : bounds.right - rect.right;
+        return [el.textContent, Math.round(inset), Math.round(rect.top - bounds.top), Math.round(rect.width), Math.round(rect.height)];
+      });
+    });
+  };
+  const homeToolbar = await toolbar();
+  expect(homeToolbar).toHaveLength(3);
+  expect(homeToolbar[0]).toEqual(["", 16, 12, 36, 36]);
+  await back.click();
+  await nav(page, "授業").click();
+  const cell = page.getByRole("table", { name: "授業時間割" }).getByRole("button", { name: /^合成地域研究、/ });
+  await expect(cell.locator("strong")).toHaveText("合成地域研究");
+  await cell.click();
+  expect(await toolbar()).toEqual(homeToolbar);
+  await nav(page, "課題").click();
+  await expect(page.getByText("合成地域研究", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(title)).toHaveCount(0);
+});
+
+test("browser history restores home, undated tasks, filters, search and independent scroll", async ({ page }) => {
+  await seed(page);
+  const undated = page.locator(".undated-link");
+  await undated.click();
+  const active = page.getByRole("button", { name: /^期限なし/, pressed: true });
+  await expect(active).toBeVisible();
+  await page.goBack();
+  await expect(undated).toBeVisible();
+  await page.goForward();
+  await expect(active).toBeVisible();
+  await page.getByRole("button", { name: /^すべて（未提出）/ }).click();
+  const list = page.locator(".task-list-scroll");
+  await expect(list).toHaveCSS("overscroll-behavior-x", "auto");
+  await list.evaluate(el => el.scrollTop = 100);
+  await expect(list).toHaveJSProperty("scrollTop", 100);
+  const course = page.locator(".task-sidebar").getByRole("button", { name: /データサイエンス入門/ });
+  await course.click();
+  const search = page.getByRole("textbox", { name: /課題名・科目名/ });
+  await search.fill("可視化");
+  await search.fill("可視化の演習");
+  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain("可視化");
+  await page.goBack();
+  await expect(search).toHaveValue("");
+  await expect(list).toHaveJSProperty("scrollTop", 100);
+  await page.goForward();
+  await expect(course).toHaveAttribute("aria-pressed", "true");
+  await expect(search).toHaveValue("可視化の演習");
+  await page.getByRole("button", { name: /授業詳細を開く/ }).click();
+  await expect(page.locator(".desktop-course-detail")).toBeVisible();
+  await page.goBack();
+  await expect(search).toHaveValue("可視化の演習");
+  await page.goForward();
+  await page.getByRole("tab", { name: /^連絡/ }).click();
+  await page.getByRole("button", { name: "授業詳細を閉じる" }).click();
+  await expect(search).toHaveValue("可視化の演習");
+  await expect(course).toHaveAttribute("aria-pressed", "true");
+});
+
+test("browser history visits course tabs individually and Close exits the entire detail", async ({ page }) => {
+  await seed(page);
+  await nav(page, "授業").click();
+  const course = page.getByRole("button", { name: "データサイエンス入門、月曜2限、教室A201", exact: true });
+  await course.click();
+  const tab = page.getByRole("tab", { name: /^連絡/ });
+  await tab.click();
+  await tab.focus();
+  await tab.press("Enter");
+  const tasks = page.getByRole("tab", { name: /^課題/ });
+  await page.goBack();
+  await expect(tasks).toHaveAttribute("aria-selected", "true");
+  await expect(tasks).toBeFocused();
+  await page.goBack();
+  await expect(course).toHaveAttribute("aria-pressed", "false");
+  await page.goForward();
+  await expect(tasks).toHaveAttribute("aria-selected", "true");
+  await page.goForward();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("button", { name: "授業詳細を閉じる" }).click();
+  await expect(course).toHaveAttribute("aria-pressed", "false");
+  await page.goBack();
+  await expect(nav(page, "ホーム")).toHaveAttribute("aria-current", "page");
+});
+
+test("browser history returns to the same home position and branches after going back", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 480 });
+  await seed(page);
+  const home = page.locator(".home-content");
+  const undated = page.locator(".undated-link");
+  await undated.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const position = await home.evaluate(el => el.scrollTop);
+  expect(position).toBeGreaterThan(0);
+  await undated.click();
+  await expect(page.locator(".task-list-scroll")).toBeVisible();
+  await page.goBack();
+  await expect(home).toHaveJSProperty("scrollTop", position);
+  await nav(page, "掲示").click();
+  const search = page.getByRole("textbox", { name: "掲示を検索" });
+  await search.fill("教室");
+  const important = page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^重要/ });
+  await important.click();
+  await page.goBack();
+  await expect(important).toHaveAttribute("aria-pressed", "false");
+  await expect(search).toHaveValue("教室");
+  await page.goBack();
+  await expect(home).toHaveJSProperty("scrollTop", position);
+  await page.goForward();
+  await expect(search).toHaveValue("教室");
+});
+
+test("a generic notice title appears under the course named in its own column", async ({ page }) => {
+  const value = fixture();
+  Object.assign(value.data.koan.notices[0], {
+    genre: "授業", title: "休講のお知らせ", course: "データサイエンス入門", slot: "月2",
+  });
+  await seed(page, value);
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
+  await page.getByRole("tab", { name: /^連絡/ }).click();
+  const course = page.getByRole("tabpanel", { name: /^連絡/ });
+  await expect(course.getByRole("button", { name: /休講のお知らせ/ })).toBeVisible();
+});
+
+test("unmatched course notices stay visible in course communications", async ({ page }) => {
+  const value = fixture();
+  Object.assign(value.data.koan.notices[0], { genre: "授業", title: "休講のお知らせ", course: "合成未登録演習" });
+  await seed(page, value);
+  await page.getByRole("button", { name: /連絡一覧/ }).click();
+  const filters = page.getByRole("group", { name: "連絡の種類" });
+  await filters.getByRole("button", { name: /^授業連絡/ }).click();
+  const list = page.getByRole("region", { name: "連絡一覧", exact: true });
+  const row = list.getByRole("button", { name: /休講のお知らせ/ });
+  await expect(row).toContainText("その他の授業連絡 · 合成未登録演習");
+  await filters.getByRole("button", { name: /^個別連絡/ }).click();
+  await expect(row).toHaveCount(0);
+});
+
+test("browser history restores daily schedules and communication filters without duplicate steps", async ({ page }) => {
+  await seed(page);
+  const monday = page.getByRole("button", { name: "10月5日月曜日" });
+  const tuesday = page.getByRole("button", { name: "10月6日火曜日" });
+  await tuesday.click();
+  await tuesday.click();
+  await page.goBack();
+  await expect(monday).toHaveAttribute("aria-pressed", "true");
+  await page.goForward();
+  await expect(tuesday).toHaveAttribute("aria-pressed", "true");
+  const open = page.getByRole("button", { name: /連絡一覧/ });
+  await open.click();
+  const filters = page.getByRole("group", { name: "連絡の種類" });
+  const personal = filters.getByRole("button", { name: /^個別連絡/ });
+  const course = filters.getByRole("button", { name: /^授業連絡/ });
+  await personal.click();
+  await course.click();
+  await course.click();
+  await page.goBack();
+  await expect(personal).toHaveAttribute("aria-pressed", "true");
+  await page.goBack();
+  await expect(filters.getByRole("button", { name: /^すべて/ })).toHaveAttribute("aria-pressed", "true");
+  await page.goForward();
+  await expect(personal).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(open).toBeFocused();
+  await expect(tuesday).toHaveAttribute("aria-pressed", "true");
+  await page.goBack();
+  await expect(monday).toHaveAttribute("aria-pressed", "true");
+});
+
+test("home previews upcoming dates and shares additional rows on tall screens", async ({ page }) => {
+  const value = fixture();
+  const lesson = { title: "合成演習", period: "3限", room: "演習室" };
+  value.data.koan.schedule = ["05", "07", "12", "13"].map(day => ({ ...lesson, date: `2026-10-${day}` }));
+  value.data.koan.changes = [{ date: "2026-10-07", type: "休講", course: lesson.title, period: "3限" }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seed(page, value);
+  const panel = page.getByLabel("日別時間割");
+  const days = panel.locator(".daily-heading time");
+  await expect(days).toHaveText(["10/5 月曜日", "10/7 水曜日", "10/12 月曜日"]);
+  await expect(page.locator("main.dashboard-layout")).toHaveCSS("width", "1440px");
+  await expect(panel).not.toContainText("コマ");
+  await expect(panel.locator(".daily-hours").first()).toHaveText("13:30 – 15:00");
+  await expect(panel.locator(".following-day").first()).toContainText("休講");
+  await expect(panel.getByRole("button", { name: /10月7日/ })).toHaveAttribute("data-class", "false");
+  await panel.getByRole("button", { name: /10月6日/ }).click();
+  await expect(panel).toContainText("選択した日の授業はありません");
+  await expect(days).toHaveText(["10/6 火曜日", "10/7 水曜日", "10/12 月曜日", "10/13 火曜日"]);
+  const tasks = page.locator(".next-actions .compact-task-row");
+  const contacts = page.locator(".home-content .communication-item");
+  await expect(tasks).toHaveCount(5);
+  await expect(contacts).toHaveCount(4);
+  expect(await tasks.first().evaluate(row => row.querySelector(".task-due")!.getBoundingClientRect().left <
+    row.querySelector(".row-subject")!.getBoundingClientRect().left)).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 650 });
+  await expect(tasks).toHaveCount(3);
+  await expect(contacts).toHaveCount(3);
+});
+
+test("task search recovers matches, counts follow status and only the home shortcut resets filters", async ({ page }) => {
+  await seed(page);
+  await nav(page, "課題").click();
+  const search = page.getByRole("textbox", { name: /課題名・科目名/ });
+  await search.fill("提出済み研究計画");
+  const sidebar = page.locator(".task-sidebar");
+  const all = sidebar.getByRole("button", { name: /^すべての授業/ });
+  const stats = sidebar.getByRole("button", { name: /^統計学/ });
+  await expect(all.locator("b")).toHaveText("0");
+  await page.locator(".task-list-scroll").getByRole("button", { name: /提出済み・採点済み.*1件/ }).click();
+  await expect(all.locator("b")).toHaveText("1");
+  await expect(stats.locator("b")).toHaveText("1");
+  await expect(page.locator(".task-row")).toHaveCount(1);
+  await stats.click();
+  await nav(page, "ホーム").click();
+  await nav(page, "課題").click();
+  await expect(search).toHaveValue("提出済み研究計画");
+  await expect(stats).toHaveAttribute("aria-pressed", "true");
+  await nav(page, "ホーム").click();
+  await page.getByRole("button", { name: /課題一覧/ }).click();
+  await expect(search).toHaveValue("");
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".task-row")).toHaveCount(16);
+  await page.goBack();
+  await expect(nav(page, "ホーム")).toHaveAttribute("aria-current", "page");
+  await page.goBack();
+  await expect(search).toHaveValue("提出済み研究計画");
+  await expect(stats).toHaveAttribute("aria-pressed", "true");
+});
+
+test("notice empty state removes genre and scope together but retains the query and history", async ({ page }) => {
+  await seed(page);
+  await nav(page, "掲示").click();
+  await page.getByRole("button", { name: /^教務 / }).click();
+  await page.getByRole("group", { name: "状態" }).getByRole("button", { name: /^重要 / }).click();
+  const search = page.getByRole("textbox", { name: "掲示を検索" });
+  await search.fill("図書館");
+  const reset = page.getByRole("button", { name: /絞り込みを解除/ });
+  await reset.click();
+  await expect(search).toHaveValue("図書館");
+  await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
+  await expect(page.locator(".desktop-notice-row")).toContainText("図書館");
+  await page.goBack();
+  await expect(reset).toBeVisible();
+  await expect(search).toHaveValue("図書館");
+  await search.fill("非該当");
+  await expect(reset).toHaveCount(0);
+});
+
+test("material failures stay visible and retries preserve paths without restarting successful files", async ({ page }) => {
+  const value = fixture();
+  const list = value.caches[CLE_MATERIALS_CACHE_KEY]["demo-intensive"];
+  list.materials = Array.from({ length: 20 }, (_, i) => ({
+    ...list.materials[0], id: String(i), attachmentId: String(i), title: `資料${i}`,
+    downloadUrl: `https://www.cle.osaka-u.ac.jp/__fixture__/${i}.pdf`,
+  }));
+  await seed(page, value);
+  await page.evaluate(() => {
+    const original = window.chrome.runtime.sendMessage;
+    const batches: string[][] = (window as any).batches = [];
+    let single = 0;
+    window.chrome.runtime.sendMessage = (async (message: { type: string; files: { fileName: string }[] }) => {
+      if (message.type === "cle-download") {
+        single++;
+        if (single === 3) throw new Error("合成テストの応答なし");
+        return single === 1 ? { ok: false, error: "合成テストの保存失敗" } : { ok: true, downloadId: 3 };
+      }
+      if (message.type !== "cle-download-batch") return original(message);
+      batches.push(message.files.map(file => file.fileName));
+      if (batches.length === 3) throw new Error("合成テストの応答なし");
+      const failed = batches.length === 1 ? [{ fileName: message.files[19].fileName, error: "保存失敗" }] : [];
+      return { ok: true, started: message.files.length - failed.length, failed };
+    }) as typeof original;
+  });
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: new RegExp(intensive) }).click();
+  const row = page.locator(".material-row").last();
+  await row.getByRole("button").click();
+  await expect(row.getByRole("alert")).toBeInViewport({ ratio: 1 });
+  await row.getByRole("button", { name: /再試行/ }).click();
+  await expect(row.getByRole("alert")).toHaveCount(0);
+  await expect(row.getByRole("status")).toHaveText("ダウンロード開始");
+  const batch = page.getByRole("button", { name: /20件の資料をすべて/ });
+  await batch.click();
+  const retry = page.getByRole("button", { name: "失敗分だけ再試行" });
+  await expect(retry).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".materials-result")).toContainText("失敗 1件");
+  await row.getByRole("button").focus();
+  for (let i = 0; i < 5; i++) {
+    await page.keyboard.press("Shift+Tab");
+    await expect.poll(() => page.evaluate(() => {
+      const button = document.activeElement!;
+      const box = button.getBoundingClientRect();
+      return button.closest(".material-row") !== null &&
+        document.elementFromPoint(box.x + box.width / 2, box.y + 2) === button;
+    })).toBe(true);
+  }
+  await retry.click();
+  await expect(page.locator(".materials-result")).toContainText("ダウンロード開始 20件");
+  await expect(row.locator(".materials-error")).toHaveCount(0);
+  const batches = await page.evaluate(() => (window as any).batches);
+  expect(batches[1]).toEqual([`${intensive}/guide (20).pdf`]);
+  await batch.click();
+  await expect(page.locator(".materials-result")).toContainText("ダウンロード履歴");
+  await expect(retry).toHaveCount(0);
+  await row.getByRole("button").click();
+  await expect(row.getByRole("alert")).toContainText("ダウンロード履歴");
+  await expect(row.getByRole("status")).toHaveCount(0);
+  await expect(row.getByRole("button")).toHaveText("保存");
+});
+
+test("material batches respect the worker limit and retry only the failure across chunks", async ({ page }) => {
+  const value = fixture();
+  const list = value.caches[CLE_MATERIALS_CACHE_KEY]["demo-intensive"];
+  list.materials = Array.from({ length: 501 }, (_, i) => ({
+    ...list.materials[0], id: String(i), attachmentId: String(i), fileName: `guide-${i}.pdf`,
+    downloadUrl: `https://www.cle.osaka-u.ac.jp/__fixture__/${i}.pdf`,
+  }));
+  await seed(page, value);
+  await page.evaluate(() => {
+    const original = window.chrome.runtime.sendMessage;
+    const requests: string[][] = (window as any).requests = [];
+    window.chrome.runtime.sendMessage = (async (message: { type: string; files: { fileName: string }[] }) => {
+      if (message.type !== "cle-download-batch") return original(message);
+      requests.push(message.files.map(file => file.fileName));
+      const failed = requests.length === 1 ? [{ fileName: message.files[0].fileName, error: "保存失敗" }] : [];
+      return { ok: true, started: message.files.length - failed.length, failed };
+    }) as typeof original;
+  });
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: new RegExp(intensive) }).click();
+  await page.getByRole("button", { name: /501件の資料をすべて/ }).click();
+  await expect(page.locator(".materials-result")).toContainText("ダウンロード開始 500件");
+  await page.getByRole("button", { name: "失敗分だけ再試行" }).click();
+  await expect(page.locator(".materials-result")).toContainText("ダウンロード開始 501件");
+  const requests: string[][] = await page.evaluate(() => (window as any).requests);
+  expect(requests.map(files => files.length)).toEqual([500, 1, 1]);
+  expect(new Set(requests.slice(0, 2).flat()).size).toBe(501);
+  expect(requests[2]).toEqual([requests[0][0]]);
+});
+
+test("empty lists stay centered below their controls", async ({ page }) => {
+  const { data, caches } = fixture();
+  Object.assign(data.cle, { tasks: [], announcements: [], messages: [], announcementsUpdatedAt: demoNow });
+  Object.assign(data.koan, { notices: [], surveys: [], schedule: [], changes: [] });
+  Object.assign(data.grades, { termGpas: [], history: [], groups: [], courses: [] });
+  caches[CLE_MATERIALS_CACHE_KEY]["demo-cle-0"].materials = [];
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await seed(page, { data, caches });
+
+  async function centered(selector: string, controls?: string) {
+    const pane = page.locator(selector);
+    const state = pane.locator(".empty-state");
+    await expect(state).toBeVisible();
+    await expect.poll(() => pane.evaluate((element, controls) => {
+      const bounds = element.getBoundingClientRect();
+      const top = controls ? element.querySelector(controls)!.getBoundingClientRect().bottom : bounds.top;
+      const icon = element.querySelector(".empty-state-icon")!.getBoundingClientRect();
+      const copy = element.querySelector(".empty-state-content")!.getBoundingClientRect();
+      const contentCenter = (icon.top + copy.bottom) / 2;
+      return Math.abs(contentCenter - (top + bounds.bottom) / 2);
+    }, controls), { message: selector }).toBeLessThan(2);
+  }
+
+  await centered(".home-schedule", ".daily-heading");
+  await centered(".next-actions", ".pane-heading");
+  await centered('[aria-labelledby="home-communications-title"]', ".pane-heading");
+  await page.getByRole("button", { name: /連絡一覧/ }).click();
+  await centered(".home-content", ".contact-filters");
+  await expect(page.locator('.contact-filters button[data-empty="true"]')).toHaveCount(3);
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: "データサイエンス入門" }).click();
+  const emptyLayout = () => page.locator(".course-scroll-panel:visible .empty-state").evaluate(state => {
+    const icon = state.querySelector(".empty-state-icon")!.getBoundingClientRect();
+    const copy = state.querySelector(".empty-state-content")!.getBoundingClientRect();
+    return [icon.x, icon.y, icon.width, icon.height, copy.y];
+  });
+  await centered("#course-panel-tasks");
+  const taskLayout = await emptyLayout();
+  await page.getByRole("tab", { name: /^連絡/ }).click();
+  await centered("#course-panel-communications");
+  expect(await emptyLayout()).toEqual(taskLayout);
+  await page.getByRole("tab", { name: /^資料/ }).click();
+  await centered("#course-panel-materials");
+  expect(await emptyLayout()).toEqual(taskLayout);
+  await expect(page.getByRole("button", { name: "再取得" })).toBeVisible();
+  await nav(page, "課題").click();
+  await page.getByRole("button", { name: /^期限前/ }).click();
+  await centered(".task-list-scroll");
+  await nav(page, "掲示").click();
+  await centered(".notice-list-section");
+  await nav(page, "成績").click();
+  await centered(".grade-group-list", "h2");
+  await page.locator("#grades-tab-gpa").click();
+  await centered(".desktop-grades", ".pane-tabs");
+  await page.locator("#grades-tab-history").click();
+  await centered(".desktop-grades", ".pane-tabs");
+});
+
+test("course history expands and collapses like settings details", async ({ page }) => {
+  const value = fixture();
+  value.data.koan.changes.push({ date: "2026-09-28", type: "休講", course: "データサイエンス入門", period: "2" });
+  await seed(page, value);
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
+  for (const selector of [".course-change-history", ".credential-details"]) {
+    if (selector === ".credential-details") await nav(page, "設定").click();
+    const details = page.locator(selector);
+    await details.locator("summary").press("Enter");
+    await expect(details).toHaveJSProperty("open", true);
+    await details.locator("summary").click();
+    await expect(details).toHaveJSProperty("open", false);
+  }
+});
+
+test("task reset clears both filters, keeping search and browser history", async ({ page }) => {
+  await seed(page);
+  await nav(page, "課題").click();
+  await page.locator(".task-courses").getByRole("button", { name: /^統計学/ }).click();
+  await page.getByRole("button", { name: /^期限前/ }).click();
+  const search = page.getByRole("textbox", { name: /課題名・科目名/ });
+  await search.fill("可視化");
+  await page.getByRole("button", { name: /絞り込みを解除/ }).click();
+  await expect(search).toHaveValue("可視化");
+  await expect(page.locator(".task-row").first()).toBeVisible();
+  await expect(page.locator(".task-list-scroll")).toBeFocused();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: /絞り込みを解除/ })).toBeVisible();
+  await expect(search).toHaveValue("可視化");
+});
+
+test("deadline boundary updates the open list at the exact second", async ({ page }) => {
+  const value = fixture();
+  const now = Date.parse(demoNow);
+  value.data.cle.tasks = [15, 60].map(seconds => ({
+    ...value.data.cle.tasks[0], id: String(seconds), title: `締切${seconds}秒`,
+    dueAt: new Date(now + seconds * 1000).toISOString(),
+    release: { checkedAt: demoNow, end: now + seconds * 1000 },
+  }));
+  await page.clock.install({ time: new Date(now - 10000) });
+  await page.clock.pauseAt(new Date(now));
+  await seed(page, value, "");
+  await nav(page, "課題").evaluate(button => button.click());
+  const rows = page.locator(".task-row");
+  await expect(rows).toHaveCount(2);
+  for (const seconds of [15, 60]) {
+    const row = rows.filter({ hasText: `締切${seconds}秒` });
+    await page.clock.runFor((seconds === 15 ? 15000 : 45000) - 1);
+    await expect(row).toHaveAttribute("data-group", "upcoming");
+    await page.clock.runFor(1);
+    await expect(row).toHaveAttribute("data-group", "overdue");
+    await expect(row).toContainText("期限超過");
+    await expect(row).toContainText("受付終了");
+  }
+});
+
+test("home preview puts open tasks ahead of closed releases without losing them", async ({ page }) => {
+  const value = fixture();
+  const now = Date.parse(demoNow);
+  value.data.cle.tasks = Array.from({ length: 7 }, (_, i) => ({
+    ...value.data.cle.tasks[0], id: String(i), title: i === 6 ? "今日の提出分" : `終了分${i}`,
+    dueAt: new Date(now + (i + 1) * 3600000).toISOString(),
+    release: i === 6 ? undefined : { checkedAt: demoNow, end: now - 1000 },
+  }));
+  await seed(page, value);
+  await expect(page.locator(".next-actions .compact-task-row").first()).toContainText("今日の提出分");
+  await nav(page, "課題").click();
+  await expect(page.locator(".task-row")).toHaveCount(7);
+  await expect(page.locator(".task-row").filter({ hasText: "受付終了" })).toHaveCount(6);
+});
+
+test("next class from Sunday moves forward across the week", async ({ page }) => {
+  await seed(page);
+  const panel = page.getByLabel("日別時間割");
+  await panel.getByRole("button", { name: /10月11日/ }).click();
+  await panel.getByRole("button", { name: /次の授業日へ/ }).click();
+  await expect(panel.getByRole("button", { name: /10月12日/ })).toHaveAttribute("aria-pressed", "true");
+  await panel.getByText("今日に戻る").click();
+  await expect(panel.getByRole("button", { name: /10月5日/ })).toHaveAttribute("aria-pressed", "true");
 });

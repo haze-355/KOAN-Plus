@@ -23,9 +23,27 @@ export class CleCrawlError extends Error {
   constructor(message: string, readonly results: Row[], readonly reason: "budget" | "error" | "unstable" | "storage" = "error") { super(message); }
 }
 
+export const CHECKPOINT_INTERVAL_MS = 1500;
+
+// Two independent 32-bit accumulators keep page fingerprints fixed-size.
+export function fingerprint(value: string) {
+  let a = 0x811c9dc5, b = 5381;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b, 33) ^ code;
+  }
+  return `h1:${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
+}
+
+function upgradeSignature(value: string) {
+  return value.startsWith("[") ? fingerprint(value) : value;
+}
+
 export async function crawlCleList(url: string, options: {
   fetch: (url: string) => Promise<unknown>;
   normalize: (url: string, current: string) => string;
+  normalizeNext?: (url: string, current: string) => string;
   save: (state: CleListCrawl) => boolean;
   previous?: CleListCrawl;
   ownerHash?: string | null;
@@ -37,10 +55,15 @@ export async function crawlCleList(url: string, options: {
   const start = options.normalize(url, url);
   const old = options.previous;
   const usable = old?.version === 1 && old.headUrl === start && Array.isArray(old.rows) &&
-    Array.isArray(old.visited) && Array.isArray(old.signatures) &&
+    Array.isArray(old.visited) && Array.isArray(old.signatures) && old.signatures.every(value => typeof value === "string") &&
+    typeof old.head === "string" && typeof old.boundary === "string" &&
     (!options.ownerHash || options.ownerHash === old.ownerHash) &&
     (!old.complete || !old.ownerHash || options.ownerHash === old.ownerHash);
-  let state: CleListCrawl = usable && !old.restart ? { ...old, rows: [...old.rows], visited: [...old.visited], signatures: [...old.signatures] } : {
+  let state: CleListCrawl = usable && !old.restart ? {
+    ...old, rows: [...old.rows], visited: [...old.visited],
+    head: upgradeSignature(old.head), boundary: upgradeSignature(old.boundary),
+    signatures: old.signatures.map(upgradeSignature),
+  } : {
     version: 1, nextUrl: start, headUrl: start, head: "", boundaryUrl: "", boundary: "",
     rows: [], visited: [], signatures: [], stable: true, complete: false,
     ...(options.ownerHash ? { ownerHash: options.ownerHash } : {}),
@@ -49,7 +72,9 @@ export async function crawlCleList(url: string, options: {
   const pages = new Map<string, { rows: Row[]; signature: string; next: string | null }>();
   let requests = 0;
   const persist = () => {
-    if (!options.save(state)) throw new CleCrawlError(`${options.label}の途中保存に失敗したため中断しました。`, state.rows, "storage");
+    // Another folder may flush this checkpoint while we are reading the next page.
+    const snapshot = { ...state, rows: [...state.rows], visited: [...state.visited], signatures: [...state.signatures] };
+    if (!options.save(snapshot)) throw new CleCrawlError(`${options.label}の途中保存に失敗したため中断しました。`, state.rows, "storage");
   };
   const read = async (target: string) => {
     target = options.normalize(target, start);
@@ -74,7 +99,7 @@ export async function crawlCleList(url: string, options: {
       if (pagination.nextPage !== null && typeof pagination.nextPage !== "string") {
         throw new CleCrawlError(`${options.label}の次ページを確認できませんでした。`, state.rows);
       }
-      next = pagination.nextPage ? options.normalize(String(pagination.nextPage), target) : null;
+      next = pagination.nextPage ? (options.normalizeNext ?? options.normalize)(String(pagination.nextPage), target) : null;
     } else {
       const parsed = new URL(target);
       const limit = Number(parsed.searchParams.get("limit") || 100);
@@ -87,7 +112,7 @@ export async function crawlCleList(url: string, options: {
         next = options.normalize(parsed.toString(), target);
       }
     }
-    const page = { rows, signature: JSON.stringify(rows), next };
+    const page = { rows, signature: fingerprint(JSON.stringify(rows)), next };
     pages.set(target, page);
     return page;
   };
@@ -104,14 +129,17 @@ export async function crawlCleList(url: string, options: {
     const identity = (row: Row) => row.id ? `${row.courseId || ""}:${row.id}` : row.courseId && row.contentId
       ? `${row.courseId}:${row.contentId}` : row.courseId ? String(row.courseId) : JSON.stringify(row);
     const known = new Set(state.rows.map(identity));
+    const visited = new Set(state.visited);
+    const signatures = new Set(state.signatures);
+    let lastSave = Date.now();
     while (state.nextUrl) {
       const current = options.normalize(state.nextUrl, start);
-      if (state.visited.includes(current)) {
+      if (visited.has(current)) {
         state = { ...state, stable: false, restart: true };
         throw new CleCrawlError(`${options.label}のページングが循環しました。`, state.rows, "unstable");
       }
       const page = await read(current);
-      if (page.rows.length && state.signatures.includes(page.signature)) {
+      if (page.rows.length && signatures.has(page.signature)) {
         state = { ...state, stable: false, restart: true };
         throw new CleCrawlError(`${options.label}が同じページを繰り返しました。`, state.rows, "unstable");
       }
@@ -120,13 +148,19 @@ export async function crawlCleList(url: string, options: {
         if (known.has(key)) state.stable = false;
         else { state.rows.push(row); known.add(key); }
       }
+      visited.add(current);
+      signatures.add(page.signature);
+      state.visited.push(current);
+      state.signatures.push(page.signature);
       state = { ...state, nextUrl: page.next, head: state.head || page.signature,
         boundary: page.signature, boundaryUrl: current,
-        visited: [...state.visited, current], signatures: [...state.signatures, page.signature],
         complete: !page.next && state.stable, restart: !page.next && !state.stable };
       state.state = state.complete ? "ready" : "partial";
       delete state.reason;
-      persist();
+      if (state.complete || Date.now() - lastSave >= CHECKPOINT_INTERVAL_MS) {
+        persist();
+        lastSave = Date.now();
+      }
     }
     if (!state.stable) throw new CleCrawlError(`${options.label}の並びが不安定なため、削除を保留します。`, state.rows, "unstable");
     return state.rows;
