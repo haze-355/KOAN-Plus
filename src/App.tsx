@@ -1665,6 +1665,24 @@ function getContactUrl(includeUserAgent = true) {
   return `${baseUrl}?${params.toString()}`;
 }
 
+const navigationIcons = {
+  dashboard: <path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z" />,
+  courses: <>
+    <rect x="3" y="5" width="18" height="16" rx="2" />
+    <path d="M7 3v4m10-4v4M3 10h18m-12 0v11m6-11v11M3 15.5h18" />
+  </>,
+  tasks: <>
+    <rect x="3" y="3" width="18" height="18" rx="4" />
+    <path d="m7 12 3.5 3.5L17 9" />
+  </>,
+  reference: <path d="M6 16H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h3l11-5v18L7 16H6Zm1-8v8l1 5h3l-1-3.5M21 10v4" />,
+  grades: <path d="M4 20V10h4v10m2 0V4h4v16m2 0v-7h4v7M2 20h20" />,
+  settings: <>
+    <path d="M3 7h3m6 0h9M3 17h9m6 0h3" />
+    <circle cx="9" cy="7" r="3" /><circle cx="15" cy="17" r="3" />
+  </>,
+} satisfies Record<AppView, ReactNode>;
+
 const Navigation = memo(function Navigation({
   onViewChange,
   view,
@@ -1679,6 +1697,10 @@ const Navigation = memo(function Navigation({
         {(Object.keys(appViews) as AppView[]).map((key) => (
           <button aria-current={view === key ? "page" : undefined}
             key={key} onClick={() => onViewChange(key)} type="button">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              {navigationIcons[key]}
+            </svg>
             {appViews[key]}
           </button>
         ))}

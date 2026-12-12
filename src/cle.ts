@@ -983,12 +983,19 @@ export function isMaterialCacheFresh(value: CleMaterialList | null | undefined) 
 }
 
 function contentHandlerId(item: JsonRecord) {
-  return asString(asRecord(item.contentHandler).id);
+  return asString(asRecord(item.contentHandler).id) || asString(item.contentHandler);
+}
+
+// Blackboard exposes these documents through body, without an attachment list.
+// The public API omits hasChildren on leaf items.
+function isBodyDocument(item: JsonRecord) {
+  return contentHandlerId(item) === "resource/x-bb-document";
 }
 
 function contentHasChildren(item: JsonRecord) {
   const handler = contentHandlerId(item);
-  return asBoolean(item.hasChildren) || /folder|lesson/i.test(handler) || (/document/i.test(handler) && !/block/i.test(handler));
+  return asBoolean(item.hasChildren) || /folder|lesson/i.test(handler) ||
+    (isDocumentContent(item) && !isBodyDocument(item));
 }
 
 function contentMayHaveFiles(item: JsonRecord) {
@@ -1743,15 +1750,30 @@ async function fetchContentAttachments(
 ): Promise<CleMaterial[]> {
   const contentId = asString(content.id);
   if (!contentId || !contentMayHaveFiles(content)) return [];
+  const attachments = isBodyDocument(content) ? [] : await fetchAttachmentList(courseId, content, location, scan);
+  if (!isDocumentContent(content)) return attachments;
+  const documentPath = [...location.folderPath, materialFolderName(content)].filter(Boolean);
+  return [
+    ...attachments,
+    ...(await fetchDocumentDetails(courseId, content, documentPath, scan)).map((file) => ({ ...file, folderIds: location.folderIds })),
+  ];
+}
+
+async function fetchAttachmentList(
+  courseId: string,
+  content: JsonRecord,
+  location: MaterialLocation,
+  scan: MaterialScan,
+): Promise<CleMaterial[]> {
+  const contentId = asString(content.id);
   const suffix = `${materialContentsPath(courseId, contentId)}/attachments`;
-  let attachments: CleMaterial[] = [];
   try {
     const { items, base } = await fetchMaterialEndpoint(courseId, async (prefix) => {
       const base = `${API_ORIGIN}${prefix}${suffix}`;
       const items = await fetchAllResults(`${base}?limit=${MATERIALS_PAGE_SIZE}`, scan.tabId, "添付資料");
       return { items, base };
     });
-    attachments = items.flatMap((attachment): CleMaterial[] => {
+    return items.flatMap((attachment): CleMaterial[] => {
       const attachmentId = asString(attachment.id);
       if (!attachmentId) return [];
       const fileName = bestFileName(attachment) || asString(attachment.fileName) || asString(attachment.name);
@@ -1772,13 +1794,8 @@ async function fetchContentAttachments(
     if (isMaterialAuthenticationError(error)) throw error;
     scan.failedContents.add(contentId);
     scan.warnings.push(`${materialFolderName(content) || contentId}: 添付資料を取得できませんでした`);
+    return [];
   }
-  if (!isDocumentContent(content)) return attachments;
-  const documentPath = [...location.folderPath, materialFolderName(content)].filter(Boolean);
-  return [
-    ...attachments,
-    ...(await fetchDocumentDetails(courseId, content, documentPath, scan)).map((file) => ({ ...file, folderIds: location.folderIds })),
-  ];
 }
 
 async function fetchMaterialChildren(

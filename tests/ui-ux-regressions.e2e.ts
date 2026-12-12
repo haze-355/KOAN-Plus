@@ -710,7 +710,9 @@ test("unconfirmed course empty states retain their recovery guidance in both the
   await page.getByRole("tab", { name: "連絡 件数未確認", exact: true }).click();
   await expect(panel.getByText("連絡はまだ取得していません")).toBeVisible();
   await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
-  await expect(page.getByRole("tab", { name: "連絡 件数未確認", exact: true })).toHaveCSS("color", "rgb(241, 241, 247)");
+  const selected = page.getByRole("tab", { name: "連絡 件数未確認", exact: true, selected: true });
+  await expect(selected).toHaveCSS("color", "rgb(180, 175, 240)");
+  await expect(selected).toHaveCSS("border-bottom-color", "rgb(130, 123, 201)");
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("05-course-dark.png") });
 });
 

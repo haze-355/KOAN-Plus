@@ -95,6 +95,35 @@ async function seed(page: Page, value = fixture(), now = demoNow) {
 
 const nav = (page: Page, name: string) => page.getByRole("navigation", { name: "画面切替" }).getByRole("button", { name, exact: true });
 
+test("top navigation keeps all six destinations clear of sync controls", async ({ page }) => {
+  await seed(page);
+  const navigation = page.getByRole("navigation", { name: "画面切替" });
+  await expect(navigation.getByRole("button")).toHaveText(["ホーム", "授業", "課題", "掲示", "成績", "設定"]);
+  for (const width of [1280, 1121, 1051, 811, 720]) {
+    await page.setViewportSize({ width, height: 720 });
+    const last = await nav(page, "設定").boundingBox();
+    const sync = await page.locator(".sync-details summary").boundingBox();
+    expect(last!.x + last!.width).toBeLessThanOrEqual(width);
+    expect(last!.y >= sync!.y + sync!.height || last!.x + last!.width <= sync!.x).toBeTruthy();
+  }
+});
+
+async function expectFullWidthCourseTabs(page: Page) {
+  const tabs = page.getByRole("tablist", { name: "授業情報" });
+  const bounds = await tabs.evaluate(list => {
+    const { left, width } = list.getBoundingClientRect();
+    return Array.from(list.querySelectorAll('[role="tab"]'), tab => {
+      const rect = tab.getBoundingClientRect();
+      return { offset: rect.left - left, width: rect.width, third: width / 3 };
+    });
+  });
+  expect(bounds).toHaveLength(3);
+  bounds.forEach(({ offset, width, third }, index) => {
+    expect(offset).toBeCloseTo(index * third, 0);
+    expect(width).toBeCloseTo(third, 0);
+  });
+}
+
 for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900 }]) {
   test(`desktop redesign flows and reference screenshots at ${viewport.width}`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
@@ -120,6 +149,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await classRow.click();
     await expect(page.getByRole("heading", { name: "情報科学概論" })).toBeFocused();
     await expect(page.getByRole("tab", { name: "課題 1" })).toHaveAttribute("aria-selected", "true");
+    await expectFullWidthCourseTabs(page);
     await shot("02-home-course");
     await page.getByRole("button", { name: "閉じる", exact: true }).click();
     await expect(tuesday).toHaveAttribute("aria-pressed", "true");
@@ -165,6 +195,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await course.click();
     const courseTabs = page.getByRole("tablist", { name: "授業情報" });
     await expect(courseTabs.getByRole("tab", { name: /^課題/ })).toHaveAttribute("aria-selected", "true");
+    await expectFullWidthCourseTabs(page);
     await shot("06-weekly-course");
     await courseTabs.getByRole("tab", { name: /^課題/ }).press("ArrowRight");
     const read = page.getByRole("button", { name: /第2回の授業資料を公開しました/ });

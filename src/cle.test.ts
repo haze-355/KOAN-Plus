@@ -2410,17 +2410,36 @@ describe("CLE materials traversal", () => {
     expect(overlapped).toBe(true);
   });
 
+  it("reads a leaf document from the fallback folder listing without probing unsupported endpoints", async () => {
+    stubLocalStorage();
+    const folder = content("folder", "hidden-root", true);
+    const document = {
+      id: "leaf", parentId: folder.id, title: "Note", contentHandler: { id: "resource/x-bb-document" },
+      body: { rawText: "Text only" },
+    };
+    const sendMessage = mockCleRequests((url) => {
+      if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, document] : [folder]);
+      if (url.pathname.endsWith("/folder/children")) return cleList([document]);
+      return cleResponse({}, 400);
+    });
+    const result = await fetchCourseMaterials("leaf-document-course");
+    expect(sendMessage.mock.calls.map(([message]) => new URL(message.request.url).pathname.split("/").pop()))
+      .toEqual(["contents", "contents", "children"]);
+    expect(result.complete).toBe(true);
+    expect(result.materials).toEqual([]);
+  });
+
   it("reuses the private prefix after a public permission failure and reads document links from the parent", async () => {
     stubLocalStorage();
     const folder = content("folder", "hidden-root", true);
     const document = {
-      ...content("document", folder.id, false, "resource/x-bb-document"),
+      ...content("document", folder.id),
+      contentHandler: "resource/x-bb-document",
       body: { fileName: "embedded.pdf", downloadUrl: "/bbcswebdav/resource/example.pdf" },
     };
     const sendMessage = mockCleRequests((url) => {
       if (url.pathname.includes("/public/")) return cleResponse({}, 403);
       if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, document] : [folder]);
-      if (url.pathname.endsWith("/attachments")) return cleList([]);
       return cleResponse({}, 404);
     });
     const result = await fetchCourseMaterials("private-material-course");
@@ -2437,11 +2456,12 @@ describe("CLE materials traversal", () => {
     const document = content("document", folder.id, false, "resource/x-bb-document");
     const sendMessage = mockCleRequests((url) => {
       if (url.pathname.endsWith("/contents")) return cleList(url.searchParams.has("recursive") ? [folder, document] : [folder]);
-      if (url.pathname.endsWith("/attachments")) return cleList([]);
       if (url.pathname.endsWith("/document")) return cleResponse({ body: { fileName: "handout.pdf", href: "/bbcswebdav/handout.pdf" } });
       return cleResponse({}, 404);
     });
-    expect((await fetchCourseMaterials("one-document-read-course")).materials[0].fileName).toBe("handout.pdf");
+    const result = await fetchCourseMaterials("one-document-read-course");
+    expect(result.complete).toBe(true);
+    expect(result.materials[0].fileName).toBe("handout.pdf");
     expect(sendMessage.mock.calls.filter(([message]) => new URL(message.request.url).pathname.endsWith("/document"))).toHaveLength(1);
   });
 
