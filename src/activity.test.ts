@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  RECENT_ACTIVITY_WINDOW_MS,
-  activityDateLabel,
-  isRecentActivity,
-} from "./activity";
+import { activityDateLabel } from "./activity";
 
 const NOW = new Date("2026-07-27T15:15:00.000Z").getTime(); // 7/28 00:15 JST
 
@@ -25,20 +21,5 @@ describe("activityDateLabel", () => {
   it("formats old and future calendar dates on the Japanese side of midnight", () => {
     expect(activityDateLabel("2026-07-20T15:00:00.000Z", NOW)).toBe("7/21");
     expect(activityDateLabel("2026-07-28T15:00:00.000Z", NOW)).toBe("7/29");
-  });
-});
-
-describe("isRecentActivity", () => {
-  it("includes current and recent timestamps", () => {
-    expect(isRecentActivity(new Date(NOW).toISOString(), NOW)).toBe(true);
-    expect(isRecentActivity(new Date(NOW - RECENT_ACTIVITY_WINDOW_MS + 1).toISOString(), NOW))
-      .toBe(true);
-  });
-
-  it("excludes future, expired, and malformed timestamps", () => {
-    expect(isRecentActivity(new Date(NOW + 1).toISOString(), NOW)).toBe(false);
-    expect(isRecentActivity(new Date(NOW - RECENT_ACTIVITY_WINDOW_MS).toISOString(), NOW))
-      .toBe(false);
-    expect(isRecentActivity("not-a-date", NOW)).toBe(false);
   });
 });

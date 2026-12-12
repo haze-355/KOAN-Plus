@@ -67,6 +67,14 @@
     return idMatches && passwordMatches;
   };
 
+  const fillIdp = (user, pass, credentials, valid = () => true) => {
+    if (!valid() || !credentialsMatch(user, pass, credentials)) return false;
+    if (!user.value) setValue(user, credentials.id);
+    if (!valid() || !credentialsMatch(user, pass, credentials)) return false;
+    if (!pass.value) setValue(pass, credentials.password);
+    return valid() && credentialsMatch(user, pass, credentials) && !!user.value && !!pass.value;
+  };
+
   const submitIdpLogin = (loginSubmit) => {
     const form = loginSubmit.form || loginSubmit.closest("form");
     let submissionObserved = false;
@@ -226,9 +234,7 @@
       loginSubmit instanceof HTMLInputElement) {
     chrome.runtime.sendMessage({ type: "auth-credentials" }).then((response) => {
       if (!response?.ok || !response.credentials) return;
-      if (!credentialsMatch(idInput, passwordInput, response.credentials)) return;
-      if (!idInput.value) setValue(idInput, response.credentials.id);
-      if (!passwordInput.value) setValue(passwordInput, response.credentials.password);
+      if (!fillIdp(idInput, passwordInput, response.credentials)) return;
       if (response.autoSubmit) submitIdpLogin(loginSubmit);
     });
     return;

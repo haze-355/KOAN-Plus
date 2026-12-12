@@ -1,40 +1,8 @@
-import type { CleTask } from "./cle";
-import type { KoanSurvey, Notice } from "./koan";
+import type { Notice } from "./koan";
 
 const ATTENTION_KEYWORDS = /重要|要確認|締切|期限|停止|休講|変更|試験/;
 const FULL_DATE = /(\d{4})[\/年.-](\d{1,2})[\/月.-](\d{1,2})/;
 const SHORT_DATE = /(\d{1,2})[\/月.-](\d{1,2})/;
-
-export type DeadlineAction =
-  | { kind: "task"; task: CleTask; dueAt: string | null }
-  | { kind: "survey"; survey: KoanSurvey; dueAt: string };
-
-/** One ordering across both sources; a source must never outrank a deadline. */
-export function groupDeadlineActions(tasks: CleTask[], surveys: KoanSurvey[], now: number) {
-  const tomorrow = new Date(now);
-  tomorrow.setHours(24, 0, 0, 0);
-  const nextWeek = new Date(tomorrow);
-  const weekday = new Date(now).getDay();
-  nextWeek.setDate(nextWeek.getDate() + (7 - weekday) % 7);
-  const tomorrowAt = tomorrow.getTime();
-  const nextWeekAt = nextWeek.getTime();
-  const actions: DeadlineAction[] = [
-    ...tasks.map((task): DeadlineAction => ({ kind: "task", task, dueAt: task.dueAt })),
-    ...surveys.filter((survey) => survey.endAt).map((survey): DeadlineAction => ({
-      kind: "survey", survey, dueAt: survey.endAt!,
-    })),
-  ];
-  const datedActions = actions.map((action) => {
-    const at = action.dueAt ? Date.parse(action.dueAt) : NaN;
-    return { action, at: Number.isFinite(at) ? at : Infinity };
-  });
-  const groups = ["今日", "今週", "それ以降", "期限未設定"].map((label) => ({ label, actions: [] as DeadlineAction[] }));
-  for (const { action, at } of datedActions.sort((left, right) => left.at - right.at)) {
-    const index = !Number.isFinite(at) ? 3 : at < tomorrowAt ? 0 : at < nextWeekAt ? 1 : 2;
-    groups[index].actions.push(action);
-  }
-  return groups.filter((group) => group.actions.length);
-}
 
 export function isUniversityImportant(notice: Notice) {
   return notice.priority === "○";

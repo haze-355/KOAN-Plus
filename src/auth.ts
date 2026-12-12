@@ -94,6 +94,7 @@ export function loadAuthSettings() {
 }
 
 export function saveAuthSettings(values: {
+  createOnly?: boolean;
   enabled: boolean;
   id: string;
   password: string;

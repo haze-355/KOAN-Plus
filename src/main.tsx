@@ -4,6 +4,7 @@ import App from "./App";
 import { loadOnboardingRecord, saveOnboardingRecordResult } from "./storage";
 import { loadTheme } from "./ThemeToggle";
 import "./styles.css";
+import "./desktop.css";
 
 const Onboarding = lazy(() => import("./Onboarding"));
 
@@ -13,14 +14,16 @@ document.documentElement.setAttribute("data-theme", loadTheme());
 
 function Root() {
   const [onboardingComplete, setOnboardingComplete] = useState(() => Boolean(loadOnboardingRecord()));
+  const [unverifiedStart, setUnverifiedStart] = useState(false);
   const [openSettings, setOpenSettings] = useState(false);
 
   if (!onboardingComplete) {
     return (
       <Suspense>
-        <Onboarding onComplete={(shouldOpenSettings) => {
+        <Onboarding onComplete={(shouldOpenSettings, unverified) => {
           const saved = saveOnboardingRecordResult();
           if (!saved.ok) return false;
+          setUnverifiedStart(unverified);
           setOpenSettings(shouldOpenSettings);
           setOnboardingComplete(true);
           return true;
@@ -29,7 +32,7 @@ function Root() {
     );
   }
 
-  return <App initialView={openSettings ? "settings" : "dashboard"} />;
+  return <App unverifiedStart={unverifiedStart} initialView={openSettings ? "settings" : "dashboard"} />;
 }
 
 type ErrorBoundaryProps = { children: ReactNode };

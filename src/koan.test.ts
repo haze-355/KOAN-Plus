@@ -7,6 +7,7 @@ import {
   GENRES,
   GRADE_HISTORY_URL,
   getKnownNoticeUrl,
+  getKnownNoticeUrls,
   cleanupNoticeResolveAttempts,
   mergeCourses,
   mergeNotices,
@@ -972,6 +973,20 @@ describe("notice cache retention", () => {
 
 
 describe("immediate notice links", () => {
+  it("prefers live individual links and uses only valid, unexpired local resolutions", () => {
+    const values = stubLocalStorage();
+    const cached = notice("cached", { href: "https://koan.osaka-u.ac.jp/campusweb/fixture?keijitype=1&genrecd=2&seqNo=3" });
+    const live = { ...cached, live: true, href: cached.href + "&event=confirm" };
+    const expired = notice("expired");
+    const foreign = notice("foreign", { live: true, href: "https://example.org/" });
+    const board = notice("board", { live: true, href: BOARD_URL });
+    values.set("koan-plus-notice-url-cache-v1", JSON.stringify({
+      [noticeKey(cached)]: { url: cached.href, expiresAt: Date.now() + 60_000 },
+      [noticeKey(expired)]: { url: expired.href, expiresAt: Date.now() - 1 },
+    }));
+    expect(getKnownNoticeUrls([cached, expired, foreign, board])).toEqual(new Map([[noticeKey(cached), cached.href]]));
+    expect(getKnownNoticeUrls([cached], [live])).toEqual(new Map([[noticeKey(cached), live.href]]));
+  });
   it("opens a known live URL even while the bulletin crawler owns its lease", async () => {
     const values = stubLocalStorage();
     const target = notice("direct", { live: true });

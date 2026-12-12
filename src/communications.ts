@@ -1,5 +1,6 @@
 import type { CleAnnouncement, CleData } from "./cle";
 import { noticeKey, type Notice } from "./koan";
+import { isUniversityImportant } from "./dashboard";
 
 const NOTICE_DATE = /(\d{4})[\/年.-](\d{1,2})[\/月.-](\d{1,2})/;
 
@@ -43,13 +44,30 @@ export function communicationItems(
   return items.sort((a, b) => Number(b.unreadCount > 0) - Number(a.unreadCount > 0) || b.timestamp - a.timestamp);
 }
 
-/** Independent source previews keep CLE visible regardless of the number of KOAN notices. */
-export function homeCommunicationGroups(
+export function homeCommunicationFeed(
   notices: Notice[], announcements: CleAnnouncement[], messages: CleData["messages"],
 ) {
-  return {
-    messages: unreadMessageItems(messages),
-    cle: announcements.map(announcementItem).sort((a, b) => b.timestamp - a.timestamp),
-    koan: notices.map(noticeItem).sort((a, b) => b.timestamp - a.timestamp || b.unreadCount - a.unreadCount),
-  };
+  const chronological = [...notices.map(noticeItem), ...announcements.map(announcementItem)]
+    .sort((left, right) => right.timestamp - left.timestamp || right.unreadCount - left.unreadCount);
+  const unread = unreadMessageItems(messages);
+  const important = chronological.find((item) => item.kind === "notice" && isUniversityImportant(item.notice));
+  // Reserve a place for each available kind before adding the remaining unread messages.
+  const leading = unread.length ? [
+    unread[0],
+    important ?? chronological.find((item) => item.kind === "notice"),
+    chronological.find((item) => item.kind === "announcement"),
+  ] : [important];
+  const byKey = new Map<string, CommunicationItem>();
+  for (const item of [...leading, ...unread, ...chronological]) {
+    if (item && !byKey.has(item.key)) byKey.set(item.key, item);
+  }
+  const items = [...byKey.values()];
+  const preview = items.slice(0, 3);
+  if (!unread.length && preview.length === 3) {
+    const onlyNotices = preview.every((item) => item.kind === "notice");
+    const onlyCle = preview.every((item) => item.kind !== "notice");
+    const other = (onlyNotices || onlyCle) && items.find((item) => (item.kind === "notice") === onlyCle);
+    if (other) preview[2] = other;
+  }
+  return { items, preview };
 }

@@ -153,7 +153,7 @@ test("grades only probe KOAN and reuse the verified tab and compacted cache", as
   await page.goto("/");
   await page.getByRole("button", { name: "成績", exact: true }).click();
   await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText("合成小区分", { exact: false })).toBeVisible();
+  await expect(page.getByRole("region", { name: "科目小区分" }).getByRole("button", { name: /合成小区分/ })).toBeVisible();
   const messages = await page.evaluate(() => (window as any).syncMessages);
   expect(messages.filter((message: { type: string }) => message.type === "auth-check-login")).toEqual([
     { type: "auth-check-login", koan: true, cle: false, includePortalHtml: false, requireKoanTab: true },
@@ -168,7 +168,7 @@ test("grades only probe KOAN and reuse the verified tab and compacted cache", as
   await expectOwnCacheWriteIsReused(page, GRADES_CACHE_KEY);
   await page.reload();
   await page.getByRole("button", { name: "成績", exact: true }).click();
-  await expect(page.getByText("合成小区分", { exact: false })).toBeVisible();
+  await expect(page.getByRole("region", { name: "科目小区分" }).getByRole("button", { name: /合成小区分/ })).toBeVisible();
 });
 
 test("dashboard reuses manual auth results and loads compacted CLE announcements after reload", async ({ page }) => {

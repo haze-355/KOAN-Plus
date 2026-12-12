@@ -194,16 +194,24 @@ async function readAuthRecord() {
   });
 }
 
-async function writeAuthRecord(record) {
+const existingAuthMessage = "保存済みの設定があります。画面を再読み込みしてください。";
+
+async function writeAuthRecord(record, createOnly = false) {
   const db = await openAuthDb();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(AUTH_STORE_NAME, "readwrite");
-    transaction.objectStore(AUTH_STORE_NAME).put(record, AUTH_RECORD_KEY);
+    const store = transaction.objectStore(AUTH_STORE_NAME);
+    // Another onboarding tab may have saved after the initial settings read.
+    if (createOnly) store.add(record, AUTH_RECORD_KEY);
+    else store.put(record, AUTH_RECORD_KEY);
     transaction.oncomplete = () => {
       db.close();
       resolve();
     };
-    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => {
+      db.close();
+      reject(transaction.error?.name === "ConstraintError" ? new Error(existingAuthMessage) : transaction.error);
+    };
   });
 }
 
@@ -329,7 +337,7 @@ async function readAuthSettings() {
   return authSettings(record, await authSummary(record));
 }
 
-async function saveCredentials(credentials, flags) {
+async function saveCredentials(credentials, flags, createOnly = false) {
   const key = await crypto.subtle.generateKey(
     { name: "AES-GCM", length: 256 },
     false,
@@ -338,7 +346,7 @@ async function saveCredentials(credentials, flags) {
   const payload = await encryptCredentials(credentials, key);
   const summary = credentialSummary(credentials);
   const record = { ...flags, ...summary, key, payload };
-  await writeAuthRecord(record);
+  await writeAuthRecord(record, createOnly);
   return authSettings(record, summary);
 }
 
@@ -1067,6 +1075,7 @@ async function findLoginTab(service) {
 }
 
 async function openLoginTab(url, record, sender, activeWhenManual = true, existingTab = null) {
+  if (checkingCredentials) throw new Error("ログイン情報の確認中です。完了後にもう一度お試しください。");
   const manual = !record?.enabled || !record.payload;
   const guideMfa = Boolean(record?.enabled && record.payload && !record.mfaEnabled);
   const service = url === KOAN_PORTAL_URL ? "koan" : "cle";
@@ -1430,9 +1439,440 @@ async function deleteSavedAuth(removeMfa) {
   return authSettings(null);
 }
 
+// The port belongs to one settings form. Only a tab marker may survive a worker
+// restart, so the ordinary content script cannot retry with saved credentials.
+let checkingCredentials = false;
+const checkTabKey = id => "credential-check:" + id;
+
+function inspectLoginPage(auth, mfa, koan) {
+  if (location.origin === koan) return document.getElementById("portal-body") ? "portal" : null;
+  if (location.origin !== mfa && !(location.origin === auth && location.pathname.startsWith("/idp/"))) return null;
+  const text = document.body?.innerText || "";
+  if (location.origin === auth &&
+      /(?:ID|パスワード|ユーザー名|password|username)[」"']?.{0,40}(?:正しくありません|間違って|誤って|誤り|一致しません|違います|incorrect|invalid)|(?:invalid|incorrect)\s+(?:user(?:name)?|id|password)|認証エラー|(?:認証|ログイン)(?:に失敗しました|できません)|(?:authentication|login)\s+failed/i.test(text)) {
+    return "rejected";
+  }
+  if (document.querySelector("#USER_PASSWORD")) {
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const button = document.querySelector('input[name="cmdForm.Submit"]');
+    if (!(user instanceof HTMLInputElement && pass instanceof HTMLInputElement)) return "CC-04-B";
+    if (!(button instanceof HTMLInputElement)) return "CC-04-C";
+    if (document.querySelectorAll("#USER_ID").length !== 1 ||
+        document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1) return "CC-04-D4";
+    const isSafeFormAction = (form) => {
+      const raw = form.getAttribute?.("action");
+      if (raw !== null && raw !== undefined) {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#") || /^javascript:/i.test(trimmed)) return true;
+      }
+      try {
+        return new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin === auth;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      for (const owner of new Set([user.form, pass.form, button.form])) {
+        if (owner && !isSafeFormAction(owner)) return "CC-04-G";
+      }
+      if (button.hasAttribute("formaction") && new URL(button.formAction).origin !== auth) return "CC-04-G";
+    } catch {
+      return "CC-04-G";
+    }
+    if (!user.form || !pass.form) return "CC-04-D1";
+    if (user.form !== pass.form) {
+      // Osaka University IdP places USER_ID and USER_PASSWORD in separate forms
+      // and submits via cmdForm with a detached button (LoginSubmit).
+      const cmdForms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (!button.form && cmdForms.length === 1 &&
+          Reflect.get(HTMLFormElement.prototype, "method", cmdForms[0]) === "post" &&
+          isSafeFormAction(cmdForms[0])) {
+        return "login-detached";
+      }
+      return document.forms.length === 3 && !button.form ? "CC-04-D6" : "CC-04-D2";
+    }
+    if (!button.form) return "CC-04-D5";
+    if (button.form !== user.form) return "CC-04-D3";
+    if (document.forms.length > 1) {
+      const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (candidates.length !== 1 || candidates[0] !== user.form) return "CC-04-D7";
+    }
+    return "login";
+  }
+  const otp = document.querySelector('#OTP_CODE, input[name="OTP_CODE"], #totp-verification-input, input[name="secondaryAuthToken"], input[autocomplete="one-time-code"]') ||
+    [...document.querySelectorAll("input")].find(el =>
+      el instanceof HTMLInputElement && !["hidden", "checkbox", "submit", "button"].includes(el.type) &&
+      el.maxLength === 6 && el.getClientRects().length > 0);
+  const hasOtpInput = otp instanceof HTMLInputElement && otp.type !== "hidden" && otp.getClientRects().length > 0;
+  const hasMfaText = /認証コード|ワンタイムパスワード|OTP|MFA認証|二段階認証|多要素認証|Type the Code|パスキー|生体認証/i.test(text);
+  if (hasMfaText && (hasOtpInput || location.origin === mfa || /二段階認証|多要素認証|MFA認証|ワンタイムパスワード|認証コード|Type the Code/i.test(text))) {
+    return "mfa";
+  }
+  return null;
+}
+
+// Injected only into the dedicated IdP tab. No fallback click or second POST.
+async function prepareCheck(auth, id, password, token, detached = false) {
+  try {
+    if (location.origin !== auth || !location.pathname.startsWith("/idp/")) return "CC-04-A";
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const button = document.querySelector('input[name="cmdForm.Submit"]');
+    // Recheck the binding in case the document changed after inspection.
+    if (!(user instanceof HTMLInputElement && pass instanceof HTMLInputElement)) return "CC-04-B";
+    if (!(button instanceof HTMLInputElement)) return "CC-04-C";
+
+    const cmdForms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    const form = detached ? (cmdForms.length === 1 ? cmdForms[0] : null) : button.form;
+    if (!(form instanceof HTMLFormElement)) return "CC-04-D8";
+    if (!detached && (user.form !== form || pass.form !== form)) return "CC-04-D8";
+    if (detached && (!user.form || !pass.form || user.form === pass.form || button.form)) return "CC-04-D8";
+
+    const validate = () => {
+      const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+      if (document.querySelectorAll("#USER_ID").length !== 1 ||
+          document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+          document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1) return "CC-04-J";
+      if (!detached && document.forms.length > 1 && (candidates.length !== 1 || candidates[0] !== form)) return "CC-04-J";
+      if (detached && (candidates.length !== 1 || candidates[0] !== form)) return "CC-04-J";
+      if (document.getElementById("USER_ID") !== user || document.getElementById("USER_PASSWORD") !== pass ||
+          document.querySelector('input[name="cmdForm.Submit"]') !== button) return "CC-04-J";
+      if (!detached && (user.form !== form || pass.form !== form || button.form !== form)) return "CC-04-J";
+      if (detached && (!user.form || !pass.form || user.form === pass.form || button.form)) return "CC-04-J";
+      // Named controls can shadow form.method and form.action. Read the browser's
+      // reflected properties, and check the form itself as well as overrides.
+      if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+          (button.hasAttribute("formmethod") && button.formMethod !== "post")) return "CC-04-F";
+      try {
+        const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", form));
+        if (destination.origin !== auth ||
+            (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return "CC-04-G";
+      } catch {
+        return "CC-04-G";
+      }
+      if (user.matches(":disabled") || pass.matches(":disabled")) return "CC-04-N";
+      if (!detached && (!user.name || !pass.name)) return "CC-04-N";
+      if (user.value && user.value !== id) return "CC-04-H";
+      if (pass.value && pass.value !== password) return "CC-04-I";
+      return null;
+    };
+
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    for (const [input, value] of [[user, id], [pass, password]]) {
+      // An input handler or password manager can populate the other field.
+      const failure = validate();
+      if (failure) return failure;
+      if (input.value) continue;
+      if (input.readOnly) return "CC-04-N";
+      if (valueSetter) valueSetter.call(input, value);
+      else input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      if (input.value !== value) return "CC-04-J";
+    }
+
+    // Some forms enable the button only after processing both input events.
+    // Wait without filling again. Never click a disabled button.
+    const deadline = Date.now() + 2500;
+    while (button.matches(":disabled") && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    const failure = validate();
+    if (failure) return failure;
+    if (user.value !== id || pass.value !== password) return "CC-04-J";
+    if (button.matches(":disabled")) return "CC-04-E";
+    if (detached) return true;
+    // The official handler may submit asynchronously or unload this document
+    // before executeScript resolves. Report only the attempt token, never fields.
+    const report = event => {
+      if (!event.isTrusted || !event.formData || user.value !== id || pass.value !== password) return;
+      if (!user.name || !pass.name || event.formData.get(user.name) !== id ||
+          event.formData.get(pass.name) !== password) return;
+      chrome.runtime.sendMessage({ type: "credential-check-post", token }).catch(() => {});
+    };
+    // Constructing FormData in a cancelled submit also emits formdata. Prefer
+    // the browser's POST navigation, which excludes that case and GET redirects.
+    if (window.navigation && typeof NavigateEvent !== "undefined" && "formData" in NavigateEvent.prototype) {
+      window.navigation.addEventListener("navigate", event => {
+        if (!event.defaultPrevented && new URL(event.destination.url).origin === auth) report(event);
+      }, { once: true });
+    } else {
+      // Without Navigation API require both an uncancelled submit and the
+      // browser's subsequent formdata event. Never guess on submit() alone.
+      let submission;
+      form.addEventListener("submit", event => { submission = event; }, true);
+      form.addEventListener("formdata", event => {
+        if (submission?.isTrusted && !submission.defaultPrevented && submission.eventPhase === Event.NONE) {
+          report(event);
+        }
+      });
+    }
+    return true;
+  } catch {
+    // Browsers differ in whether injected exceptions are returned to the worker.
+    return "CC-04-K";
+  }
+}
+
+// Shared page-world action. The caller selects the mode, never the page.
+// A started action says nothing about which credentials were accepted.
+function submitIdp(auth, mode) {
+  const stopped = { started: false, method: "no-target" };
+  if (location.origin !== auth || !location.pathname.startsWith("/idp/")) return stopped;
+  const button = document.querySelector('input[name="cmdForm.Submit"]');
+  if (mode === "check") {
+    const form = button?.form;
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const candidates = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    if (document.querySelectorAll("#USER_ID").length !== 1 ||
+        document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1 ||
+        (document.forms.length > 1 && (candidates.length !== 1 || candidates[0] !== form))) return stopped;
+    if (!(form instanceof HTMLFormElement) || button.matches(":disabled") || user?.form !== form || pass?.form !== form ||
+        !user.value || !pass.value || user.matches(":disabled") || pass.matches(":disabled") ||
+        Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+        (button.hasAttribute("formmethod") && button.formMethod !== "post")) return stopped;
+    try {
+      const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", form));
+      if (destination.origin !== auth ||
+          (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return stopped;
+    } catch {
+      return stopped;
+    }
+  } else if (mode === "detached" || mode === "available" || mode === "once") {
+    const user = document.getElementById("USER_ID");
+    const pass = document.getElementById("USER_PASSWORD");
+    const forms = document.querySelectorAll('form#cmdForm, form[name="cmdForm"]');
+    if (!user?.form || !pass?.form || user.form === pass.form ||
+        user.matches(":disabled") || pass.matches(":disabled") || user.readOnly || pass.readOnly ||
+        !button || button.form || button.matches(":disabled") ||
+        document.querySelectorAll("#USER_ID").length !== 1 || document.querySelectorAll("#USER_PASSWORD").length !== 1 ||
+        document.querySelectorAll('[name="cmdForm.Submit"]').length !== 1 ||
+        forms.length !== 1 ||
+        Reflect.get(HTMLFormElement.prototype, "method", forms[0]) !== "post") return stopped;
+    try {
+      const destination = new URL(Reflect.get(HTMLFormElement.prototype, "action", forms[0]));
+      if (destination.origin !== auth ||
+          (button.hasAttribute("formaction") && new URL(button.formAction).href !== destination.href)) return stopped;
+    } catch {
+      return stopped;
+    }
+    if (mode === "available") return { available: typeof globalThis.LoginSubmit === "function" || button instanceof HTMLInputElement };
+    if (!user.value || !pass.value) return stopped;
+  } else if (mode !== "saved") return stopped;
+
+  if (typeof globalThis.LoginSubmit === "function") {
+    globalThis.LoginSubmit("ログイン");
+    return { started: true, method: "LoginSubmit" };
+  }
+  if (mode !== "once" && button instanceof HTMLInputElement) {
+    button.click();
+    return { started: true, method: "button-click" };
+  }
+  // Only the existing saved-credential flow permits a form fallback.
+  if (mode === "saved") {
+    const form = document.forms.namedItem("cmdForm") || document.querySelector("form");
+    if (form instanceof HTMLFormElement) {
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else HTMLFormElement.prototype.submit.call(form);
+      return { started: true, method: "form-submit" };
+    }
+  }
+  return stopped;
+}
+
+const checkFailure = (code, phase = "unknown") => ({ phase, code });
+
+async function checkCredentials(port, values, cancelled, stopRequested = () => false) {
+  await requireAuthenticationInfoPermission();
+  if (cancelled()) return "cancelled";
+  const originTabId = port?.sender?.tab?.id;
+  const token = crypto.randomUUID();
+  const { id: tabId } = await chrome.tabs.create({ active: false, url: "about:blank" });
+  if (!Number.isInteger(tabId)) return checkFailure("CC-01");
+  const key = checkTabKey(tabId);
+  let started = false;
+  let submitted = false;
+  let waiting = false;
+  let activatedTab = false;
+  let submissionDeadline = 0;
+  let manualCode = "";
+  const activateCheckTab = async () => {
+    if (activatedTab) return;
+    activatedTab = true;
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  };
+  const observe = (message, sender) => {
+    if (started && message?.type === "credential-check-post" && message.token === token &&
+        sender.id === chrome.runtime.id && sender.tab?.id === tabId && sender.frameId === 0 && isIdpSender(sender)) {
+      submitted = true;
+    }
+  };
+  chrome.runtime.onMessage.addListener(observe);
+  try {
+    await chrome.storage.session.set({ [key]: true });
+    if (cancelled()) return "cancelled";
+    await chrome.tabs.update(tabId, { url: KOAN_PORTAL_URL });
+    let deadline = Date.now() + 25000;
+    let inspectionErrors = 0;
+    let renderDeadline = 0;
+    while (!cancelled() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || cancelled()) return "cancelled";
+      if (manualCode && stopRequested()) return "stopped";
+      if (started && !submitted) {
+        if (Date.now() >= submissionDeadline) return checkFailure("CC-06");
+        continue;
+      }
+      if (tab.status !== "complete" || tab.pendingUrl || tab.url === "about:blank") continue;
+      if (/^(chrome-error:|about:neterror)/.test(tab.url)) return "network";
+      if (!tab.url || ![KOAN_ORIGIN, AUTH_ORIGIN, MFA_ORIGIN].includes(new URL(tab.url).origin)) {
+        return checkFailure("CC-02");
+      }
+      const target = { tabId };
+      // Once handed over, leave the university login and MFA pages entirely
+      // to the user. Only inspect the return to KOAN, never re-enter a form.
+      if (manualCode && new URL(tab.url).origin !== KOAN_ORIGIN) continue;
+      // A read may race a redirect. Only repeat the read, never the action.
+      let inspectErr = "";
+      const [page] = await chrome.scripting.executeScript({
+        target, func: inspectLoginPage, args: [AUTH_ORIGIN, MFA_ORIGIN, KOAN_ORIGIN],
+      }).catch((error) => {
+        inspectErr = error instanceof Error ? error.message : String(error || "");
+        return [];
+      });
+      if (cancelled()) return "cancelled";
+      if (!page || page.error) {
+        const detail = inspectErr || String(page?.error?.message || page?.error || "no-result");
+        console.warn("[KOAN Plus] credential-check inspect failed:", detail);
+        if (/Cannot access contents of url|Missing host permission/i.test(detail)) {
+          return "permission";
+        }
+        if (/Frame with ID .* was removed|The frame was removed|No frame with id|back\/forward cache/i.test(detail)) {
+          continue;
+        }
+        if (++inspectionErrors >= 3) return checkFailure("CC-03");
+        continue;
+      }
+      inspectionErrors = 0;
+      if (page.result === "portal") {
+        if (manualCode) return "manualReturn";
+        return submitted ? "complete" : "sso";
+      }
+      if (manualCode) continue;
+      if (!started && isIdpSender({ url: tab.url }) && typeof page.result === "string" &&
+          /^CC-04-(B|C|D[1-7]|G)$/.test(page.result)) {
+        if (page.result === "CC-04-G") return checkFailure(page.result);
+        if (!renderDeadline) renderDeadline = Math.min(deadline, Date.now() + 3000);
+        if (Date.now() < renderDeadline) continue;
+        if (!page.result.startsWith("CC-04-D")) return checkFailure(page.result);
+        manualCode = page.result;
+        deadline = Date.now() + 120000;
+        await activateCheckTab();
+        port.postMessage({ phase: "manual", code: manualCode });
+        continue;
+      }
+      if (page.result === "rejected") return submitted && !waiting ? "rejected" : checkFailure("CC-07");
+      if ((page.result === "login" || page.result === "login-detached") && !started && isIdpSender({ url: tab.url })) {
+        const detached = page.result === "login-detached";
+        await requireAuthenticationInfoPermission();
+        if (cancelled()) return "cancelled";
+        let prepared;
+        try {
+          [prepared] = await chrome.scripting.executeScript({
+            target, func: prepareCheck, args: [AUTH_ORIGIN, values.id, values.password, token, detached],
+          });
+        } catch {
+          return checkFailure("CC-04-M");
+        }
+        if (prepared?.error) return checkFailure("CC-04-K");
+        const code = prepared?.result;
+        if (code !== true) {
+          if (typeof code !== "string" || !/^CC-04-([A-N]|D8)$/.test(code)) return checkFailure("CC-04-L");
+          if (["CC-04-B", "CC-04-C"].includes(code)) {
+            if (!renderDeadline) renderDeadline = Math.min(deadline, Date.now() + 3000);
+            if (Date.now() < renderDeadline) continue;
+          }
+          return checkFailure(code);
+        }
+        if (cancelled()) return "cancelled";
+        started = true;
+        deadline = Date.now() + 25000;
+        submissionDeadline = Date.now() + 5000;
+        // Pin the action to the prepared document where supported.
+        const actionTarget = prepared.documentId && !IS_FIREFOX_CONSENT_ENV
+          ? { tabId, documentIds: [prepared.documentId] } : target;
+        const [action] = await chrome.scripting.executeScript({
+          target: actionTarget, world: "MAIN", func: submitIdp, args: [AUTH_ORIGIN, detached ? "detached" : "check"],
+        }).catch(() => []);
+        if (action?.result?.started === false) return checkFailure("CC-05");
+        // Detached forms submit via LoginSubmit -> cmdForm.submit(), which does not
+        // fire DOM submit/formdata events in all browsers.
+        if (detached) submitted = true;
+      }
+      if (page.result === "mfa" && !waiting) {
+        if (!submitted) return checkFailure("CC-07");
+        waiting = true;
+        deadline = Date.now() + 120000;
+        await activateCheckTab();
+        port.postMessage("mfa");
+      }
+    }
+    if (cancelled()) return "cancelled";
+    if (manualCode) return checkFailure(manualCode, "timeout");
+    return checkFailure(waiting ? "CC-10" : submitted ? "CC-09" : "CC-08", "timeout");
+  } finally {
+    chrome.runtime.onMessage.removeListener(observe);
+    const removed = await chrome.tabs.remove(tabId).then(() => true, () => false);
+    if (activatedTab && Number.isInteger(originTabId)) {
+      await chrome.tabs.update(originTabId, { active: true }).catch(() => {});
+    }
+    if (manualCode && stopRequested() && !removed) throw new Error("確認タブを閉じられませんでした。");
+    if (removed || !await tabExists(tabId)) await chrome.storage.session.remove(key).catch(() => {});
+  }
+}
+
+chrome.runtime.onConnect?.addListener(port => {
+  if (port.name !== "credential-check") return;
+  if (!isExtensionPageSender(port.sender)) return port.disconnect();
+  let closed = false;
+  port.onDisconnect.addListener(() => { closed = true; });
+  const start = async values => {
+    port.onMessage.removeListener(start);
+    if (checkingCredentials || koanLoginTask || cleLoginTask) return port.postMessage("busy");
+    if (typeof values?.id !== "string" || !values.id.trim() ||
+        typeof values.password !== "string" || !values.password) return port.postMessage(checkFailure("CC-01"));
+    checkingCredentials = true;
+    let stop = false;
+    const stopManual = message => { if (message === "stop-manual") stop = true; };
+    port.onMessage.addListener(stopManual);
+    let result;
+    try {
+      result = await checkCredentials(port, values, () => closed, () => stop);
+    } catch (error) {
+      result = error?.permissionRequired ? "permission" : checkFailure("CC-01");
+    } finally {
+      port.onMessage.removeListener(stopManual);
+      checkingCredentials = false;
+    }
+    if (!closed) port.postMessage(result);
+  };
+  port.onMessage.addListener(start);
+});
+
 async function authResponse(message, sender) {
   if (EXTENSION_ONLY_AUTH_TYPES.has(message.type)) {
     requireExtensionPageSender(sender);
+  }
+
+  if (["auth-credentials", "auth-submit-idp", "auth-totp", "auth-auto-login-state"].includes(message.type) &&
+      Number.isInteger(sender.tab?.id) && chrome.storage?.session) {
+    const key = checkTabKey(sender.tab.id);
+    if ((await chrome.storage.session.get(key))[key]) return { ok: true };
   }
 
   if (message.type === "auth-check-login") {
@@ -1682,6 +2122,7 @@ async function authResponse(message, sender) {
   if (message.type === "auth-save") {
     const values = message.values || {};
     const record = await readAuthRecord();
+    if (values.createOnly === true && record) throw new Error(existingAuthMessage);
     if (!values.enabled) {
       if (!record?.payload) return { ok: true, ...authSettings(null) };
       const summary = await authSummary(record);
@@ -1725,7 +2166,7 @@ async function authResponse(message, sender) {
       enabled: true,
       autoSubmit: true,
       mfaEnabled: Boolean(values.mfaEnabled && totpSecret && mfaConsent),
-    });
+    }, values.createOnly === true);
     return { ok: true, ...settings };
   }
 
@@ -1782,27 +2223,8 @@ async function authResponse(message, sender) {
     const [execution] = await chrome.scripting.executeScript({
       target: { tabId: sender.tab.id },
       world: "MAIN",
-      func: () => {
-        if (typeof globalThis.LoginSubmit === "function") {
-          globalThis.LoginSubmit("ログイン");
-          return { started: true, method: "LoginSubmit" };
-        }
-        const submit = document.querySelector('input[name="cmdForm.Submit"]');
-        if (submit instanceof HTMLInputElement) {
-          submit.click();
-          return { started: true, method: "button-click" };
-        }
-        const form = document.forms.namedItem("cmdForm") || document.querySelector("form");
-        if (form instanceof HTMLFormElement) {
-          if (typeof form.requestSubmit === "function") {
-            form.requestSubmit();
-          } else {
-            HTMLFormElement.prototype.submit.call(form);
-          }
-          return { started: true, method: "form-submit" };
-        }
-        return { started: false, method: "no-target" };
-      },
+      func: submitIdp,
+      args: [AUTH_ORIGIN, "saved"],
     });
     return { ok: true, ...(execution?.result || { started: false, method: "no-result" }) };
   }

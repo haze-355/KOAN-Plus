@@ -2077,6 +2077,29 @@ export function getKnownNoticeUrl(notice: Notice, snapshotNotices: Notice[] = []
   return getLiveNoticeUrl(notice, snapshotNotices, key) ?? getCachedNoticeUrl(key) ?? null;
 }
 
+/** Build the visible destinations with a single read of the local URL cache. */
+export function getKnownNoticeUrls(notices: Notice[], snapshotNotices = notices) {
+  const urls = new Map<string, string>();
+  if (!notices.length) return urls;
+  const live = new Map<string, string>();
+  for (const notice of snapshotNotices) {
+    if (!notice.live || !notice.href) continue;
+    const key = noticeKey(notice);
+    if (!live.has(key)) live.set(key, notice.href);
+  }
+  const cache = readNoticeUrlCache();
+  const now = Date.now();
+  for (const notice of notices) {
+    const key = noticeKey(notice);
+    const cached = cache[key];
+    const url = validatedNoticeUrl((notice.live && notice.href) || live.get(key))
+      ?? (cached && Number.isFinite(Number(cached.expiresAt)) && cached.expiresAt > now
+        ? validatedNoticeUrl(cached.url) : null);
+    if (url && url !== BOARD_URL) urls.set(key, url);
+  }
+  return urls;
+}
+
 export async function resolveNoticeUrl(
   notice: Notice,
   snapshotNotices: Notice[] = [],

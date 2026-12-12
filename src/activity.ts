@@ -6,21 +6,8 @@ const activityDateFormatter = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo",
 });
 
-export const RECENT_ACTIVITY_WINDOW_MS = 7 * DAY_MS;
-
 const jstDayNumber = (timestamp: number) =>
   Math.floor((timestamp + JST_OFFSET_MS) / DAY_MS);
-
-export function isRecentActivity(
-  value: string,
-  now = Date.now(),
-  windowMs = RECENT_ACTIVITY_WINDOW_MS,
-) {
-  const timestamp = new Date(value).getTime();
-  if (!Number.isFinite(timestamp)) return false;
-  const age = now - timestamp;
-  return age >= 0 && age < windowMs;
-}
 
 export function activityDateLabel(value: string, now = Date.now()) {
   const timestamp = new Date(value).getTime();

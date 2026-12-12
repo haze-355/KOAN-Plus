@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildGpaTrendPoints, groupCredits, hydrateGradeGroups, serializeGradeData } from "./grades";
+import { buildGpaTrendPoints, groupCredits, hydrateGradeGroups, serializeGradeData, sortTermGpaRows } from "./grades";
 import type { CreditCourse, GradeData } from "./koan";
 
 function creditCourse(course: string, minorCategory: string, credits: number): CreditCourse {
@@ -65,7 +65,7 @@ describe("grade cache groups", () => {
 });
 
 describe("buildGpaTrendPoints", () => {
-  it("aggregates terms into spring/summer and autumn/winter semesters with definitive GPA", () => {
+  it("retains the established KOAN quarter-to-semester selection", () => {
     const points = buildGpaTrendPoints([
       { year: "2024", term: "春学期", gpa: "4.00" },
       { year: "2024", term: "夏学期", gpa: "3.39" },
@@ -79,25 +79,35 @@ describe("buildGpaTrendPoints", () => {
       { year: "2026", term: "夏学期", gpa: "3.00" },
     ]);
 
-    expect(points.map((point) => [point.label, point.gpa])).toEqual([
-      ["2024 夏", 3.39],
-      ["2024 冬", 3.27],
-      ["2025 夏", 3.35],
-      ["2025 冬", 3.22],
-      ["2026 夏", 3.0],
+    expect(points.map(({ year, term, value }) => [year, term, value])).toEqual([
+      ["2024", "春・夏", 3.39], ["2024", "秋・冬", 3.27],
+      ["2025", "春・夏", 3.35], ["2025", "秋・冬", 3.22],
+      ["2026", "春・夏", 3],
     ]);
   });
 
-  it("omits 0.00, malformed, and out-of-range GPA values", () => {
+  it("prefers the explicit semester, falls back to the available positive quarter, and leaves missing halves blank", () => {
     const points = buildGpaTrendPoints([
-      { year: "2025", term: "春学期", gpa: "0.00" },
-      { year: "2025", term: "春学期", gpa: "不明" },
-      { year: "2025", term: "夏学期", gpa: "4.1" },
-      { year: "2025", term: "秋学期", gpa: "2.8" },
+      { year: "2025", term: "春・夏学期", gpa: "3.60" },
+      { year: "2025", term: "２Ｑ", gpa: "3.80" },
+      { year: "2025", term: "3Q", gpa: "2.8" },
+      { year: "2025", term: "4Q", gpa: "4.1" },
+      { year: "2026", term: "前期", gpa: "0.00" },
+      { year: "2026", term: "後期", gpa: "" },
+      { year: "2026", term: "4Q", gpa: "2.8未確定" },
     ]);
-
-    expect(points).toHaveLength(1);
-    expect(points[0].gpa).toBe(2.8);
-    expect(points[0].label).toBe("2025 秋");
+    expect(points.map(({ value }) => value)).toEqual([3.6, 2.8, null, null]);
+    expect(buildGpaTrendPoints([])).toEqual([]);
   });
+});
+
+it("preserves every official GPA cell in the table, including ambiguous zeros and unrecognized terms", () => {
+  const input = [
+    { year: "2025", term: "研究期", gpa: "不明" },
+    { year: "2025", term: "後期", gpa: "0.00" },
+    { year: "2025", term: "4Q", gpa: "3.390" },
+    { year: "2025", term: "前期", gpa: "" },
+  ];
+  expect(sortTermGpaRows(input).map(({ gpa }) => gpa)).toEqual(["", "3.390", "0.00", "不明"]);
+  expect(buildGpaTrendPoints(input).map(({ value }) => value)).toEqual([null, 3.39]);
 });

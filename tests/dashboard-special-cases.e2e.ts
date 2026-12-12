@@ -190,20 +190,21 @@ for (const viewport of [
     await page.goto("/");
 
     await expect(page.getByRole("heading", { name: "ホーム" })).toBeVisible();
-    await expect(page.locator(".app-sidebar").getByRole("link", { name: /KOAN.*新しいタブで開きます/ })).toBeVisible();
     await expectReachable(page.getByText("大学記念日（授業なし）", { exact: true }));
     await expectReachable(page.getByText("未登録の特別補講", { exact: true }));
     await expect(page.locator(".selected-deadline-panel")).toHaveCount(0);
 
-    await expect(page.locator(".next-actions").getByRole("link", { name: /本日締切の授業アンケート/ })).toBeVisible();
+    await expect(page.getByRole("region", { name: "アンケート" }).getByRole("link", { name: /本日締切の授業アンケート/ })).toBeVisible();
 
-    const monthHeading = page.locator(".month-heading h3");
-    const initialMonth = await monthHeading.textContent();
-    const outsideDay = page.locator(".calendar-days button.outside").first();
-    const outsideDayLabel = await outsideDay.getAttribute("aria-label");
-    await outsideDay.click();
-    await expect(monthHeading).not.toHaveText(initialMonth || "");
-    await expect(page.locator(".calendar-days button.selected")).toHaveAttribute("aria-label", outsideDayLabel || "");
+    const week = page.getByRole("group", { name: "表示する日" });
+    await expect(week.getByRole("button")).toHaveCount(7);
+    const previous = week.locator('button[aria-pressed="true"]');
+    const initialDate = await previous.getAttribute("aria-label");
+    const next = week.locator('button[aria-pressed="false"]').first();
+    const nextDate = await next.getAttribute("aria-label");
+    await next.click();
+    await expect(previous).toHaveAttribute("aria-label", nextDate || "");
+    expect(nextDate).not.toBe(initialDate);
 
     const announcement = page.getByRole("button", {
       name: /休講に伴う課題期限の変更/,
@@ -223,20 +224,21 @@ test("empty dashboard shows verified empty actions without a duplicate deadline 
   await seed(page, emptyFixture());
   await page.goto("/");
 
-  await expect(page.getByText("この期間の時間割はありません", { exact: true })).toBeVisible();
+  await expect(page.getByText("選択した日の授業はありません", { exact: true })).toBeVisible();
   await expect(page.locator(".selected-deadline-panel")).toHaveCount(0);
-  await expect(page.getByText("対応が必要な課題・締切はありません", { exact: true })).toBeVisible();
+  await expect(page.getByText("課題はありません", { exact: true })).toBeVisible();
 });
 
 test("desktop schedule rows contain room and change details without overlapping the next period", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await seed(page, specialCaseFixture());
   await page.goto("/");
-  const bounds = await page.locator(".rail-schedule-row").evaluateAll((rows) => rows.slice(0, 3).map((row, i) => ({
+  const bounds = await page.locator(".daily-row").filter({ has: page.locator(".row-subject small") }).evaluateAll((rows) => rows.slice(0, 2).map((row, i) => ({
     bottom: row.getBoundingClientRect().bottom,
     contentBottom: row.querySelector("em")?.getBoundingClientRect().bottom ?? row.querySelector("small")!.getBoundingClientRect().bottom,
     nextTop: rows[i + 1].getBoundingClientRect().top,
   })));
+  expect(bounds).toHaveLength(2);
   for (const row of bounds) {
     // Firefox can round two measurements of a shared edge differently (<0.001 CSS px).
     expect(row.contentBottom).toBeLessThanOrEqual(row.bottom + 0.01);

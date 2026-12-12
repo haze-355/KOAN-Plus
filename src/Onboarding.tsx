@@ -1,15 +1,15 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { useCredentialCheck } from "./useCredentialCheck";
+import { type MouseEvent, memo, useCallback, useEffect, useRef, useState } from "react";
 import privacyDocument from "../PRIVACY.md?raw";
 import termsDocument from "../TERMS.md?raw";
-import { loadAuthSettings, requestAuthenticationInfoPermission, saveAuthSettings } from "./auth";
+import { loadAuthSettings, saveAuthSettings } from "./auth";
 import ThemeToggle, { loadTheme, saveTheme } from "./ThemeToggle";
 import { useEscapeKey } from "./useEscapeKey";
 
 type OnboardingProps = {
-  onComplete: (openSettings: boolean) => boolean;
+  onComplete: (openSettings: boolean, unverifiedStart: boolean) => boolean;
 };
 
-type Step = "welcome" | "credentials";
 type LegalDocument = "terms" | "privacy";
 
 function plainLegalText(document: string) {
@@ -29,13 +29,14 @@ const legalText = {
 const MemoThemeToggle = memo(ThemeToggle);
 
 export default function Onboarding({ onComplete }: OnboardingProps) {
-  const [step, setStep] = useState<Step>("welcome");
   const [theme, setTheme] = useState(loadTheme);
   const [accepted, setAccepted] = useState(false);
   const [legalDocument, setLegalDocument] = useState<LegalDocument | null>(null);
   const [id, setId] = useState("");
+  const check = useCredentialCheck("保存して利用開始");
   const [password, setPassword] = useState("");
-  const [existingCredentials, setExistingCredentials] = useState<boolean | null>(null);
+  const [existingCredentials, setExistingCredentials] = useState<boolean | "unknown" | null>(null);
+  const saveLock = useRef(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
   const legalDialogRef = useRef<HTMLElement | null>(null);
@@ -44,28 +45,36 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   useEffect(() => {
     void loadAuthSettings()
       .then((settings) => setExistingCredentials(settings.configured))
-      .catch(() => setExistingCredentials(false));
+      .catch(() => {
+        setExistingCredentials("unknown");
+        setStatus("保存済みの設定を確認できません。自動ログインを設定するには画面を再読み込みしてください。");
+      });
   }, []);
 
   const toggleTheme = useCallback(() => {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
     document.documentElement.setAttribute("data-theme", next);
-    if (!saveTheme(next)) {
-      setStatus("表示設定をこの端末に保存できませんでした。ライトテーマで続行します。");
-    }
   }, [theme]);
 
-  const saveCredentials = async () => {
-    if (!id.trim() || !password) return;
+  const saveCredentials = async (fromManual = false) => {
+    if (!accepted || legalDocument || existingCredentials !== false || saveLock.current || !id.trim() || !password) return;
+    if (fromManual ? check.phase !== "manual" : check.active) return;
+    if (!fromManual && !check.ready) {
+      setStatus("");
+      await check.start(id, password, true);
+      return;
+    }
+    saveLock.current = true;
     setSaving(true);
     setStatus("");
     try {
-      if (!await requestAuthenticationInfoPermission()) {
-        setStatus("自動ログインを使用するには認証情報の利用許可が必要です。Firefoxの許可を確認してください。");
+      if (fromManual && !await check.stopManual()) {
+        setStatus("確認を終了できなかったため保存していません。もう一度お試しください。");
         return;
       }
       await saveAuthSettings({
+        createOnly: true,
         enabled: true,
         id: id.trim(),
         password,
@@ -73,17 +82,21 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
         mfaConsent: false,
         mfaEnabled: false,
       });
-      if (!finish(false)) return;
+      setExistingCredentials(true);
       setPassword("");
+      finish(fromManual);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   };
 
-  const finish = (openSettings: boolean) => {
-    if (!onComplete(openSettings)) {
+  const finish = (unverifiedStart = false) => {
+    if (!accepted) return false;
+    if (theme !== loadTheme()) saveTheme(theme);
+    if (!onComplete(false, unverifiedStart)) {
       setStatus("この端末に同意状態を保存できませんでした。ストレージを確認して再試行してください。");
       return false;
     }
@@ -127,122 +140,101 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
 
   useEscapeKey(legalDocument ? () => setLegalDocument(null) : undefined);
 
-  const openLegalDocument = (value: LegalDocument) => {
-    legalReturnFocus.current = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
+  const openLegalDocument = (event: MouseEvent<HTMLButtonElement>, value: LegalDocument) => {
+    event.preventDefault();
+    legalReturnFocus.current = event.currentTarget;
     setLegalDocument(value);
   };
 
   if (existingCredentials === null) return <main className="page-layout onboarding-shell" aria-busy="true" />;
 
-  const stepNumber = step === "welcome" ? 1 : 2;
+  const blocked = !accepted || saving || check.active || Boolean(legalDocument);
+  const hasCredentials = existingCredentials === true;
 
   return (
-    <main className="page-layout onboarding-shell">
-      <section className="onboarding-panel" aria-labelledby="onboarding-title">
-        <header className="onboarding-header">
-          <div>
-            <p>大阪大学の学務ダッシュボード</p>
-            <h1 id={step === "welcome" ? "onboarding-title" : undefined}>
-              {step === "welcome" ? "KOAN Plus" : "自動ログイン設定"}
-            </h1>
-          </div>
-          <div className="topbar-actions">
-            <MemoThemeToggle onToggle={toggleTheme} theme={theme} />
-          </div>
-        </header>
+    <main className="onboarding-shell">
+      <header className="onboarding-header">
+        <div className="app-brand">
+          <img src="./icon-32.png" width="32" height="32" alt="" />
+          <strong>KOAN <b>Plus</b></strong>
+        </div>
+        <MemoThemeToggle onToggle={toggleTheme} theme={theme} />
+      </header>
+      <form
+        aria-labelledby="onboarding-title"
+        className="onboarding-panel"
+        onSubmit={event => {
+          event.preventDefault();
+          if (blocked) return;
+          if (hasCredentials) finish();
+          else void saveCredentials();
+        }}
+      >
+        <div className="onboarding-intro">
+          <p>KOAN Plus をはじめる</p>
+          <h1 id="onboarding-title">{hasCredentials ? "利用規約の確認" : "自動ログインを設定"}</h1>
+          <p>大阪大学非公式の拡張機能です。データはこのPC内のみで管理します。</p>
+        </div>
 
-        {existingCredentials === false && (
-          <div className="onboarding-progress" aria-label={`全2ステップ中${stepNumber}ステップ目`}>
-            {["はじめに", "ログイン設定（任意）"].map((label, index) => (
-              <div className={stepNumber >= index + 1 ? "active" : ""} key={label}>
-                <span aria-current={stepNumber === index + 1 ? "step" : undefined} />
-                <small>{label}</small>
+        {hasCredentials ? (
+          <p>保存済みのログイン情報はそのまま利用できます。</p>
+        ) : (
+          <>
+            <label className="onboarding-field">
+              大阪大学個人ID
+              <input autoComplete="username" disabled={saving || check.active}
+                onChange={event => { check.reset(); setId(event.target.value); }} value={id} />
+            </label>
+            <label className="onboarding-field">
+              パスワード
+              <input autoComplete="current-password" disabled={saving || check.active}
+                onChange={event => { check.reset(); setPassword(event.target.value); }} type="password" value={password} />
+            </label>
+            <div className="onboarding-notes">
+              <div role="status" className="credential-check">
+                {check.phase === "manual" ? "入力したIDとパスワードは未確認です。大学には送信していません。" : check.message}
+                {check.diagnostic && <code> {check.diagnostic}</code>}
               </div>
-            ))}
-          </div>
+              {check.phase === "manual" && <p>別タブで手動ログインするか、下のボタンで確認タブを閉じて自動ログインを試せます。失敗した場合は設定で修正できます。</p>}
+              <p>認証情報は暗号化してこのPCに保存されます（共有PCでは非推奨）</p>
+            </div>
+          </>
         )}
 
-        <div className="onboarding-content">
-          {step === "welcome" && (
-            <div className="settings-form-block">
-              <div className="onboarding-intro">
-                <p>KOANとCLEの情報をまとめて、今日の予定と次にやることを確認できます。</p>
-                <p className="onboarding-product-note">大学非公式の拡張機能です。取得した学務情報は、この端末内に保存します。</p>
-              </div>
+        <label className="onboarding-consent">
+          <input checked={accepted} disabled={saving} onChange={event => {
+            if (!event.target.checked) check.reset();
+            setAccepted(event.target.checked);
+          }} type="checkbox" />
+          <span>
+            <button type="button" onClick={event => openLegalDocument(event, "terms")}>利用規約</button>・
+            <button type="button" onClick={event => openLegalDocument(event, "privacy")}>プライバシーポリシー</button>に同意する
+          </span>
+        </label>
 
-              <div className="onboarding-legal-links">
-                <button onClick={() => openLegalDocument("terms")} type="button">利用規約を読む</button>
-                <button onClick={() => openLegalDocument("privacy")} type="button">プライバシーポリシーを読む</button>
-              </div>
-
-              {status && <p className="settings-status onboarding-status" role="alert">{status}</p>}
-
-              <label className="onboarding-consent">
-                <input checked={accepted} onChange={(event) => setAccepted(event.target.checked)} type="checkbox" />
-                <span>利用規約に同意し、プライバシーポリシーを確認しました。</span>
-              </label>
-
-              <div className="settings-actions onboarding-actions onboarding-actions-end">
-                <div className="onboarding-actions-right">
-                  <button
-                    className="primary-action"
-                    disabled={!accepted}
-                    onClick={() => existingCredentials ? finish(false) : setStep("credentials")}
-                    type="button"
-                  >
-                    {existingCredentials ? "同意して利用開始" : "同意して次へ"}
-                  </button>
-                </div>
-              </div>
-            </div>
+        {status && <p className="onboarding-status" role="alert">{status}</p>}
+        <div className="onboarding-actions">
+          {check.phase === "manual" ? (
+            <button className="primary-action credential-submit" type="button"
+              disabled={!accepted || saving || Boolean(legalDocument)}
+              onClick={() => void saveCredentials(true)}>
+              {saving ? "確認を終了中…" : "未確認のまま保存して自動ログイン"}
+            </button>
+          ) : (
+            <button className="primary-action credential-submit"
+              disabled={blocked || (!hasCredentials && (!id.trim() || !password || existingCredentials === "unknown"))}
+              type="submit">
+              {hasCredentials ? "同意して利用開始" : saving ? "保存中…" : check.confirmLabel}
+            </button>
           )}
-
-          {step === "credentials" && (
-            <form
-              className="settings-form-block"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void saveCredentials();
-              }}
-            >
-              <div className="section-heading compact">
-                <div>
-                  <h2 id="onboarding-title">自動ログインを設定</h2>
-                  <p>画面を開いている間、KOANとCLEの情報を自動で更新します。設定せずに、手動ログインで利用することもできます。</p>
-                </div>
-              </div>
-
-              <div className="settings-grid onboarding-form">
-                <label>
-                  <span>大阪大学個人ID</span>
-                  <input autoComplete="username" onChange={(event) => setId(event.target.value)} value={id} />
-                </label>
-                <label>
-                  <span>パスワード</span>
-                  <input autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} type="password" value={password} />
-                </label>
-              </div>
-
-              <p className="onboarding-storage-note">認証情報は暗号化してこの端末内に保存します。共用端末では設定しないでください。</p>
-              {status && <p className="settings-status onboarding-status" role="alert">{status}</p>}
-
-              <div className="settings-actions onboarding-actions">
-                <div className="onboarding-actions-left">
-                  <button className="secondary-action" onClick={() => setStep("welcome")} type="button">戻る</button>
-                </div>
-                <div className="onboarding-actions-right">
-                  <button className="subtle-action" disabled={saving} onClick={() => finish(false)} type="button">あとで設定</button>
-                  <button className="primary-action" disabled={saving || !id.trim() || !password} type="submit">
-                    {saving ? "保存中…" : "保存して利用開始"}
-                  </button>
-                </div>
-              </div>
-            </form>
+          {!hasCredentials && (
+            <button type="button" disabled={!accepted || saving || Boolean(legalDocument)} onClick={() => {
+              check.reset();
+              finish();
+            }}>保存せずにはじめる</button>
           )}
         </div>
-      </section>
+      </form>
 
       {legalDocument && (
         <div className="onboarding-modal-overlay" onMouseDown={() => setLegalDocument(null)}>
