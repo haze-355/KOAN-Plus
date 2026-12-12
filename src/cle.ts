@@ -28,7 +28,7 @@ const MESSAGE_SUMMARY_FIELDS = "courseId,courseName,numUnreadMessages";
 const TASK_STATUS_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const TASK_STATUS_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 const NORMAL_STATUS_TASK_LIMIT = 6;
-const FORCED_STATUS_TASK_LIMIT = 12;
+const MAX_STATUS_TASK_LIMIT = 12;
 const MAX_STATUS_COURSES_PER_REFRESH = 12;
 const GRADED_STATUS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -2998,7 +2998,7 @@ function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
 }
 
 function selectReadyTaskStatusTargets(ready: CleTask[], { force, cursor = 0 }: TaskStatusOptions) {
-  const limit = force ? FORCED_STATUS_TASK_LIMIT : NORMAL_STATUS_TASK_LIMIT;
+  const limit = force ? MAX_STATUS_TASK_LIMIT : NORMAL_STATUS_TASK_LIMIT;
   if (!force || ready.length <= limit) {
     return {
       targets: ready.slice(0, limit),
@@ -3028,6 +3028,7 @@ async function refreshTaskStatuses(
   cursor = 0,
   priorityCourseId = "",
   context?: CleRefreshContext,
+  firstLoad = false,
 ) {
   const { candidates, ready } = taskStatusCandidates(tasks, { force, priorityCourseId });
   const statuses = new Map<string, CleTask>();
@@ -3053,8 +3054,8 @@ async function refreshTaskStatuses(
   let failedCount = 0;
   const unresolved = ready.filter((task) => !statuses.has(cachedTaskKey(task)));
   const selection = selectReadyTaskStatusTargets(unresolved, { force, cursor });
-  const results = await mapWithConcurrency(
-    selection.targets,
+  const checkBatch = (targets: CleTask[]) => mapWithConcurrency(
+    targets,
     SYNC_CONCURRENCY,
     async (task): Promise<TaskStatusFetchResult> => {
       try {
@@ -3070,6 +3071,14 @@ async function refreshTaskStatuses(
       }
     },
   );
+  const results = await checkBatch(selection.targets);
+  // Reuse the course evidence and deadline. Never rotate, repeat a failed read
+  // or bypass the normal retry window to complete an initial batch.
+  if (firstLoad && !force && unresolved.length > results.length &&
+      results.every(entry => entry.verified) && !context?.ownerConflict &&
+      refreshRemaining(context) > 0) {
+    results.push(...await checkBatch(unresolved.slice(results.length, MAX_STATUS_TASK_LIMIT)));
+  }
   for (const entry of results) {
     const { task, verified, error } = entry;
     if (verified) {
@@ -3767,6 +3776,15 @@ export async function refreshCle(
       isFresh(clePartUpdatedAt(previous, "taskStatusesUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASK_STATUSES_TTL_MS);
     const activeCourses = options.activeCourses || [];
     const courseFailure = readFailureState(CLE_COURSES_FAILURE_KEY);
+    // A cached membership and a gradebook queried by userId do not establish
+    // who is signed in. Verify the current session before resuming its tasks.
+    if (coursesFresh && previous.ownerHash && previous.taskStatusPendingCount &&
+        courseFailure.nextRetryAt <= Date.now() && selectTaskStatusTargets(previous.tasks, { force: false }).targets.length) {
+      await fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
+      if (!context.ownerHash || context.ownerHash !== previous.ownerHash) {
+        return { ...storedPrevious, warnings: ["利用者を確認できないため、以前のデータを保持しました。"] };
+      }
+    }
     const coursesPromise = coursesFresh || (!force && courseFailure.nextRetryAt > Date.now())
       ? Promise.resolve({
         courses: previous?.courses || [],
@@ -3968,6 +3986,7 @@ export async function refreshCle(
         previous?.taskStatusCursor || 0,
         resolvedCourses.find((course) => courseMatchesCode(course, options.priorityCourseCode))?.courseId,
         context,
+        !clePartUpdatedAt(previous, "tasksUpdatedAt"),
       ),
     );
     const announcementPromise = scopeAndTasks.then(async ({ courses, resolvedCourses, tasks }) => {

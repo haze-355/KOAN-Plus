@@ -1977,7 +1977,11 @@ describe("CLE status lookup", () => {
     return { paths, run: (previous?: CleData, force = true) => refreshCle(previous, 1, undefined, force, { activeCourses: [active] }) };
   }
 
-  function stubGradebookCourses(courseCount: number, rows: (index: number) => unknown[]) {
+  function stubGradebookCourses(
+    courseCount: number,
+    rows: (index: number) => unknown[],
+    attempts = () => cleList([{ status: "InProgress" }]),
+  ) {
     const memberships = Array.from({ length: courseCount }, (_, index) => ({
       courseId: `gradebook-course-${String(index).padStart(2, "0")}`,
       userId,
@@ -1999,7 +2003,7 @@ describe("CLE status lookup", () => {
         expect(url.searchParams.get("fields")).toBe("id,title,body,created");
         return cleList([]);
       }
-      if (url.pathname.endsWith("/attempts")) return cleList([{ status: "InProgress" }]);
+      if (url.pathname.endsWith("/attempts")) return attempts();
       return cleList([]);
     });
     return {
@@ -2038,6 +2042,64 @@ describe("CLE status lookup", () => {
     expect(paths()).toHaveLength(17);
   });
 
+  function individualRows(count: number) {
+    return Array.from({ length: count }, (_, index) =>
+      studentRow(`individual-${index}`, { displayGrade: null, submissionStatus: { status: "DRAFT" } }));
+  }
+
+  it("finishes the five remaining attempts on first load without repeating the first six", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(11));
+    const result = await run();
+    expect(result).toMatchObject({ taskStatusPendingCount: 0, warnings: [] });
+    expect(result.tasks.filter(task => task.status === "一時保存")).toHaveLength(11);
+    const attempts = paths().filter(path => path.endsWith("/attempts"));
+    expect(attempts).toHaveLength(11);
+    expect(new Set(attempts).size).toBe(11);
+    expect(paths().filter(path => path.endsWith("/gradebook/grades"))).toHaveLength(1);
+    expect(isCleCacheFresh(result)).toBe(true);
+  });
+
+  it("does not extend the first batch when a submission could not be verified", async () => {
+    stubLocalStorage();
+    let calls = 0;
+    const { run } = stubGradebookCourses(1, () => individualRows(11), () =>
+      ++calls === 1 ? cleResponse({}) : cleList([{ status: "InProgress" }]));
+    const result = await run();
+    expect(calls).toBe(6);
+    expect(result.taskStatusPendingCount).toBe(6);
+    expect(result.warnings).toContain("課題状態: 1件の取得に失敗しました");
+  });
+
+  it("resumes only the unverified assignments after a bounded first load", async () => {
+    const storage = stubLocalStorage();
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(17));
+    const first = await run();
+    expect(first.taskStatusPendingCount).toBe(5);
+    expect(isCleCacheFresh(first)).toBe(false);
+    storage.delete("koan-plus-cle-refresh-attempt-v1");
+    const next = await run(first);
+    expect(next).toMatchObject({ taskStatusPendingCount: 0, warnings: [] });
+    const attempts = paths().filter(path => path.endsWith("/attempts"));
+    expect(attempts).toHaveLength(17);
+    expect(new Set(attempts).size).toBe(17);
+  });
+
+  it("does not read the remaining attempts under a different account", async () => {
+    const storage = stubLocalStorage();
+    const { memberships, paths, run } = stubGradebookCourses(1, () => individualRows(13));
+    const first = await run();
+    expect(first.taskStatusPendingCount).toBe(1);
+    memberships[0].userId = "synthetic-other-account";
+    storage.delete("koan-plus-cle-refresh-attempt-v1");
+    const start = paths().length;
+    const next = await run(first);
+    expect(paths().slice(start)).toEqual(["/learn/api/public/v1/users/me/courses"]);
+    expect(next.tasks).toEqual(first.tasks);
+    expect(next.taskStatusPendingCount).toBe(1);
+    expect(next.warnings?.join()).toContain("利用者");
+  });
+
   it.each([[6, false], [12, true]] as const)("caps individual attempts at %i when force is %s", async (limit, force) => {
     stubLocalStorage();
     const { paths, run } = stubGradebookCourses(3, (courseIndex) => [
@@ -2053,7 +2115,7 @@ describe("CLE status lookup", () => {
         };
       }),
     ]);
-    const result = await run(undefined, force);
+    const result = await run({ ...EMPTY_CLE_DATA, tasksUpdatedAt: new Date(0).toISOString() }, force);
     const attemptPaths = (reads: string[]) => reads.filter((path) => path.endsWith("/attempts"));
     const firstReads = paths();
     const firstAttempts = attemptPaths(firstReads);

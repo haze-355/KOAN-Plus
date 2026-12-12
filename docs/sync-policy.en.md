@@ -45,7 +45,10 @@ expensive synchronization tasks.
   the assignment list and helps verify statuses. Each refresh checks bulk
   gradebook evidence for up to 12 courses and updates every eligible assignment
   it can verify from those results. Individual checks such as attempt history
-  are limited to six assignments on normal refreshes and 12 on forced refreshes.
+  are limited to six assignments on normal refreshes and 12 on initial or forced
+  refreshes. On first load, a second batch runs only if all six checks succeeded
+  and time remains. When resuming pending checks with a cached course list and
+  a known account, one membership record confirms the current user.
   These reads use GET only.
   Normal refreshes inspect assignments due between 30 days ago and 14 days
   ahead, plus assignments without a due date. Submitted work remains eligible
