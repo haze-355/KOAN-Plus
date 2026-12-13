@@ -77,7 +77,7 @@ function fixture() {
   };
 }
 
-async function seed(page: Page, value = fixture(), now = demoNow) {
+async function seed(page: Page, value = fixture(), now = demoNow, waitUntil: "load" | "commit" = "load") {
   if (now) await page.clock.setFixedTime(new Date(now));
   await page.addInitScript((caches) => {
     for (const [key, object] of Object.entries(caches)) localStorage.setItem(key, JSON.stringify(object));
@@ -91,14 +91,13 @@ async function seed(page: Page, value = fixture(), now = demoNow) {
       } } },
     });
   }, value.caches);
-  await page.goto("/");
+  await page.goto("/", { waitUntil });
 }
 
 const nav = (page: Page, name: string) => page.getByRole("navigation", { name: "画面切替" }).getByRole("button", { name, exact: true });
 
 for (const [field, teacherAndRoom, period] of [
   ["room", "担当教員 / 合成キャンパス共同学習スペース（第５教室）", "月2,水3"],
-  ["period", "担当教員 / A101", "月2,火3,水4,木5,金6"],
   ["teacher", "合成教員甲・合成教員乙・合成教員丙・合成教員丁 / A101", "月2"],
   ["all", `${"LongName".repeat(8)} / ${"LongRoom".repeat(8)}`, "月2,火3,水4,木5,金6,土1"],
 ]) {
@@ -117,7 +116,7 @@ for (const [field, teacherAndRoom, period] of [
       return new Set([...range.getClientRects()].map(rect => rect.top)).size;
     }));
     if (field === "all") expect(lines.every(count => count > 1)).toBe(true);
-    else expect(lines).toEqual([1, 1, 1]);
+    else expect(lines).toEqual([1, 1]);
     expect(await meta.evaluate(element => [element, ...element.querySelectorAll("dd, dl, dt")].every(
       node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
   });
@@ -434,36 +433,44 @@ test("pressing navigation and day buttons leaves a single moving highlight", asy
   }
 });
 
-test("filters transfer one fill and underlined tabs stay clear during a press", async ({ page }) => {
+test("filter pills slide while rows transfer their fill and underlined tabs stay clear", async ({ page }) => {
   await seed(page);
   const clear = "rgba(0, 0, 0, 0)";
-  const check = async (selector: string, underline = false) => {
+  await page.addStyleTag({ content: ".task-status-tabs { --motion-move: 30s linear; }" });
+  const check = async (selector: string, kind: "row" | "pill" | "underline" = "row") => {
     const buttons = page.locator(selector);
     const target = buttons.nth(1);
     await target.hover();
     await page.mouse.down();
     expect(await target.evaluate(el => getComputedStyle(el).backgroundColor)).toBe(clear);
     await page.mouse.up();
-    await expect(target).toHaveAttribute(underline ? "aria-selected" : "aria-pressed", "true");
+    await expect(target).toHaveAttribute(kind === "underline" ? "aria-selected" : "aria-pressed", "true");
     const fills = await buttons.evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor));
-    expect(fills.filter(color => color !== clear)).toHaveLength(underline ? 0 : 1);
+    expect(fills.filter(color => color !== clear)).toHaveLength(kind === "row" ? 1 : 0);
+    if (kind === "pill") {
+      await expect.poll(() => target.evaluate(button => {
+        const group = button.parentElement!;
+        return group.getAnimations({ subtree: true }).some(animation =>
+          animation instanceof CSSTransition && animation.transitionProperty === "transform");
+      })).toBe(true);
+    }
     expect(fills[0]).toBe(clear);
   };
   await page.getByRole("button", { name: /連絡一覧/ }).click();
-  await check(".contact-filters button");
+  await check(".contact-filters button", "pill");
   await nav(page, "授業").click();
   await page.locator(".weekly-course-button").first().click();
-  await check(".pane-tabs button", true);
+  await check(".pane-tabs button", "underline");
   for (const name of ["課題", "掲示"]) {
     await nav(page, name).click();
-    await check(".task-status-tabs button");
+    await check(".task-status-tabs button", "pill");
     await check(".task-option");
   }
   await nav(page, "成績").click();
   await check(".grade-group-button");
-  await check(".pane-tabs button", true);
+  await check(".pane-tabs button", "underline");
   await nav(page, "設定").click();
-  await check(".preferences-nav button", true);
+  await check(".preferences-nav button", "underline");
 });
 
 test("selection markers follow rapid changes and resize without moving controls", async ({ page }) => {
@@ -482,7 +489,12 @@ test("selection markers follow rapid changes and resize without moving controls"
   await marker(".home-week");
   await page.locator(".home-week button").last().click();
   await marker(".home-week");
-  await nav(page, "課題").click();
+  await nav(page, "掲示").click();
+  const filters = page.locator(".task-status-tabs");
+  await marker(".task-status-tabs");
+  await filters.locator("button").nth(1).click();
+  await filters.locator("button").last().click();
+  await marker(".task-status-tabs");
   await nav(page, "成績").click();
   await marker(".app-nav");
   await page.locator("#grades-tab-categories").press("End");
@@ -490,7 +502,10 @@ test("selection markers follow rapid changes and resize without moving controls"
   await page.setViewportSize({ width: 900, height: 760 });
   await marker(".app-nav");
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await nav(page, "授業").click();
+  await nav(page, "掲示").click();
+  await filters.locator("button").nth(1).press("Enter");
+  await marker(".task-status-tabs");
+  expect(await filters.evaluate(el => getComputedStyle(el, "::before").transitionDuration)).toBe("0s");
   await marker(".app-nav");
   expect(await page.locator(".app-nav").evaluate(el => getComputedStyle(el, "::before").transitionDuration)).toBe("0s");
 });
@@ -536,15 +551,19 @@ test("reveal only the changed results, never replay a search or stack animations
   await nav(page, "成績").click();
   await page.locator(".grade-group-button").nth(1).click();
   expect(await count("#grade-group-detail")).toBe(1);
+  await expect(page.locator("#grade-group-detail")).toHaveCSS("transform", "none");
 });
 
 test("grade tabs remain keyboard accessible during a reveal and respect reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await seed(page);
   // Keep the reveal in flight without relying on the speed of the test runner.
-  await page.addStyleTag({ content: ".desktop-grades > [role=tabpanel] { animation-play-state: paused; }" });
+  await page.addStyleTag({ content: ".grade-metrics, .desktop-grades > [role=tabpanel] { animation-play-state: paused; }" });
   await nav(page, "成績").click();
   const panel = page.getByRole("tabpanel");
+  const metrics = page.locator(".grade-metrics");
+  await expect(metrics).toHaveCSS("animation-name", "content-reveal");
+  await expect(metrics).toHaveCSS("transform", "none");
   await expect(panel).toHaveCSS("animation-name", "content-reveal");
   await expect(panel).toHaveCSS("transform", "none");
   await page.locator("#grades-tab-categories").press("ArrowRight");
@@ -553,6 +572,72 @@ test("grade tabs remain keyboard accessible during a reveal and respect reduced 
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(panel).toHaveCSS("animation-name", "none");
   await expect(panel).toHaveCSS("opacity", "1");
+});
+
+test("header hover moves only icons and respects reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await seed(page);
+  const theme = page.locator(".theme-toggle-btn");
+  const stars = theme.locator(".moon-star");
+  const star = stars.first();
+  await expect(star).toHaveCSS("opacity", "0");
+  const refresh = page.locator(".update-group > .header-action");
+  const courses = page.locator(".app-nav button").filter({ has: page.locator(".nav-sheet") });
+  for (const button of [page.locator(".app-nav button").first(), courses, refresh, theme]) {
+    const bounds = await button.boundingBox();
+    await button.hover();
+    await expect.poll(() => button.locator("svg").evaluate(svg =>
+      svg.getAnimations({ subtree: true }).length)).toBeGreaterThan(0);
+    expect(await button.boundingBox()).toEqual(bounds);
+  }
+  await expect(theme.locator(".moon-crescent")).toHaveCSS("animation-name", "moon-rock");
+  await expect(stars).toHaveCount(3);
+  expect(await stars.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).animationDelay)))
+    .toEqual(["0s", "0.12s", "0.24s"]);
+  await theme.locator(".moon").evaluate(svg =>
+    Promise.all(svg.getAnimations({ subtree: true }).map(animation => animation.finished)).then(() => undefined));
+  expect(await theme.evaluate(button => button.matches(":hover"))).toBe(true);
+  await expect(theme.locator(".moon-crescent")).toHaveCSS("transform", "none");
+  expect(await stars.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).opacity)))
+    .toEqual(["0", "0", "0"]);
+  await theme.click();
+  const rays = theme.locator(".sun path");
+  await expect(rays).toHaveCount(8);
+  await expect(rays.first()).toHaveCSS("animation-name", "sun-ray");
+  const delays = await rays.evaluateAll(paths => paths.map(path => parseFloat(getComputedStyle(path).animationDelay)));
+  expect(delays.every((delay, i) => !i || delay > delays[i - 1])).toBe(true);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(theme.locator(".sun")).toHaveCSS("transform", "none");
+  await expect(rays.first()).toHaveCSS("animation-name", "none");
+  await courses.hover();
+  await expect(courses.locator(".nav-sheet")).toHaveCSS("animation-name", "none");
+  await refresh.hover();
+  await expect(refresh.locator("svg")).toHaveCSS("animation-name", "none");
+  await theme.click();
+  await expect(star).toHaveCSS("opacity", "0");
+  await expect(theme.locator(".moon-crescent")).toHaveCSS("animation-name", "none");
+  await expect(stars.last()).toHaveCSS("animation-name", "none");
+});
+
+test("theme toggle crossfades the whole page and respects reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await seed(page);
+  const button = page.locator(".theme-toggle-btn");
+  const root = page.locator("html");
+  const supported = await page.evaluate(() => !!document.startViewTransition);
+  await page.addStyleTag({ content: "::view-transition-new(root) { animation-duration: 30s; }" });
+  const fading = () => page.evaluate(() => document.getAnimations().some(animation =>
+    (animation.effect as KeyframeEffect)?.pseudoElement === "::view-transition-new(root)"));
+  await button.click();
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(button).toHaveAccessibleName("ライトモードに切り替え");
+  if (supported) await expect.poll(fading).toBe(true);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect.poll(fading).toBe(false);
+  await button.click();
+  await expect(root).toHaveAttribute("data-theme", "light");
+  expect(await fading()).toBe(false);
+  expect(await page.evaluate(() => localStorage.getItem("koan-plus-theme"))).toBe("light");
 });
 
 test("startup respects dark theme and reduced motion while the app loads", async ({ page }) => {
@@ -565,7 +650,8 @@ test("startup respects dark theme and reduced motion while the app loads", async
     await route.continue();
   });
   try {
-    await seed(page);
+    // Firefox waits for the deliberately blocked module before firing load.
+    await seed(page, fixture(), demoNow, "commit");
     const startup = page.locator('[data-theme="dark"] .startup');
     await expect(startup).toContainText("KOAN Plus を読み込んでいます…");
     await expect(startup).toHaveCSS("display", "grid");
@@ -699,6 +785,29 @@ test("a week crossing the previous month offers no retry for days missing from t
   await expect(schedule.getByRole("button", { name: /取得|再試行/ })).toHaveCount(0);
   await schedule.getByRole("button", { name: /10月1日/ }).click();
   await expect(schedule.getByText("選択した日の授業はありません")).toBeVisible();
+});
+
+test("GPA chart stretches to the pane without scaling its labels or markers", async ({ page }) => {
+  await seed(page);
+  await nav(page, "成績").click();
+  await page.locator("#grades-tab-gpa").click();
+  const chart = page.locator(".gpa-chart svg");
+  for (const width of [1440, 1024, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect.poll(() => chart.evaluate(svg => {
+      const pane = svg.closest(".gpa-trend")!.getBoundingClientRect();
+      const box = svg.getBoundingClientRect();
+      return box.height > 320 && Math.abs(pane.bottom - box.bottom) <= 2;
+    })).toBe(true);
+    await expect(chart.locator(".gpa-value").first()).toHaveCSS("font-size", "14px");
+    await expect(chart.locator(".gpa-label").first()).toHaveCSS("font-size", "12px");
+    await expect(chart.locator(".gpa-term-line").first()).toHaveCSS("stroke-width", "2px");
+    await expect.poll(() => chart.evaluate(svg => {
+      const point = svg.querySelectorAll("circle");
+      const last = point[point.length - 1].getBoundingClientRect();
+      return [Math.round(last.width), Math.round(svg.getBoundingClientRect().right - last.right)];
+    })).toEqual([8, 56]);
+  }
 });
 
 test("many legacy GPA rows keep source values while the chart plots the available half-year results", async ({ page }, testInfo) => {
@@ -887,13 +996,106 @@ for (const [time, period, expected] of [
   });
 }
 
-test("task and grade list headings use the desktop type scale", async ({ page }) => {
+test("extension body defaults do not shrink course or grade tabs", async ({ page }) => {
+  await seed(page);
+  // Simulate the lower-priority font Chrome supplies on extension pages.
+  await page.addStyleTag({ content: ":where(body) { font-size: 75%; }" });
+  await expect(page.locator("body")).toHaveCSS("font-size", "14px");
+  await nav(page, "授業").click();
+  await page.locator(".weekly-course-button").first().click();
+  await expect(page.locator(".desktop-course-detail .pane-tabs button").first()).toHaveCSS("font-size", "14px");
+  const count = page.locator(".pane-tabs small").first();
+  expect(await count.evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(12);
+  await nav(page, "成績").click();
+  await expect(page.locator(".desktop-grades .pane-tabs button").first()).toHaveCSS("font-size", "14px");
+});
+
+test("tasks and notices align their sidebars, filters, list headers and rows", async ({ page }) => {
+  await seed(page);
+  const layout = async (name: string) => {
+    await nav(page, name).click();
+    const panes = page.locator(".group-panes");
+    await expect(panes.locator(".task-row, .desktop-notice-row").first()).toBeVisible();
+    return panes.evaluate(root => {
+      const rect = (selector: string) => root.querySelector(selector)!.getBoundingClientRect();
+      const heading = rect(".task-sidebar h2");
+      const all = rect(".task-sidebar > .task-option");
+      const filters = rect(".task-status-tabs");
+      const row = rect(".task-row, .desktop-notice-row");
+      return {
+        sidebar: rect(".task-sidebar").width,
+        heading: heading.height, all: all.height,
+        aligned: heading.bottom === filters.top && all.bottom === filters.bottom,
+        header: rect(".task-section h3, .desktop-notice-columns").height,
+        search: rect(".desktop-search").x, firstRow: row.y, height: row.height,
+        subject: rect(".task-detail .row-subject").x, arrow: rect(".task-detail .destination-icon").right,
+      };
+    });
+  };
+  for (const width of [1460, 1024]) {
+    await page.setViewportSize({ width, height: 820 });
+    const tasks = await layout("課題");
+    expect(tasks).toMatchObject({ sidebar: Math.min(300, width / 4), heading: 58, all: 49, header: 40, aligned: true });
+    expect(await layout("掲示")).toEqual(tasks);
+  }
+});
+
+test("task headings use the desktop type scale", async ({ page }) => {
   await seed(page);
   await nav(page, "課題").click();
   await expect(page.locator("#task-course-title")).toHaveCSS("line-height", "24px");
   await expect(page.locator(".task-section h3").first()).toHaveCSS("line-height", "16px");
+});
+
+test("grade headings and column labels stay in place while rows scroll", async ({ page }) => {
+  await page.setViewportSize({ width: 1050, height: 410 });
+  await seed(page);
   await nav(page, "成績").click();
-  await expect(page.locator("#grade-group-title")).toHaveCSS("line-height", "24px");
+  const check = async (selector: string) => {
+    const scroll = page.locator(selector);
+    const heading = page.locator(".grade-detail-heading");
+    const column = scroll.getByRole("columnheader").first();
+    const before = await heading.boundingBox();
+    const top = (await column.boundingBox())!.y;
+    expect(top).toBeCloseTo(before!.y + before!.height, 0);
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    expect(await heading.boundingBox()).toEqual(before);
+    expect((await column.boundingBox())!.y).toBeCloseTo(top, 0);
+    await expect(scroll.locator("tbody tr").last()).toBeInViewport();
+  };
+  await check("#grade-group-detail");
+  await page.locator(".grade-group-button").nth(1).click();
+  await expect(page.locator("#grade-group-detail")).toHaveJSProperty("scrollTop", 0);
+  await page.goBack();
+  await expect.poll(() => page.locator("#grade-group-detail").evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await page.locator("#grades-tab-history").click();
+  await check("#grade-history-detail");
+});
+
+test("grade tabs share the sidebar width and show half-year GPA and filterable history", async ({ page }) => {
+  await seed(page);
+  await nav(page, "成績").click();
+  await expect(page.locator(".grade-group-list h2")).toHaveCount(0);
+  const tabs = page.locator(".desktop-grades .pane-tabs");
+  const list = await page.locator(".grade-group-list").boundingBox();
+  const bar = await tabs.boundingBox();
+  expect(bar!.width).toBeCloseTo(list!.width, 0);
+  expect(bar!.y + bar!.height).toBeCloseTo(list!.y, 0);
+  for (const tab of await tabs.getByRole("tab").all()) {
+    await expect(tab).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    expect(Math.abs((await tab.boundingBox())!.width - bar!.width / 3)).toBeLessThan(1);
+  }
+  await page.locator("#grades-tab-gpa").click();
+  await expect(page.locator(".gpa-label")).toHaveText(["2024春・夏", "2024秋・冬", "2025春・夏", "2025秋・冬", "2026春・夏", "2026秋・冬"]);
+  await page.locator("#grades-tab-history").click();
+  const years = page.getByRole("region", { name: "年度" });
+  await years.getByRole("button", { name: /^2025/ }).click();
+  const rows = page.locator(".grade-history-table tbody tr");
+  const expectedYears = demo.grades.history.filter(item => item.year === "2025").map(item => item.year);
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(expectedYears);
+  await years.getByRole("button", { name: /^すべて/ }).click();
+  await expect(rows).toHaveCount(demo.grades.history.length);
 });
 
 test("task panes combine course and status, follow search and open the matching course", async ({ page }, testInfo) => {
@@ -1015,7 +1217,7 @@ test("home opens new undated tasks and narrow panes retain their own scroll", as
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("narrow-course.png") });
 });
 
-test("home and weekly details share the toolbar and official title while lists stay compact", async ({ page }) => {
+test("home and weekly details share the toolbar and compact timetable title", async ({ page }) => {
   const value = fixture();
   const title = "【社会】特殊講義（合成地域研究）【旧→合成演習】";
   const { koan, cle } = value.data;
@@ -1029,7 +1231,8 @@ test("home and weekly details share the toolbar and official title while lists s
   const detail = page.locator(".desktop-course-detail");
   const back = detail.getByRole("button", { name: "授業詳細を閉じる", exact: true });
   const toolbar = async () => {
-    await expect(heading).toHaveText(title);
+    await expect(heading).toHaveText("合成地域研究");
+    await expect(detail.locator(".desktop-course-meta dt")).toHaveText(["教室", "教員"]);
     await expect(detail).toHaveCSS("animation-name", "none");
     await expect(back).toBeVisible();
     return detail.evaluate(panel => {
@@ -1280,6 +1483,42 @@ test("notice empty state removes genre and scope together but retains the query 
   await expect(reset).toHaveCount(0);
 });
 
+test("long lists keep keyboard focus, search and selection across offscreen blocks", async ({ page }) => {
+  const value = fixture();
+  const list = value.caches[CLE_MATERIALS_CACHE_KEY]["demo-intensive"];
+  list.materials = Array.from({ length: 160 }, (_, i) => ({
+    ...list.materials[0], id: String(i), attachmentId: String(i), fileName: `file-${i}.pdf`, title: `資料${i}`,
+  }));
+  value.data.cle.tasks = Array.from({ length: 160 }, (_, i) => ({
+    ...value.data.cle.tasks[0], id: String(i), title: `演習${i}`, status: "未着手", dueAt: null,
+  }));
+  await seed(page, value);
+  await nav(page, "課題").click();
+  const tasks = page.locator(".task-section .task-row");
+  await expect(tasks).toHaveCount(160);
+  await tasks.last().focus();
+  await expect(tasks.last()).toBeInViewport();
+  await page.getByRole("textbox", { name: /課題名・科目名/ }).fill("演習159");
+  await expect(tasks).toHaveCount(1);
+  await expect(tasks).toHaveText(/演習159/);
+
+  await nav(page, "授業").click();
+  await page.getByRole("button", { name: new RegExp(intensive) }).click();
+  const files = page.locator(".materials-list");
+  const check = (i: number) => files.getByLabel(`選択 file-${i}.pdf`, { exact: true });
+  await check(0).check();
+  await check(159).check();
+  await expect(page.getByRole("button", { name: "選択した2件をダウンロード" })).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await expect(files.locator(".material-row button").nth(158)).toBeFocused();
+  await expect(check(0)).toBeChecked();
+  await expect(check(159)).toBeInViewport();
+  await page.getByRole("tab", { name: /^資料/ }).focus();
+  await nav(page, "ホーム").click();
+  await page.goBack();
+  await expect.poll(() => files.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+});
+
 test("material failures stay visible and retries preserve paths without restarting successful files", async ({ page }) => {
   const value = fixture();
   const list = value.caches[CLE_MATERIALS_CACHE_KEY]["demo-intensive"];
@@ -1339,7 +1578,7 @@ test("material failures stay visible and retries preserve paths without restarti
   await row.getByRole("button").click();
   await expect(row.getByRole("alert")).toContainText("ダウンロード履歴");
   await expect(row.getByRole("status")).toHaveCount(0);
-  await expect(row.getByRole("button")).toHaveText("保存");
+  await expect(row.getByRole("button")).toHaveAccessibleName("資料19をダウンロード");
 });
 
 test("material batches respect the worker limit and retry only the failure across chunks", async ({ page }) => {
@@ -1424,27 +1663,24 @@ test("empty lists stay centered below their controls", async ({ page }) => {
   await nav(page, "掲示").click();
   await centered(".notice-list-section");
   await nav(page, "成績").click();
-  await centered(".grade-group-list", "h2");
+  await centered(".grade-group-list");
   await page.locator("#grades-tab-gpa").click();
   await centered(".desktop-grades", ".pane-tabs");
   await page.locator("#grades-tab-history").click();
   await centered(".desktop-grades", ".pane-tabs");
 });
 
-test("course history expands and collapses like settings details", async ({ page }) => {
+test("course history expands and collapses", async ({ page }) => {
   const value = fixture();
   value.data.koan.changes.push({ date: "2026-09-28", type: "休講", course: "データサイエンス入門", period: "2" });
   await seed(page, value);
   await nav(page, "授業").click();
   await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
-  for (const selector of [".course-change-history", ".credential-details"]) {
-    if (selector === ".credential-details") await nav(page, "設定").click();
-    const details = page.locator(selector);
-    await details.locator("summary").press("Enter");
-    await expect(details).toHaveJSProperty("open", true);
-    await details.locator("summary").click();
-    await expect(details).toHaveJSProperty("open", false);
-  }
+  const details = page.locator(".course-change-history");
+  await details.locator("summary").press("Enter");
+  await expect(details).toHaveJSProperty("open", true);
+  await details.locator("summary").click();
+  await expect(details).toHaveJSProperty("open", false);
 });
 
 test("task reset clears both filters, keeping search and browser history", async ({ page }) => {
@@ -1511,4 +1747,30 @@ test("next class from Sunday moves forward across the week", async ({ page }) =>
   await expect(panel.getByRole("button", { name: /10月12日/ })).toHaveAttribute("aria-pressed", "true");
   await panel.getByText("今日に戻る").click();
   await expect(panel.getByRole("button", { name: /10月5日/ })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("weekly courses distinguish hover, press and selection without moving the cell", async ({ page }) => {
+  await seed(page);
+  await nav(page, "授業").click();
+  const course = page.locator(".weekly-course-button").first();
+  const fill = () => course.evaluate(el => getComputedStyle(el).backgroundColor);
+  const idle = await fill();
+  const bounds = await course.boundingBox();
+  await course.hover();
+  await expect(course).not.toHaveCSS("box-shadow", "none");
+  await course.evaluate(async el => { await Promise.all(el.getAnimations().map(a => a.finished)); });
+  const hovered = await fill();
+  expect(hovered).not.toBe(idle);
+  await page.mouse.down();
+  expect(await fill()).not.toBe(hovered);
+  await page.mouse.up();
+  await expect(course).toHaveAttribute("aria-pressed", "true");
+  await page.mouse.move(0, 0);
+  await expect(course).toHaveCSS("background-color", idle);
+  await expect(course).toHaveCSS("box-shadow", /2px/);
+  expect(await course.boundingBox()).toEqual(bounds);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await course.hover();
+  await expect(course).toHaveCSS("transition-duration", "0s");
+  expect(await fill()).toBe(hovered);
 });

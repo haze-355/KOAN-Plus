@@ -1,4 +1,4 @@
-import { memoryArea as policyArea } from "./helpers/background.mjs";
+import { backgroundHarness, memoryArea as policyArea } from "./helpers/background.mjs";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import vm from "node:vm";
@@ -497,6 +497,45 @@ describe("CLE document waiting", () => {
 describe("authentication content script load", () => {
   const contentSource = readFileSync("public/auth-content.js", "utf8");
 
+  it.each(["interactive", "loading"])("fills immediately but waits for the task after load (%s)", async readyState => {
+    vi.useFakeTimers();
+    class Input {
+      get value() { return this.text ?? ""; }
+      set value(value) { this.text = value; }
+      dispatchEvent() {}
+      closest() { return null; }
+    }
+    const user = new Input(), password = new Input(), button = new Input();
+    const window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+    window.top = window;
+    const actions = [];
+    const sendMessage = async ({ type }) => {
+      actions.push(type);
+      return { ok: true, credentials: { id: "fixture", password: "synthetic" }, autoSubmit: true };
+    };
+    const document = {
+      readyState, getElementById: key => ({ USER_ID: user, USER_PASSWORD: password })[key],
+      querySelector: () => button,
+    };
+    vm.runInNewContext(contentSource, {
+      window, document, URL, Event, HTMLInputElement: Input,
+      chrome: { runtime: { sendMessage } }, location: { origin: "https://ou-idp.auth.osaka-u.ac.jp" },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(user.value).toBe("fixture");
+    expect(password.value).toBe("synthetic");
+    expect(actions).toEqual(["auth-credentials"]);
+    user.value = " fixture ";
+    document.readyState = "complete";
+    window.dispatchEvent(new Event("load"));
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(actions).toEqual(["auth-credentials"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(actions).toEqual(["auth-credentials", "auth-submit-idp"]);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(actions).toEqual(["auth-credentials", "auth-submit-idp"]);
+  });
+
   it.each(["empty", "temporary", "conflicting"])("uses only the supplied credential response (%s)", async source => {
     vi.useFakeTimers();
     const values = { id: "fixture", password: "synthetic" };
@@ -607,6 +646,76 @@ describe("authentication content script load", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(sendMessage.mock.calls.map(([message]) => message.type)).toEqual(["auth-mfa-register-auto-tab"]);
     expect(readText).toHaveBeenCalledOnce();
+  });
+});
+
+describe("IdP page initialization and password reservations", () => {
+  async function start(outcome) {
+    vi.useFakeTimers();
+    const location = new URL("https://ou-idp.auth.osaka-u.ac.jp/idp/fixture");
+    const events = new EventTarget();
+    const page = vm.createContext({
+      location, document: { readyState: "interactive", querySelector: () => null },
+      Date, setTimeout, clearTimeout,
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      _submitCtrl: outcome !== "waiting",
+      LoginSubmit: vi.fn(() => {
+        if (outcome === "throw") throw new Error("synthetic failure");
+        if (outcome !== "noop") page._submitCtrl = false;
+      }),
+    });
+    let injected;
+    const ready = new Promise(resolve => { injected = resolve; });
+    const { context } = backgroundHarness({ execute: async ({ func, args, world }) => {
+      expect(world).toBe("MAIN");
+      const action = vm.runInContext(`(${func})`, page)(...args);
+      injected();
+      return [{ result: await action }];
+    } });
+    const state = vm.runInContext("requestState", context);
+    const result = context.authResponse({ type: "auth-submit-idp" }, { ...sender, url: location.href, tab: { id: 17 }, frameId: 0 });
+    await Promise.race([ready, result]);
+    return { page, events, state, result };
+  }
+
+  it("waits for the initializer and retains the reservation only after true changes to false", async () => {
+    const { page, events, state, result } = await start("waiting");
+    await vi.advanceTimersByTimeAsync(100);
+    const pending = await state.pending();
+    expect(pending).toMatchObject({ tabId: 17 });
+    expect(page.LoginSubmit).not.toHaveBeenCalled();
+    page.document.readyState = "complete";
+    events.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.LoginSubmit).not.toHaveBeenCalled();
+    page._submitCtrl = true;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await result).toEqual({ ok: true, started: true, method: "LoginSubmit" });
+    expect(page.LoginSubmit).toHaveBeenCalledExactlyOnceWith("ログイン");
+    expect(page._submitCtrl).toBe(false);
+    expect(await state.pending()).toEqual(pending);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("releases a timed out reservation without calling LoginSubmit", async () => {
+    const { page, events, state, result } = await start("waiting");
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(await state.pending()).toMatchObject({ tabId: 17 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toEqual({ ok: true, started: false, method: "submit-ctrl-not-ready" });
+    expect(await state.pending()).toBeFalsy();
+    page._submitCtrl = true;
+    events.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(page.LoginSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each(["noop", "throw"])("releases the reservation on LoginSubmit %s without fallback", async outcome => {
+    const { page, state, result } = await start(outcome);
+    expect(await result).toEqual({ ok: true, started: false, method: "LoginSubmit-noop" });
+    expect(page.LoginSubmit).toHaveBeenCalledOnce();
+    expect(await state.pending()).toBeFalsy();
   });
 });
 
@@ -812,7 +921,7 @@ describe("one-shot credential check", () => {
     expect(await context.prepareCheck(origin, values.id, values.password, "attempt", true)).toBe(true);
     expect(fields.USER_ID.value).toBe(values.id);
     expect(fields.USER_PASSWORD.value).toBe(values.password);
-    expect(context.submitIdp(origin, "detached")).toEqual({ started: true, method: "LoginSubmit" });
+    expect(await context.submitIdp(origin, "detached")).toEqual({ started: true, method: "LoginSubmit" });
     expect(LoginSubmit).toHaveBeenCalledOnce();
     fields.USER_ID.value = "";
     fields.USER_PASSWORD.value = "";
@@ -902,14 +1011,26 @@ describe("one-shot credential check", () => {
     if (["CC-04-F", "CC-04-G", "CC-04-I"].includes(code)) expect(fixture.fields.USER_ID.value).toBe("");
   });
 
-  it("uses the same official action but never falls back from a check to saved mode", () => {
+  it("blocks a credential check when the complete page never enables submission", async () => {
+    vi.useFakeTimers();
+    const { context, origin, LoginSubmit, prepare } = makeForm();
+    expect(await prepare()).toBe(true);
+    context.document.readyState = "complete";
+    context._submitCtrl = false;
+    const action = context.submitIdp(origin, "check");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await action).toEqual({ started: false, method: "submit-ctrl-not-ready" });
+    expect(LoginSubmit).not.toHaveBeenCalled();
+  });
+
+  it("uses the same official action but never falls back from a check to saved mode", async () => {
     const { context, origin, LoginSubmit, action } = makeForm();
     action.form = null;
-    expect(context.submitIdp(origin, "check").started).toBe(false);
-    expect(context.submitIdp(origin, undefined).started).toBe(false);
-    expect(context.submitIdp("https://example.invalid", "saved").started).toBe(false);
+    expect((await context.submitIdp(origin, "check")).started).toBe(false);
+    expect((await context.submitIdp(origin, undefined)).started).toBe(false);
+    expect((await context.submitIdp("https://example.invalid", "saved")).started).toBe(false);
     expect(LoginSubmit).not.toHaveBeenCalled();
-    expect(context.submitIdp(origin, "saved")).toEqual({ started: true, method: "LoginSubmit" });
+    expect(await context.submitIdp(origin, "saved")).toEqual({ started: true, method: "LoginSubmit" });
     expect(LoginSubmit).toHaveBeenCalledOnce();
   });
 
@@ -974,7 +1095,7 @@ describe("one-shot credential check", () => {
   it.each([true, false])("only reports the matching browser submission (Navigation API %s)", async withNavigation => {
     const { chrome, context, listeners, LoginSubmit, origin, prepare } = makeForm(withNavigation);
     expect(await prepare()).toBe(true);
-    expect(context.submitIdp(origin, "check")).toEqual({ started: true, method: "LoginSubmit" });
+    expect(await context.submitIdp(origin, "check")).toEqual({ started: true, method: "LoginSubmit" });
     expect(LoginSubmit).toHaveBeenCalledOnce();
     const event = { isTrusted: true, formData: new Map(Object.entries(values)), destination: { url: idp } };
     if (withNavigation) {
@@ -1054,5 +1175,383 @@ describe("one-shot credential check", () => {
     expect(await result).toBe("cancelled");
     expect(submit).not.toHaveBeenCalled();
     expect(chrome.tabs.remove).toHaveBeenCalledWith(17);
+  });
+});
+
+describe("late authentication controls", () => {
+  afterEach(() => vi.useRealTimers());
+  function delayed(flow) {
+    vi.useFakeTimers();
+    const observers = new Set();
+    class MutationObserver {
+      constructor(callback) { this.callback = callback; }
+      observe() { observers.add(this); }
+      disconnect() { observers.delete(this); }
+    }
+    class Element {
+      click = vi.fn();
+      classList = { contains: () => false };
+      closest() { return null; }
+    }
+    class Input extends Element {
+      get value() { return this.text || ""; }
+      set value(value) { this.text = value; }
+      dispatchEvent() {}
+    }
+    const elements = {};
+    const submit = Object.assign(new Input(), { disabled: flow === "idp", textContent: "大阪大学個人IDを持っている方" });
+    const sendMessage = vi.fn(async ({ type }) => {
+      if (type === "auth-totp" || type.startsWith("auth-submit")) throw new Error("lost acknowledgement");
+      if (sendMessage.mock.calls.length <= 2) throw new Error("transient read");
+      return { ok: true, enabled: true, autoSubmit: true, credentials: { id: "fixture", password: "synthetic" } };
+    });
+    const window = { addEventListener() {}, setTimeout, clearTimeout };
+    window.top = window;
+    vm.runInNewContext(readFileSync("public/auth-content.js", "utf8"), {
+      window, Event, Date, MutationObserver, HTMLElement: Element, HTMLInputElement: Input, crypto: webcrypto,
+      chrome: { runtime: { sendMessage } },
+      location: { origin: ["cle", "saml"].includes(flow) ? "https://www.cle.osaka-u.ac.jp" : "https://ou-idp.auth.osaka-u.ac.jp" },
+      document: {
+        documentElement: {}, title: "", body: { textContent: "認証コード" }, contains: () => true,
+        getElementById: key => elements[key], querySelector: key => elements[key], querySelectorAll: () => [],
+      },
+    });
+    const mutate = () => [...observers].forEach(observer => observer.callback());
+    const show = () => {
+      Object.assign(elements, {
+        idp: { USER_ID: new Input(), USER_PASSWORD: new Input(), 'input[name="cmdForm.Submit"]': submit },
+        cle: { user_id: new Input(), password: new Input(), "entry-login": submit },
+        saml: { loginsaml: submit },
+        otp: { OTP_CODE: new Input() },
+      }[flow]);
+      mutate();
+      mutate();
+    };
+    return { show, mutate, submit, observers, actions: () => sendMessage.mock.calls.map(([m]) => m.type) };
+  }
+
+  it.each(["saml", "cle", "idp", "otp"])("starts delayed %s once and retries only failed reads", async flow => {
+    const f = delayed(flow);
+    await vi.advanceTimersByTimeAsync(4900);
+    f.show();
+    await vi.advanceTimersByTimeAsync(400);
+    const read = flow === "saml" ? "auth-auto-login-state" : "auth-credentials";
+    const reads = [read, read, read];
+    if (flow === "idp") {
+      expect(f.actions()).toEqual(reads);
+      f.submit.disabled = false;
+      f.mutate();
+    }
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.actions()).toEqual(flow === "otp" ? ["auth-totp"] : flow === "saml" ? reads : [...reads, "auth-submit-" + flow]);
+    if (flow === "saml") expect(f.submit.click).toHaveBeenCalledOnce();
+    expect(f.observers.size).toBe(0);
+  });
+
+  it("stops waiting after five seconds or 2.5 seconds of disabled submit", async () => {
+    const missing = delayed("cle");
+    await vi.advanceTimersByTimeAsync(5000);
+    missing.show();
+    expect(missing.actions()).toEqual([]);
+    const disabled = delayed("idp");
+    disabled.show();
+    await vi.advanceTimersByTimeAsync(2800);
+    disabled.submit.disabled = false;
+    disabled.mutate();
+    expect(disabled.observers.size).toBe(0);
+    expect(disabled.actions()).not.toContain("auth-submit-idp");
+  });
+});
+
+describe("tab navigation contracts", () => {
+  it.each(["initial", "update"])("rejects an exception during the %s tab check and unsubscribes", async phase => {
+    vi.useFakeTimers();
+    const { chrome, context } = harness();
+    chrome.tabs.get.mockResolvedValue({ id: 5, phase: "initial" });
+    const result = context.waitForTab(5, tab => {
+      if (tab.phase === phase) throw new Error("synthetic predicate failure");
+      return false;
+    }, 5000, "closed", "timeout");
+    if (phase === "update") {
+      await vi.advanceTimersByTimeAsync(0);
+      chrome.tabs.onUpdated.emit(5, {}, { id: 5, phase });
+    }
+    await expect(result).rejects.toThrow("synthetic predicate failure");
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onRemoved.listeners.size).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("waits through blank and pending complete states before accepting a committed tab", async () => {
+    vi.useFakeTimers();
+    const { chrome, context } = harness();
+    const tab = { id: 4, status: "complete" };
+    chrome.tabs.get.mockResolvedValue({ ...tab, url: "about:blank" });
+    const result = context.waitForTabComplete(4);
+    await vi.advanceTimersByTimeAsync(0);
+    chrome.tabs.onUpdated.emit(4, {}, { ...tab, url: cleUrl, pendingUrl: cleUrl });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
+    chrome.tabs.onUpdated.emit(4, {}, tab);
+    expect(await result).toEqual(tab);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("scans a CLE document without any existing source tab and closes the scan tab", async () => {
+    const executeScript = vi.fn(async () => [{ result: [{ name: "fixture.pdf" }] }]);
+    const { chrome, request } = harness({ executeScript });
+    chrome.tabs.query = vi.fn(async () => []);
+    chrome.tabs.create = vi.fn(async () => ({ id: 8 }));
+    chrome.tabs.get.mockResolvedValue({ id: 8, url: cleUrl, status: "complete" });
+    chrome.tabs.remove = vi.fn(async () => {});
+    expect(await request({ type: "cle-document-files", courseId: "_1_1", contentIds: ["_2_1"] }))
+      .toEqual({ ok: true, files: [{ name: "fixture.pdf", contentId: "_2_1" }] });
+    expect(chrome.tabs.query).not.toHaveBeenCalled();
+    expect(chrome.tabs.create).toHaveBeenCalledWith({ active: false, url: expect.stringContaining(cleUrl) });
+    expect(executeScript.mock.calls[0][0].target.tabId).toBe(8);
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(8);
+  });
+
+  it("opens a new active tab when the CLE login tab closes before update", async () => {
+    const { chrome, context } = harness();
+    context.ensureCleLogin = async () => ({ ok: true, loginStarted: true, tabId: 7 });
+    chrome.tabs.update = vi.fn().mockRejectedValue(new Error("synthetic closed tab"));
+    chrome.tabs.create = vi.fn(async () => ({ id: 8 }));
+    expect(await context.openAuthenticatedUrl(cleUrl, sender)).toEqual({ ok: true, tabId: 8 });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(7, { url: cleUrl, active: true });
+    expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: cleUrl, active: true });
+  });
+});
+
+describe("shared KOAN portal creation", () => {
+  const portal = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do";
+  const owner = id => ({ ...sender, tab: { id } });
+  function portalHarness() {
+    vi.useFakeTimers();
+    const executeScript = vi.fn(async () => [{ result: { ok: true, status: 200, url: portal, text: "fixture" } }]);
+    const h = harness({ executeScript });
+    const tab = { id: 31, active: false, status: "complete", url: "about:blank", pendingUrl: portal + "?page=main" };
+    const { tabs } = h.chrome;
+    tabs.query = vi.fn(async () => []);
+    tabs.create = vi.fn(async () => ({ ...tab }));
+    tabs.get.mockImplementation(async id => id === tab.id ? { ...tab } : null);
+    tabs.remove = vi.fn(async () => {});
+    const fetch = id => new Promise(resolve => h.chrome.runtime.onMessage.emit(
+      { type: "koan-fetch", request: { url: portal } }, owner(id), resolve));
+    return { ...h, tabs, tab, fetch, executeScript };
+  }
+
+  it("shares a single loading portal across fetches and dashboards until the final release", async () => {
+    const { tabs, tab, context, fetch, executeScript } = portalHarness();
+    const requests = [fetch(1), fetch(2), context.ensureKoanTab(owner(3))];
+    await vi.advanceTimersByTimeAsync(0);
+    requests.push(context.ensureKoanTab(owner(4)));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tabs.create).toHaveBeenCalledOnce();
+    expect(executeScript).not.toHaveBeenCalled();
+    tab.url = portal + ";fixture=synthetic?page=main";
+    delete tab.pendingUrl;
+    tabs.onUpdated.emit(tab.id, { status: "complete" }, { ...tab });
+    const results = await Promise.all(requests);
+    expect(results.map(item => item.tabId ?? item.id)).toEqual([31, 31, 31, 31]);
+    expect(executeScript).toHaveBeenCalledTimes(2);
+    for (const id of [1, 2, 3]) await context.releaseGradeTabs(id);
+    expect(tabs.remove).not.toHaveBeenCalled();
+    await context.releaseGradeTabs(4);
+    expect(tabs.remove).toHaveBeenCalledExactlyOnceWith(31);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cleans up a timed-out background fetch and permits a new creation", async () => {
+    const { tabs, tab, context, fetch } = portalHarness();
+    const requests = [fetch(1), fetch(2)];
+    await vi.advanceTimersByTimeAsync(7000);
+    expect((await Promise.all(requests)).every(result => !result.ok)).toBe(true);
+    expect(tabs.remove).toHaveBeenCalledExactlyOnceWith(31);
+    tab.url = portal;
+    delete tab.pendingUrl;
+    expect(await context.ensureKoanTab(owner(3))).toMatchObject({ id: 31 });
+    expect(tabs.create).toHaveBeenCalledTimes(2);
+    await context.releaseGradeTabs(3);
+    expect(tabs.remove).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ active: true }, { pinned: true }, { pendingUrl: "https://example.invalid/fixture" },
+    { url: "https://koan.osaka-u.ac.jp/other", pendingUrl: undefined }])(
+    "keeps a portal taken over during a timeout %o", async changes => {
+      const { tabs, tab, context } = portalHarness();
+      const result = context.ensureKoanTab(owner(1)).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      Object.assign(tab, { status: "loading" }, changes);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect((await result).message).toContain("読み込み");
+      expect(tabs.remove).not.toHaveBeenCalled();
+    });
+
+  it("leaves a timed-out portal with another borrower and preserves unrelated loans", async () => {
+    const { tabs, tab, context, stored } = portalHarness();
+    await context.borrowGradeTab(32, owner(1), true);
+    const result = context.ensureKoanTab(owner(1)).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    await context.borrowGradeTab(tab.id, owner(2));
+    await vi.advanceTimersByTimeAsync(15000);
+    expect((await result).message).toContain("読み込み");
+    expect(stored.gradeTabBorrowers).toEqual({ 31: [2], 32: [1] });
+    expect(tabs.remove).not.toHaveBeenCalled();
+  });
+});
+
+describe("dashboard refresh and onboarding", () => {
+  it("serializes extension-only resets with claims and ignores future timestamps", async () => {
+    vi.useFakeTimers();
+    const { context, request, stored } = harness();
+    const claim = () => request({ type: "auth-claim-dashboard-refresh" });
+    const clear = { type: "auth-clear-dashboard-refresh" };
+    stored.dashboardRefreshAttempt = Date.now() + 90_000;
+    expect(await claim()).toEqual({ ok: true, allowed: true, retryAfterMs: 60_000 });
+    await expect(context.authResponse(clear, { ...sender, url: cleUrl })).rejects.toThrow();
+    vi.advanceTimersByTime(1000);
+    expect(await claim()).toMatchObject({ allowed: false, retryAfterMs: 59_000 });
+    expect(await Promise.all([request(clear), claim(), claim()])).toEqual([
+      { ok: true }, { ok: true, allowed: true, retryAfterMs: 60_000 }, { ok: true, allowed: false, retryAfterMs: 60_000 },
+    ]);
+    await request(clear);
+    expect(stored).not.toHaveProperty("dashboardRefreshAttempt");
+  });
+
+  it("replaces an MFA-only record once and preserves its encrypted fields", async () => {
+    const { context, request } = harness();
+    let record;
+    context.readAuthRecord = async () => record;
+    context.writeAuthRecord = vi.fn(async value => { record = value; });
+    const mfa = { totpSecret: "A".repeat(16), temporaryCancelCode: "fixture", mfaConsent: true };
+    await context.saveCredentials({ ...mfa, id: "", password: "" }, { enabled: false, mfaEnabled: false });
+    context.writeAuthRecord.mockClear();
+    const save = () => request({ type: "auth-save", values: {
+      enabled: true, id: "synthetic", password: "fixture", createOnly: true,
+    } });
+    const results = await Promise.all([save(), save()]);
+    expect(results.map(r => r.ok)).toEqual([true, false]);
+    expect(context.writeAuthRecord).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ configured: true }), false);
+    expect(await context.decryptCredentials(record)).toMatchObject({ ...mfa, id: "synthetic", password: "fixture" });
+  });
+});
+
+describe("tab transport recovery", () => {
+  const portal = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do";
+  const auth = "https://ou-idp.auth.osaka-u.ac.jp/fixture";
+  const mfa = "https://auth-mfa.auth.osaka-u.ac.jp/fixture";
+  const tab = { id: 7, status: "complete", url: cleUrl };
+
+  it("treats a SAML navigation during a CLE probe as not ready", async () => {
+    const fetch = vi.fn();
+    const { context } = harness({ globals: { location: { origin: new URL(auth).origin }, fetch } });
+    const result = await context.fetchCleProbe(cleUrl, new URL(cleUrl).origin);
+    expect(result).toEqual({ wrongOrigin: true, contentType: "", ok: false });
+    expect(await context.validateCleProbe(result)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("probes directly after the tab injection fails", async () => {
+    const executeScript = vi.fn().mockRejectedValue(new Error("fixture"));
+    const { context, chrome } = harness({ executeScript });
+    chrome.tabs.query = async () => [tab];
+    context.probeCleDirect = vi.fn(async () => true);
+    expect(await context.checkCleSession()).toEqual({ loggedIn: true });
+    expect(executeScript.mock.calls[0][0].injectImmediately).toBe(true);
+    expect(context.probeCleDirect).toHaveBeenCalledOnce();
+  });
+
+  it.each([["network", 500], ["limited", 429], ["maintenance", 503], ["permission", 403],
+    ["credentials", 0], ["submission", 0], ["storage", 0], ["structure", 0]])(
+    "preserves %s failures over another tab's network error", async (kind, status) => {
+      const { context, chrome } = harness();
+      chrome.tabs.query = async () => [tab, { ...tab, id: 8 }];
+      context.cleApiReady = async id => { throw id === 7 ? { kind: "network" } : { kind, status }; };
+      context.probeCleDirect = vi.fn();
+      await expect(context.checkCleSession()).rejects.toMatchObject({ kind, status });
+      expect(context.probeCleDirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([auth, mfa, "https://example.invalid/"])("never injects into a portal redirected to %s", async url => {
+    const { chrome, request } = harness();
+    chrome.tabs.query = async () => [];
+    chrome.tabs.create = async () => ({ id: tab.id });
+    chrome.tabs.get.mockResolvedValue({ ...tab, url });
+    chrome.tabs.remove = vi.fn();
+    const result = await request({ type: "koan-fetch", request: { url: portal } });
+    expect(result).toMatchObject({ ok: false, kind: url === auth || url === mfa ? "authentication" : "network" });
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([auth, mfa, "closed"])("aborts a document scan on %s", async url => {
+    const { chrome, request } = harness();
+    chrome.tabs.create = async () => tab;
+    chrome.tabs.update = vi.fn();
+    chrome.tabs.remove = vi.fn(async () => {});
+    if (url === "closed") chrome.tabs.get.mockRejectedValue(new Error("fixture"));
+    else chrome.tabs.get.mockResolvedValue({ ...tab, pendingUrl: url, status: "loading" });
+    const result = await request({ type: "cle-document-files", courseId: "_1_1", contentIds: ["_2_1", "_3_1"] });
+    expect(result).toMatchObject(url === "closed" ? { ok: false, error: expect.stringContaining("閉じ") }
+      : { ok: false, kind: "authentication" });
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(tab.id);
+  });
+
+  it.each(["redirect", "closed"])("interrupts stalled attachment extraction on %s", async reason => {
+    vi.useFakeTimers();
+    const executeScript = vi.fn(() => new Promise(() => {}));
+    const { chrome, request } = harness({ executeScript });
+    chrome.tabs.get.mockResolvedValue(tab);
+    chrome.tabs.create = async () => tab;
+    chrome.tabs.update = vi.fn();
+    chrome.tabs.remove = vi.fn(async () => {});
+    const scan = request({ type: "cle-document-files", courseId: "_1_1", contentIds: ["_2_1", "_3_1"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(executeScript).toHaveBeenCalledOnce();
+    if (reason === "redirect") chrome.tabs.onUpdated.emit(tab.id, {}, { ...tab, url: auth });
+    else chrome.tabs.onRemoved.emit(tab.id);
+    expect(await scan).toMatchObject(reason === "redirect" ? { ok: false, kind: "authentication" }
+      : { ok: false, error: expect.stringContaining("閉じ") });
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([["koan-fetch", portal], ["cle-fetch", cleUrl]])("flags only renderer failures for %s", async (type, url) => {
+    vi.useFakeTimers();
+    const executeScript = vi.fn().mockRejectedValueOnce(new Error("fixture")).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ result: { status: 500 } }]).mockImplementation(() => new Promise(() => {}));
+    const { chrome, request } = harness({ executeScript });
+    chrome.tabs.get.mockResolvedValue({ ...tab, url });
+    const start = () => request({ type, tabId: tab.id, request: { url } });
+    const failed = { ok: false, kind: "network", tabUnresponsive: true, error: expect.stringContaining("応答しませんでした") };
+    expect(await start()).toMatchObject(failed);
+    expect(await start()).toMatchObject(failed);
+    const server = await start();
+    expect(server).toMatchObject({ ok: false, status: 500 });
+    expect(server).not.toHaveProperty("tabUnresponsive");
+    const stalled = start();
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(await stalled).toMatchObject(failed);
+  });
+
+  it.each(["cle-visible-files", "cle-head-batch"])("injects %s immediately with a 15s limit", async type => {
+    vi.useFakeTimers();
+    const executeScript = vi.fn(() => new Promise(() => {}));
+    const { chrome, request } = harness({ executeScript });
+    chrome.tabs.get.mockResolvedValue(tab);
+    chrome.tabs.query = async () => [tab];
+    const done = vi.fn();
+    const task = request({ type, tabId: tab.id, urls: [cleUrl] }).then(done);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(executeScript.mock.calls[0][0].injectImmediately).toBe(true);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await task;
+    expect(done).toHaveBeenCalledOnce();
   });
 });

@@ -26,7 +26,8 @@ export function isAuthenticationError(error: unknown): boolean {
 /** Direct portal reads share the worker's durable service wait with tab reads. */
 export async function universityWait(service: "koan" | "cle", retryAt = 0): Promise<void> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
-  const result = await chrome.runtime.sendMessage({ type: "request-wait", service, retryAt }) as
-    (FailureResponse & { ok: boolean }) | null | undefined;
+  let result: (FailureResponse & { ok: boolean }) | null | undefined;
+  try { result = await chrome.runtime.sendMessage({ type: "request-wait", service, retryAt }) as typeof result; }
+  catch { throw requestFailure("network"); }
   if (!result?.ok) throw responseFailure(result || {});
 }

@@ -16,6 +16,7 @@ function rowAt(offsets: Float64Array, y: number) {
 
 export function useNoticeWindow(items: readonly unknown[]) {
   const list = useRef<HTMLDivElement>(null);
+  const rows = useRef<{ observer: ResizeObserver; observedElements: Set<Element> } | null>(null);
   const atEnd = useRef(false);
   const count = items.length;
   const enabled = count > 80;
@@ -48,13 +49,14 @@ export function useNoticeWindow(items: readonly unknown[]) {
     const element = list.current;
     const pane = element?.parentElement;
     if (!enabled || !element || !pane) return;
+    let lastTop = -Infinity, lastHeight = 0;
     const update = () => {
       const top = pane.scrollTop, height = pane.clientHeight;
       atEnd.current = top > 0 && pane.scrollHeight - top - height <= 1;
-      setViewport(old => {
-        if (old.height === height && Math.abs(old.top - top) < recenterDistance) return old;
-        return { top, height };
-      });
+      if (lastHeight === height && Math.abs(lastTop - top) < recenterDistance) return;
+      lastTop = top;
+      lastHeight = height;
+      setViewport(old => old.top === top && old.height === height ? old : { top, height });
     };
     const focus = () => {
       const active = document.activeElement;
@@ -98,8 +100,24 @@ export function useNoticeWindow(items: readonly unknown[]) {
         return heights ? { items, heights } : previous;
       });
     });
-    list.current.querySelectorAll("[data-notice-index]").forEach(row => observer.observe(row));
-    return () => observer.disconnect();
+    rows.current = { observer, observedElements: new Set() };
+    return () => {
+      observer.disconnect();
+      rows.current = null;
+    };
+  }, [enabled, items]);
+
+  useLayoutEffect(() => {
+    if (!rows.current || !list.current) return;
+    const { observer, observedElements } = rows.current;
+    const current = new Set(list.current.querySelectorAll("[data-notice-index]"));
+    for (const row of observedElements) {
+      if (!current.has(row)) observer.unobserve(row);
+    }
+    for (const row of current) {
+      if (!observedElements.has(row)) observer.observe(row);
+    }
+    rows.current.observedElements = current;
   }, [enabled, indices, items]);
 
   const bottom = enabled ? offsets[count] - offsets[indices[indices.length - 1] + 1] : 0;

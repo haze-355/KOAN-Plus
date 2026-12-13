@@ -1,6 +1,7 @@
 import { memoryArea as policyArea } from "./helpers/background.mjs";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const source = readFileSync("public/background.js", "utf8");
@@ -34,7 +35,7 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   });
   const create = vi.fn(async options => {
     const service = options.url.startsWith(origins.koan) ? "koan" : "cle";
-    const tab = { id: nextId++, url: otpUrl, active: options.active, status: "complete", service };
+    const tab = { id: nextId++, url: ready[service] ? options.url : otpUrl, active: options.active, status: "complete", service };
     tabs.set(tab.id, tab);
     return { ...tab };
   });
@@ -48,7 +49,7 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     tabs.delete(id);
     for (const listener of removedListeners) listener(id);
   });
-  const query = vi.fn(async ({ url }) => [...tabs.values()].filter(tab =>
+  const query = vi.fn(async ({ url }) => [...tabs.values()].filter(tab => !url ||
     (Array.isArray(url) ? url : [url]).some(pattern => tab.url.startsWith(pattern.replace(/\*$/, ""))),
   ).map(tab => ({ ...tab })));
   const storage = { session: {
@@ -79,7 +80,7 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
   const restart = () => {
     updatedListeners.clear();
     removedListeners.clear();
-    context = vm.createContext({ URL, TextEncoder, TextDecoder, Date, AbortController, setTimeout, clearTimeout, fetch, chrome });
+    context = vm.createContext({ crypto: webcrypto, URL, TextEncoder, TextDecoder, Date, AbortController, setTimeout, clearTimeout, fetch, chrome });
     context.chrome.storage ??= {};
     context.chrome.storage.local ??= policyArea();
     vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
@@ -103,6 +104,11 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
         tab.url = `${origins[service]}/${service === "koan" ? "campusweb/campusportal.do?page=main" : "ultra"}`;
         for (const listener of updatedListeners) listener(tab.id, { status: "complete" }, { ...tab });
       }
+    },
+    navigate(url, id = 1) {
+      const tab = tabs.get(id);
+      Object.assign(tab, { url, status: "complete" });
+      for (const listener of updatedListeners) listener(id, { url, status: tab.status }, { ...tab });
     },
     expire(service) { ready[service] = false; },
   };
@@ -386,4 +392,481 @@ describe("grade tab cleanup", () => {
       expect(h.remove).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("login recovery", () => {
+  function automatic() {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.readAuthRecord = async () => ({ ...record, mfaEnabled: true });
+    h.context.authGeneration = async () => "fixture";
+    return h;
+  }
+
+  it.each(["koan", "cle"])("restarts only the owned automatic %s tab", async service => {
+    const h = automatic();
+    await timeOut(h, service);
+    h.tabs.get(1).status = "loading";
+    const login = h.login(service);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.update.mock.calls).toEqual([[1, { url: h.create.mock.calls[0][0].url }]]);
+    h.finish(service);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await login).toMatchObject({ ok: true });
+  });
+
+  it.each([{ discarded: true }, { frozen: true }, { url: "chrome-error://chromewebdata/" }, { url: "about:neterror" }])(
+    "reopens an unusable manual tab %o unless reserved", async flags => {
+      const h = harness();
+      h.stored["authLoginTab:koan"] = 1;
+      h.tabs.set(1, { id: 1, url: otpUrl, ...flags });
+      const open = () => vm.runInContext("openLoginTab(KOAN_PORTAL_URL, null, {})", h.context);
+      await vm.runInContext('requestState.reserve("fixture", 1, "otp", "reserved")', h.context);
+      await open();
+      expect(h.update.mock.calls).toEqual([[1, { active: true }]]);
+      h.update.mockClear();
+      await vm.runInContext('requestState.release("reserved")', h.context);
+      await open();
+      expect(h.update.mock.calls).toEqual([[1, { active: true }], [1, { url: expect.stringContaining(origins.koan) }]]);
+    });
+
+  it.each(["credentials", "permission", "maintenance"])("stops only the reporting tab immediately for %s", async kind => {
+    const h = automatic();
+    const login = h.login("koan").catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    const report = id => h.context.authResponse({ type: "auth-report-failure", kind }, { tab: { id }, url: otpUrl });
+    await report(99);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await report(1);
+    expect(await login).toMatchObject({ kind });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("recovers one browser error then fails on recurrence", async () => {
+    const h = automatic();
+    const login = h.login("koan").catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    h.navigate("chrome-error://chromewebdata/");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.update).toHaveBeenCalledOnce();
+    h.navigate("about:neterror");
+    expect(await login).toMatchObject({ kind: "network" });
+    expect(h.update).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never restarts a submitted login on network failure", async () => {
+    const h = automatic();
+    const login = h.login("cle").catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    await vm.runInContext('requestState.reserve("fixture", 1, "password", "reserved")', h.context);
+    h.navigate("about:neterror");
+    expect(await login).toMatchObject({ kind: "network" });
+    expect(h.update).not.toHaveBeenCalled();
+  });
+
+  it.each([["koan", "セッションが切れました"], ["idp", "SAML Stale Request"]])(
+    "inspects a stalled %s page once before restarting", async (site, text) => {
+      const h = automatic();
+      const url = site === "koan" ? origins.koan + "/campusweb/fixture" : otpUrl;
+      const execute = h.context.chrome.scripting.executeScript;
+      execute.mockImplementation(async ({ func, args }) => [{ result: vm.runInNewContext(
+        "("+func.toString()+")(...args)", { args, location: new URL(url),
+          document: { title: "", body: { innerText: text }, querySelector: () => null } },
+      ) }]);
+      const login = h.login("koan");
+      await vi.advanceTimersByTimeAsync(0);
+      h.navigate(url);
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(execute).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.update).toHaveBeenCalledOnce();
+      h.finish("koan");
+      expect(await login).toMatchObject({ ok: true });
+    });
+
+  it.each([false, true])("confirms the owned reservation created during fetch (replaced=%s)", async replaced => {
+    const h = automatic();
+    h.stored["authLoginTab:koan"] = 1;
+    h.tabs.set(1, { id: 1, status: "complete", url: otpUrl });
+    const state = vm.runInContext("requestState", h.context);
+    if (replaced) await state.reserve("fixture", 1, "password", "first");
+    h.fetch.mockImplementationOnce(async () => {
+      await state.reserve("fixture", 1, "otp", "second");
+      h.navigate(origins.koan + "/campusweb/fixture");
+      return { ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>' };
+    });
+    expect(await h.context.probeKoanLogin()).toMatchObject({ ok: true });
+    expect(await state.pending()).toBeNull();
+  });
+
+  it.each([false, true])("rechecks KOAN after CLE (requireTab=%s)", async requireTab => {
+    const h = automatic();
+    const cle = h.login("cle");
+    await vi.advanceTimersByTimeAsync(0);
+    const koan = h.login("koan", { requireTab });
+    await vi.advanceTimersByTimeAsync(0);
+    h.tabs.set(7, { id: 7, service: "koan", status: "complete" });
+    h.finish("koan");
+    h.finish("cle");
+    await cle;
+    expect(await koan).toMatchObject({ loginStarted: false, tabId: requireTab ? 7 : undefined });
+    expect(h.fetch.mock.calls.filter(([url]) => url.startsWith(origins.koan))).toHaveLength(2);
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it("wakes only an open tab at the next TOTP window without issuing a code", async () => {
+    const h = automatic();
+    vi.setSystemTime(30000);
+    const send = h.context.chrome.tabs.sendMessage = vi.fn(async () => {});
+    for (const id of [1, 2]) {
+      expect(await h.context.issueTotp({ generation: "fixture" }, { documentToken: "fixture" }, { tab: { id } }))
+        .toEqual({ ok: true, retryAt: 34000 });
+    }
+    await h.remove(2);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(send).toHaveBeenCalledExactlyOnceWith(1, { type: "auth-totp-wake" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it("nudges only the standalone CLE SAML control and never submits a form", async () => {
+  vi.useFakeTimers();
+  const h = harness();
+  h.context.readAuthRecord = async () => ({ ...record, mfaEnabled: true });
+  h.context.cleApiReady = async () => false;
+  class Element {
+    textContent = "大阪大学個人IDを持っている方";
+    click = vi.fn();
+    closest() { return this.form; }
+  }
+  const button = new Element();
+  const execute = h.context.chrome.scripting.executeScript;
+  execute.mockImplementation(async ({ func, args }) => {
+    const inspect = () => vm.runInNewContext("(" + func.toString() + ")(...args)", {
+      args, location: { origin: origins.cle }, HTMLElement: Element,
+      document: { getElementById: key => key === "loginsaml" ? button : null },
+    });
+    button.form = {};
+    inspect();
+    button.form = null;
+    return [{ result: inspect() }];
+  });
+  const login = h.login("cle").catch(error => error);
+  await vi.advanceTimersByTimeAsync(0);
+  h.navigate(origins.cle + "/ultra");
+  await vi.advanceTimersByTimeAsync(17000);
+  expect(button.click).toHaveBeenCalledOnce();
+  expect(h.update).not.toHaveBeenCalled();
+  await h.remove(1);
+  expect((await login).message).toContain("閉じられた");
+});
+
+it("leaves a login tab alone after the user takes it elsewhere", async () => {
+  vi.useFakeTimers();
+  const h = harness();
+  const login = h.login("koan").catch(error => error);
+  await vi.advanceTimersByTimeAsync(0);
+  h.navigate("https://example.invalid/other");
+  expect(await login).toMatchObject({ kind: "authentication" });
+  expect(h.remove).not.toHaveBeenCalled();
+  expect(h.update).not.toHaveBeenCalled();
+});
+
+it("recognizes KOAN session expiry without misclassifying a portal notice", async () => {
+  const h = harness();
+  const text = "<p>セッションが切れました。再度ログインしてください。</p>";
+  for (const [html, ok] of [[text, false], ['<div id="portal-body">' + text + '</div>', true]]) {
+    h.fetch.mockResolvedValueOnce({ ok: true, url: origins.koan + "/campusweb/fixture", text: async () => html });
+    expect(await h.context.probeKoanLogin()).toMatchObject({ ok });
+  }
+});
+
+describe("session recovery after a worker restart", () => {
+  const unrelated = "https://example.invalid/other";
+  const mfa = "https://auth-mfa.auth.osaka-u.ac.jp/fixture";
+  const cleResponse = () => ({
+    ok: true, status: 200, url: origins.cle + "/fixture",
+    headers: { get: key => key === "content-type" ? "application/json" : null },
+    text: async () => '{"results":[]}',
+  });
+
+  async function restartWithReservation(field, tab) {
+    vi.useFakeTimers();
+    const h = harness();
+    const state = vm.runInContext("requestState", h.context);
+    const generation = await h.context.authGeneration(record);
+    if (field === "rejected") await state.reject(generation, 42, "original");
+    else await state.reserve(generation, 42, field, "original");
+    if (tab) h.tabs.set(42, { id: 42, status: "complete", ...tab });
+    h.restart();
+    return { h, state: vm.runInContext("requestState", h.context), generation };
+  }
+
+  describe.each(["koan", "cle"])("%s login during peer validation", service => {
+    const peer = service === "koan" ? "cle" : "koan";
+
+    it.each(["password", "otp"])("waits for the shared peer probe after a closed %s tab", async field => {
+      const { h, state, generation } = await restartWithReservation(field);
+      h.context.authGeneration = async () => generation;
+      let release;
+      h.fetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      const peerLogin = h.login(peer);
+      await vi.advanceTimersByTimeAsync(0);
+      const login = h.login(service).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+      expect(h.create).not.toHaveBeenCalled();
+      expect(await state.pending()).toMatchObject({ field });
+
+      release(peer === "cle" ? cleResponse() : {
+        ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>',
+      });
+      expect(await peerLogin).toMatchObject({ ok: true, loginStarted: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await state.pending()).toBeNull();
+      h.finish(service);
+      expect(await login).toMatchObject({ ok: true, loginStarted: true });
+      expect(h.create).toHaveBeenCalledOnce();
+      expect(h.fetch.mock.calls.filter(([url]) => url.startsWith(origins[peer]))).toHaveLength(1);
+    });
+
+    it("preserves the submission without fetching a rate-limited peer", async () => {
+      const { h, state } = await restartWithReservation("password");
+      await state.observe(peer, Date.now() + 60_000);
+      await expect(h.login(service)).rejects.toMatchObject({ kind: "submission" });
+      expect(await state.pending()).toMatchObject({ token: "original" });
+      expect(h.fetch).toHaveBeenCalledTimes(1);
+      expect(h.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["IdP", "password", otpUrl, "submission"],
+      ["MFA", "otp", mfa, "submission"],
+      ["own service", "otp", origins[service], "submission"],
+      ["rejection", "rejected", null, "credentials"],
+    ])("keeps the %s guard even with a valid peer session", async (_, field, url, kind) => {
+      const { h, state } = await restartWithReservation(field, url && { url });
+      if (peer === "cle") h.fetch.mockResolvedValueOnce(cleResponse());
+      else h.finish(peer);
+      expect(await h.login(peer)).toMatchObject({ ok: true, loginStarted: false });
+      await expect(h.login(service)).rejects.toMatchObject({ kind });
+      expect(await state.pending()).toMatchObject({ field });
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+      expect(h.create).not.toHaveBeenCalled();
+    });
+  });
+
+  it("rechecks the original tab if it returns to MFA during the peer probe", async () => {
+    const { h, state } = await restartWithReservation("otp", { url: unrelated });
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false })
+      .mockImplementationOnce(async () => {
+        h.navigate(mfa, 42);
+        return cleResponse();
+      });
+    await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+    expect(h.fetch).toHaveBeenCalledTimes(2);
+    expect(await state.pending()).toMatchObject({ token: "original" });
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  async function probe(h, method) {
+    if (method === "direct") {
+      h.fetch.mockResolvedValueOnce(cleResponse());
+      expect(await h.context.probeCleDirect()).toBe(true);
+    } else if (method === "tab") {
+      h.tabs.set(7, { id: 7, service: "cle", status: "complete" });
+      h.finish("cle");
+      expect(await h.context.cleApiReady(7)).toBe(true);
+    } else {
+      h.finish("koan");
+      expect(await h.context.probeKoanLogin()).toMatchObject({ ok: true });
+      h.expire("koan");
+    }
+  }
+
+  describe.each(["direct", "tab", "koan"])("%s probe", method => {
+    it.each([["password", null], ["otp", { url: unrelated }]])(
+      "clears an abandoned %s reservation and allows a fresh KOAN login", async (field, tab) => {
+        const { h, state } = await restartWithReservation(field, tab);
+        await probe(h, method);
+        expect(await state.pending()).toBeNull();
+        const login = h.login("koan", { requireTab: true });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.create).toHaveBeenCalledOnce();
+        h.finish("koan");
+        expect(await login).toMatchObject({ ok: true, loginStarted: true, tabId: 1 });
+        expect(h.update.mock.calls.some(([id]) => id === 42)).toBe(false);
+        expect(h.remove).not.toHaveBeenCalled();
+      });
+
+    it.each([
+      ["IdP", { url: otpUrl }], ["MFA", { url: mfa }],
+      ["other service", { url: method === "koan" ? origins.cle : origins.koan }],
+      ["browser error", { url: "chrome-error://chromewebdata/" }],
+      ["network error", { url: "about:neterror" }],
+      ["redirect to IdP", { url: unrelated, pendingUrl: otpUrl }],
+    ])("keeps the reservation on %s", async (_, tab) => {
+      const { h, state } = await restartWithReservation("otp", tab);
+      await probe(h, method);
+      expect(await state.pending()).toMatchObject({ token: "original", field: "otp" });
+      await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+    });
+
+    it("preserves a rejection even after the tab closes", async () => {
+      const { h, state } = await restartWithReservation("rejected");
+      await probe(h, method);
+      expect(await state.pending()).toMatchObject({ field: "rejected" });
+      await expect(h.login("koan")).rejects.toMatchObject({ kind: "credentials" });
+    });
+  });
+
+  it("confirms an original tab that reached CLE via direct session validation", async () => {
+    const { h, state } = await restartWithReservation("otp", { url: origins.cle + "/ultra" });
+    await probe(h, "direct");
+    expect(await state.pending()).toBeNull();
+  });
+
+  it("does not clear an OTP created during a direct CLE fetch", async () => {
+    const { h, state, generation } = await restartWithReservation("password");
+    h.fetch.mockImplementationOnce(async () => {
+      await state.reserve(generation, 42, "otp", "new");
+      return cleResponse();
+    });
+    expect(await h.context.probeCleDirect()).toBe(true);
+    expect(await state.pending()).toMatchObject({ token: "new" });
+  });
+
+  it("does not infer closure from failed tab lookups", async () => {
+    const { h, state } = await restartWithReservation("otp", { url: otpUrl });
+    h.context.chrome.tabs.get.mockRejectedValueOnce(new Error("lookup unavailable"));
+    h.query.mockRejectedValueOnce(new Error("query unavailable"));
+    await probe(h, "direct");
+    expect(await state.pending()).toMatchObject({ token: "original" });
+  });
+
+  it("does not confirm a new unowned OTP when its tab disappears during a KOAN fetch", async () => {
+    const { h, state, generation } = await restartWithReservation("password");
+    h.fetch.mockImplementationOnce(async () => {
+      await state.reserve(generation, 42, "otp", "new");
+      return { ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>' };
+    });
+    await probe(h, "koan");
+    expect(await state.pending()).toMatchObject({ token: "new" });
+  });
+
+  it("retains the reservation when CLE session validation fails", async () => {
+    const { h, state } = await restartWithReservation("password");
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false });
+    expect(await h.context.probeCleDirect()).toBe(false);
+    expect(await state.pending()).toMatchObject({ token: "original" });
+  });
+});
+
+describe("CLE login tab selection", () => {
+  it("rechecks CLE after KOAN finishes and accepts a direct session without opening CLE", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const koan = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    h.context.checkCleSession = vi.fn().mockResolvedValueOnce({ loggedIn: false }).mockResolvedValue({ loggedIn: true });
+    const cle = h.login("cle");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.context.checkCleSession).toHaveBeenCalledOnce();
+    h.finish("koan");
+    await koan;
+    expect(await cle).toEqual({ ok: true, loginStarted: false });
+    expect(h.context.checkCleSession).toHaveBeenCalledTimes(2);
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ active: true }, { pinned: true }, { pendingUrl: origins.cle + "/fixture" }])(
+    "preserves a busy CLE tab %o and opens a background tab", async flags => {
+      vi.useFakeTimers();
+      const h = harness();
+      const original = { id: 9, url: origins.cle + "/work", status: "complete", ...flags };
+      h.tabs.set(9, { ...original });
+      const login = h.login("cle", { force: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.create).toHaveBeenCalledExactlyOnceWith({ url: origins.cle + "/ultra", active: false });
+      h.finish("cle");
+      expect(await login).toMatchObject({ tabId: 1 });
+      expect(h.tabs.get(9)).toEqual(original);
+      expect(h.update.mock.calls.some(([id]) => id === 9)).toBe(false);
+    });
+
+  it("selects an idle CLE tab only after waiting for KOAN on forced login", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const koan = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    h.tabs.set(8, { id: 8, url: origins.cle + "/work", lastAccessed: 100 });
+    const cle = h.login("cle", { force: true });
+    await vi.advanceTimersByTimeAsync(0);
+    h.tabs.get(8).active = true;
+    h.tabs.set(9, { id: 9, service: "cle", url: origins.cle + "/idle", status: "loading" });
+    h.finish("koan");
+    await koan;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.update).toHaveBeenCalledWith(9, { url: origins.cle + "/ultra", active: false });
+    h.finish("cle");
+    expect(await cle).toMatchObject({ tabId: 9, loginStarted: true });
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+});
+
+it.each(["selected", "remembered"])("does not navigate a %s CLE tab taken over by the user", async state => {
+  vi.useFakeTimers();
+  const h = harness();
+  h.context.readAuthRecord = async () => ({ ...record, mfaEnabled: true });
+  h.tabs.set(9, { id: 9, url: origins.cle + "/work", status: "complete", active: false });
+  if (state === "remembered") h.stored["authLoginTab:cle"] = 9;
+  const get = h.context.chrome.tabs.get;
+  get.mockImplementationOnce(async id => {
+    h.tabs.get(id).active = true;
+    return { ...h.tabs.get(id) };
+  });
+  const login = h.login("cle", { force: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.create).toHaveBeenCalledExactlyOnceWith({ url: origins.cle + "/ultra", active: false });
+  expect(h.update).not.toHaveBeenCalled();
+  h.finish("cle");
+  expect(await login).toMatchObject({ tabId: 1 });
+});
+
+describe("manual login and credential checks", () => {
+  it("ignores failures from the credential check tab only", async () => {
+    const h = harness();
+    const state = vm.runInContext("requestState", h.context);
+    const report = id => h.context.authResponse({ type: "auth-report-failure", kind: "credentials" }, { tab: { id }, url: otpUrl });
+    h.stored["credential-check:17"] = true;
+    await report(17);
+    expect(await state.pending()).toBeFalsy();
+    await report(18);
+    expect(await state.pending()).toMatchObject({ tabId: 18, field: "rejected" });
+  });
+
+  it.each(["password", "rejected"])("allows manual login while retaining the %s guard for automation", async field => {
+    const h = harness();
+    const state = vm.runInContext("requestState", h.context);
+    const generation = await h.context.authGeneration(record);
+    if (field === "rejected") await state.reject(generation, 1, "fixture");
+    else await state.reserve(generation, 1, field, "fixture");
+    h.context.readAuthRecord = async () => ({ ...record, enabled: false });
+    h.stored["authLoginTab:koan"] = 1;
+    h.tabs.set(1, { id: 1, url: otpUrl, service: "koan", status: "complete" });
+    vi.useFakeTimers();
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.update.mock.calls).toEqual([[1, { active: true }]]);
+    await expect(h.context.checkAuthenticationOutcome(record)).rejects.toMatchObject({
+      kind: field === "rejected" ? "credentials" : "submission",
+    });
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await login).toMatchObject({ ok: true });
+  });
 });

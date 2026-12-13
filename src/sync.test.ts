@@ -13,6 +13,26 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("sync coordination", () => {
+  it("parses each shared value once and sees both local and external writes", async () => {
+    const { SYNC_STATE_KEY, syncRetryAt, startSyncAttempt } = await import("./sync");
+    const raw = (retryAt: number) => JSON.stringify({ grades: { retryAt, failures: 0 } });
+    localStorage.setItem(SYNC_STATE_KEY, raw(10));
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const first = syncRetryAt("grades");
+      const repeated = syncRetryAt("grades");
+      startSyncAttempt("grades");
+      const local = syncRetryAt("grades");
+      localStorage.setItem(SYNC_STATE_KEY, raw(20));
+      const external = syncRetryAt("grades");
+      expect(parse).toHaveBeenCalledTimes(2);
+      expect([first, repeated, external]).toEqual([10, 10, 20]);
+      expect(local).toBeGreaterThan(20);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("does not run work when another tab owns the lock", async () => {
     vi.stubGlobal("navigator", { locks: { request: (_: string, __: unknown, callback: (lock: null) => unknown) => callback(null) } });
     const { coordinateSync } = await import("./sync");
@@ -188,4 +208,14 @@ it("manual refresh checks recent data without expiring long-lived course caches"
   const cle = { ...EMPTY_CLE_DATA, taskScopeVersion: 3, coursesUpdatedAt: recent, tasksUpdatedAt: recent, messagesUpdatedAt: recent, taskStatusesUpdatedAt: recent };
   expect(isCleCacheFresh(cle)).toBe(true);
   expect(isCleCacheFresh(cle, true)).toBe(false);
+});
+
+it("keeps the manual cooldown when starting again after failures", async () => {
+  vi.useFakeTimers();
+  const sync = await import("./sync");
+  sync.finishSyncAttempt("grades", false);
+  sync.finishSyncAttempt("grades", false);
+  vi.advanceTimersByTime(240_000);
+  sync.startSyncAttempt("grades");
+  expect(sync.syncRetryAt("grades", true)).toBe(Date.now() + sync.MANUAL_REFRESH_TTL_MS);
 });

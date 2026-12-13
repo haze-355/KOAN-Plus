@@ -24,7 +24,8 @@ test("ぽけはんのQRを端末内で読み、確認後だけ保存する", asy
       },
     } } });
     Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
-      getUserMedia: async () => {
+      getUserMedia: async (constraints: MediaStreamConstraints) => {
+        if (!constraints.video || constraints.audio !== false) throw new Error("Expected video only");
         if (++state.starts === 1) throw new Error("synthetic denial");
         const canvas = document.createElement("canvas");
         canvas.width = canvas.height = 400;
@@ -47,7 +48,10 @@ test("ぽけはんのQRを端末内で読み、確認後だけ保存する", asy
   await page.goto("/");
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("設定").click();
+  await button("新しく登録する").click();
   await expect(page.getByText(/ぽけはんは、KOANとCLE/)).toBeVisible();
+  await expect(page.getByText(/カメラでQRコードを読み取ります/)).toBeVisible();
+  expect(await page.evaluate(() => (window as any).cameraTest.starts)).toBe(0);
   const store = page.getByRole("link", { name: "App Storeでぽけはんを見る" });
   await expect(store).toBeVisible();
   await expect(store).toHaveAttribute("href", "https://apps.apple.com/jp/app/%E3%81%BD%E3%81%91%E3%81%AF%E3%82%93/id6821794789");
@@ -62,13 +66,15 @@ test("ぽけはんのQRを端末内で読み、確認後だけ保存する", asy
   const counts = () => page.evaluate(() => (window as any).cameraTest);
   expect(await counts()).toMatchObject({ writes: 0, stopped: 1 });
   await button("キャンセル").click();
+  await button("新しく登録する").click();
   await button("ぽけはんのQRコードを読み取る").click();
   await save.click();
   await expect(button("登録情報・QRコードを表示")).toBeVisible();
   expect(await counts()).toMatchObject({ writes: 1, stopped: 2 });
   await page.screenshot({ path: info.outputPath("registered.png") });
-  await button("管理").click();
+  await button("再設定").click();
   await expect(button("登録情報を削除")).toBeVisible();
+  await page.keyboard.press("Escape");
   await page.getByRole("tab", { name: "データ管理" }).click();
   await expect(button("キャッシュを削除")).toBeVisible();
   await page.screenshot({ path: info.outputPath("data.png") });

@@ -9,13 +9,21 @@ export function useAutoSync(tick: () => Promise<void>, view: string) {
   useEffect(() => {
     let active = true;
     let busy = false;
+    let rerunPending = false;
     let interval: number | undefined;
     let pendingWake: number | undefined;
     const canRun = () => document.visibilityState !== "hidden" && navigator.onLine !== false;
     const run = async () => {
-      if (!active || busy || !canRun()) return;
+      if (!active || !canRun()) return;
+      if (busy) { rerunPending = true; return; }
       busy = true;
-      try { await latest.current(); } finally { busy = false; }
+      try { await latest.current(); } finally {
+        busy = false;
+        if (rerunPending) {
+          rerunPending = false;
+          void run();
+        }
+      }
     };
     const notify = () => { void run(); };
     wake.current = notify;

@@ -10,9 +10,9 @@ Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean duri
 
 The source code is available under the MIT license. This README describes repository version **2.0.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
 
-**The September 7, 2026 record shows Chrome 1.5.0 published and 1.6.0 awaiting review.** Version 1.6.0 was submitted with automatic publication after approval. Firefox had not been submitted as of that date. See the [changelog](./CHANGELOG.md) and [Chrome submission record](./docs/chrome-submission-1.6.0.md) (Japanese) for details, and the Chrome Web Store link above for current availability.
+Chrome **1.6.0** was the published version on December 13, 2026. See the [changelog](./CHANGELOG.md), [Firefox development guide](./docs/firefox-verification.md), and [previous release records](./docs/archive/).
 
-For Firefox development and submission, see the [verification guide](./docs/firefox-verification.md), [publication guide](./docs/firefox-publishing.md) (Japanese), and [source build instructions for reviewers](./BUILDING.md).
+To try the dashboard without a university account, run `npm run demo:store` after installing dependencies and open http://127.0.0.1:4178. The [synthetic demo](./scripts/store-demo/README.md) runs locally with no university requests or live sign-in. See the [sample screens](./assets/store/2.0/screenshots.png).
 
 ## What you can do
 
@@ -81,7 +81,7 @@ Do not select the project root. Its manifest only shows a development guide when
 
 Bug reports, feature suggestions, translations, and improvements to code or documentation are welcome. Use [GitHub Issues](https://github.com/haze-355/KOAN-Plus/issues) or Pull Requests. Do not attach university IDs, credentials, personal grades, or message bodies. Report vulnerabilities according to [SECURITY.md](./SECURITY.md), not in public issues.
 
-Read the [contribution guide](./CONTRIBUTING.md) and [code of conduct](./CODE_OF_CONDUCT.md) (Japanese). See [CI](./.github/workflows/ci.yml) for verification commands.
+Read the [contribution guide](.github/CONTRIBUTING.md) and [code of conduct](.github/CODE_OF_CONDUCT.md) (Japanese). See [CI](./.github/workflows/ci.yml) for verification commands.
 
 ```sh
 npm run dev                      # UI development server

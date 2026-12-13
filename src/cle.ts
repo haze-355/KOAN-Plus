@@ -3,7 +3,7 @@ import { withoutInlineHandlers } from "./parser-html";
 import { restoreCleAnnouncements, sortedAnnouncements } from "./cle-cache";
 import { MANUAL_REFRESH_TTL_MS } from "./sync";
 import { applyCacheOwnership, hashCacheOwner, ownerView, resourceOwner, type CacheOwnership } from "./cache-owner";
-import { CHECKPOINT_INTERVAL_MS, crawlCleList, type CleListCrawl } from "./cle-crawl";
+import { CHECKPOINT_INTERVAL_MS, crawlCleList, fingerprint, type CleListCrawl } from "./cle-crawl";
 import { httpFailure, isAuthenticationError, pageFailure, requestFailure, responseFailure, type FailureKind, type FailureResponse } from "./request-error";
 import {
   CLE_CACHE_KEY,
@@ -143,6 +143,7 @@ export type CleMaterial = {
   // Only direct file attachments have a reusable, versioned listing.
   sourceModified?: string;
   attachmentCheckedAt?: string;
+  isNew?: boolean;
 };
 
 export type CleMaterialList = CacheOwnership & {
@@ -152,6 +153,7 @@ export type CleMaterialList = CacheOwnership & {
   complete?: boolean;
   warnings?: string[];
   crawl?: MaterialCrawl;
+  previousMaterialKeys?: string[];
   unownedCrawl?: MaterialCrawl;
   unownedHistory?: MaterialCrawl[];
 };
@@ -169,7 +171,7 @@ type MaterialCrawl = {
   stable: boolean;
   retryAt?: number;
 };
-const MATERIAL_OWNER_RESOURCES = { materials: ["materials", "updatedAt", "complete", "warnings", "crawl"] } as const;
+const MATERIAL_OWNER_RESOURCES = { materials: ["materials", "updatedAt", "complete", "warnings", "crawl", "previousMaterialKeys"] } as const;
 
 export type CleData = CacheOwnership & {
   courses: CleCourse[];
@@ -253,6 +255,7 @@ type CleTabResponse = {
 };
 
 type CleTabMessage = FailureResponse & {
+  tabUnresponsive?: boolean;
   ok: boolean;
   response?: CleTabResponse;
   error?: string;
@@ -291,6 +294,7 @@ type CleRefreshContext = {
   listErrors?: Map<string, unknown>;
   requiresOwner?: boolean;
   taskOwnerHash?: string;
+  wroteListCheckpoint?: boolean;
   checkpointStore?: CleRefreshContext["listStore"];
   listStore?: { read: (url: string) => CleListCrawl | undefined; save: (url: string, state: CleListCrawl) => boolean };
 };
@@ -394,6 +398,7 @@ class CleRequestError extends Error {
   readonly status: number;
   readonly retryAfterMs: number;
   readonly retryable: boolean;
+  readonly tabUnresponsive: boolean;
 
   constructor(
     message: string,
@@ -401,6 +406,7 @@ class CleRequestError extends Error {
       status?: number;
       retryAfterMs?: number;
       retryable?: boolean;
+      tabUnresponsive?: boolean;
       cause?: unknown;
       kind?: FailureKind;
     } = {},
@@ -411,6 +417,7 @@ class CleRequestError extends Error {
     this.status = options.status || cause?.status || 0;
     this.kind = options.kind || cause?.kind || httpFailure(this.status)?.kind || "network";
     this.retryAfterMs = Math.max(0, options.retryAfterMs || 0, (cause?.retryAt || 0) - Date.now());
+    this.tabUnresponsive = Boolean(options.tabUnresponsive);
     this.retryable = options.retryable ?? (this.status ? isRetryableStatus(this.status) : this.kind === "network");
   }
 }
@@ -631,6 +638,7 @@ function acquireLease() {
   }
   const leaseValue = `${now + CLE_REFRESH_DEADLINE_MS + REQUEST_TIMEOUT_MS}:${Math.random().toString(36).slice(2)}`;
   const release = () => {
+    globalThis.window?.removeEventListener?.("pagehide", release);
     if (readCoordinationValue(CLE_LEASE_KEY) === leaseValue) {
       removeCoordinationValue(CLE_LEASE_KEY);
     }
@@ -647,6 +655,7 @@ function acquireLease() {
       return release;
     }
     if (verified !== leaseValue) throw new Error("別の画面でCLEを更新中です。");
+    globalThis.window?.addEventListener?.("pagehide", release);
   }
   return release;
 }
@@ -895,10 +904,10 @@ async function fetchJsonOnce(
     );
   }
   if (!result?.ok || !result.response) {
-    const classified = responseFailure(result);
+    const classified = responseFailure(result || {});
     throw new CleRequestError(
       classified.kind === "network" && /応答しませんでした/.test(result?.error || "") ? "CLEタブが応答しませんでした。" : classified.message,
-      { cause: classified },
+      { cause: classified, tabUnresponsive: result?.tabUnresponsive },
     );
   }
   const response = result.response;
@@ -979,14 +988,16 @@ async function fetchJson(url: string, tabId?: number, context?: CleRefreshContex
             error instanceof Error ? error.message : String(error),
             { retryable: !isCleAuthenticationError(error), cause: error },
           );
+        const fallback = requestTabId != null && (requestError.tabUnresponsive ||
+          (!requestError.status && requestError.kind === "network" && requestError.retryable));
         if (
-          !requestError.retryable ||
+          (!fallback && !requestError.retryable) ||
           isCleAuthenticationError(requestError) ||
           attempt >= REQUEST_RETRY_LIMIT
         ) {
           throw requestError;
         }
-        if (!requestError.status && /timeout|timed out|unresponsive|応答.*(?:返りません|しません|できません)|取得開始期限/i.test(requestError.message)) {
+        if (fallback) {
           requestTabId = undefined;
         }
         if (requestError.retryAfterMs > RETRY_MAX_DELAY_MS || requestError.retryAfterMs >= refreshRemaining(context)) throw requestError;
@@ -1046,6 +1057,8 @@ function normalizeMaterialList(courseId: string, value: unknown): CleMaterialLis
     ...(record.resourceOwners ? { resourceOwners: asRecord(record.resourceOwners) as Record<string, string> } : {}),
     ...(record.pendingResources ? { pendingResources: asRecord(record.pendingResources) as CacheOwnership["pendingResources"] } : {}),
     ...(record.retainedResources ? { retainedResources: asRecord(record.retainedResources) as CacheOwnership["retainedResources"] } : {}),
+    ...(Array.isArray(record.previousMaterialKeys) && record.previousMaterialKeys.every(key => typeof key === "string")
+      ? { previousMaterialKeys: record.previousMaterialKeys } : {}),
     ...(asRecord(record.crawl).version === 1 && Array.isArray(asRecord(record.crawl).queue) ? { crawl: record.crawl as MaterialCrawl } : {}),
     ...(asRecord(record.unownedCrawl).version === 1 ? { unownedCrawl: record.unownedCrawl as MaterialCrawl } : {}),
     ...(Array.isArray(record.unownedHistory) ? { unownedHistory: record.unownedHistory as MaterialCrawl[] } : {}),
@@ -1333,7 +1346,7 @@ function extractFileIdentifier(value: string) {
   }
 }
 
-async function fetchFileMetadataBatch(urls: string[], tabId?: number) {
+async function fetchFileMetadataBatch(urls: string[], context: CleRefreshContext, tabId?: number) {
   const metadataByUrl = new Map<string, { fileName: string; mimeType: string }>();
   if (!urls.length) return metadataByUrl;
   while (urls.length) {
@@ -1347,14 +1360,15 @@ async function fetchFileMetadataBatch(urls: string[], tabId?: number) {
           tabId,
         }) as Promise<CleTabMessage>;
         holdUntil(request);
-        return withTimeout(request, Math.max(REQUEST_TIMEOUT_MS, batch.length * 4000));
-      }, undefined, Math.min(6, urls.length), () => 2,
+        return withTimeout(request, Math.max(REQUEST_TIMEOUT_MS, batch.length * 4000), context);
+      }, context, Math.min(6, urls.length), () => 2,
         response => Array.isArray(response?.heads) && response.heads.some(head => head.status === 429 || head.status === 503));
-      if (!result?.ok && isCleAuthenticationError(result?.error)) {
-        throw new Error(result?.error || "CLEの認証が切れました。");
+      if (!result?.ok && isCleAuthenticationError(result)) {
+        throw requestFailure("authentication", 401);
       }
       const heads = result?.ok && Array.isArray(result.heads) ? result.heads : [];
       for (const head of heads) {
+        if (head.status === 401) throw requestFailure("authentication", 401);
         if (!head.ok) continue;
         const id = extractFileIdentifier(head.url);
         if (id) {
@@ -1365,28 +1379,29 @@ async function fetchFileMetadataBatch(urls: string[], tabId?: number) {
         }
       }
     } catch (error) {
-      if (isCleAuthenticationError(error)) throw error;
+      if (isCleAuthenticationError(error) || error instanceof CleDeadlineError) throw error;
       // Continue with the other batches and slower name resolution paths.
     }
   }
   return metadataByUrl;
 }
 
-async function fetchVisibleFileNames(tabId?: number) {
+async function fetchVisibleFileNames(context: CleRefreshContext, tabId?: number) {
   try {
+    ensureRefreshTime(context);
     const result = await withTimeout(
       chrome.runtime.sendMessage({
         type: "cle-visible-files",
         tabId,
       }) as Promise<CleTabMessage>,
-      REQUEST_TIMEOUT_MS,
+      REQUEST_TIMEOUT_MS, context,
     );
-    if (!result?.ok && isCleAuthenticationError(result?.error)) {
-      throw new Error(result?.error || "CLEの認証が切れました。");
+    if (!result?.ok && isCleAuthenticationError(result)) {
+      throw requestFailure("authentication", 401);
     }
     return result?.ok && Array.isArray(result.files) ? result.files : [];
   } catch (error) {
-    if (isCleAuthenticationError(error)) throw error;
+    if (isCleAuthenticationError(error) || error instanceof CleDeadlineError) throw error;
     return [];
   }
 }
@@ -1394,11 +1409,13 @@ async function fetchVisibleFileNames(tabId?: number) {
 async function fetchDocumentFileNames(
   courseId: string,
   contentIds: string[],
+  context: CleRefreshContext,
   tabId?: number,
 ) {
   if (!contentIds.length) return [];
   const files: Array<{ url: string; fileName: string; contentId?: string }> = [];
   for (let start = 0; start < contentIds.length; start += 30) {
+    ensureRefreshTime(context);
     const batch = contentIds.slice(start, start + 30);
     try {
       const result = await withTimeout(
@@ -1408,14 +1425,14 @@ async function fetchDocumentFileNames(
           contentIds: batch,
           tabId,
         }) as Promise<CleTabMessage>,
-        Math.max(REQUEST_TIMEOUT_MS, batch.length * 30 * 1000),
+        Math.max(REQUEST_TIMEOUT_MS, batch.length * 30 * 1000), context,
       );
-      if (!result?.ok && isCleAuthenticationError(result?.error)) {
-        throw new Error(result?.error || "CLEの認証が切れました。");
+      if (!result?.ok && isCleAuthenticationError(result)) {
+        throw requestFailure("authentication", 401);
       }
       if (result?.ok && Array.isArray(result.files)) files.push(...result.files);
     } catch (error) {
-      if (isCleAuthenticationError(error)) throw error;
+      if (isCleAuthenticationError(error) || error instanceof CleDeadlineError) throw error;
       // Keep names from successful batches; unresolved files receive fallback names.
     }
   }
@@ -1440,6 +1457,7 @@ type CleDocumentStub = {
 async function resolveMaterialNames(
   courseId: string,
   materials: CleMaterial[],
+  context: CleRefreshContext,
   tabId?: number,
   documents: Map<string, CleDocumentStub> = new Map(),
   previous: CleMaterial[] = [],
@@ -1493,12 +1511,12 @@ async function resolveMaterialNames(
   }
   if (!unresolved.size) return resolved;
 
-  applyNamesByUrl(await fetchVisibleFileNames(tabId));
+  applyNamesByUrl(await fetchVisibleFileNames(context, tabId));
   if (!unresolved.size) return resolved;
 
   const metadataByUrl = await fetchFileMetadataBatch(
     [...new Set([...unresolved.keys()].map((index) => resolved[index].downloadUrl))],
-    tabId,
+    context, tabId,
   );
   for (const [index, id] of unresolved) {
     const metadata = id ? metadataByUrl.get(id) : null;
@@ -1521,7 +1539,7 @@ async function resolveMaterialNames(
     else byDocument.set(scanId, [index]);
   }
   if (byDocument.size) {
-    const documentFiles = await fetchDocumentFileNames(courseId, [...byDocument.keys()], tabId);
+    const documentFiles = await fetchDocumentFileNames(courseId, [...byDocument.keys()], context, tabId);
     applyNamesByUrl(documentFiles);
     const filesByContent = new Map<string, Array<{ fileName: string }>>();
     for (const file of documentFiles) {
@@ -1551,6 +1569,26 @@ function materialIdentity(material: CleMaterial) {
   return resourceId
     ? `${material.contentId}:resource:${resourceId}`
     : `${material.contentId}:url:${normalizedFileUrl(material.downloadUrl)}`;
+}
+
+// A checkpoint includes partially discovered files. Carry the last complete
+// inventory through retries, distinguishing an empty inventory from a first scan.
+function createMaterialComparison(cached: CleMaterialList | null) {
+  const key = (item: CleMaterial) => fingerprint(materialIdentity(item));
+  const previous = cached?.complete === false ? cached.previousMaterialKeys : cached?.materials.map(key);
+  const priorNew = new Set(cached?.materials.filter(item => item.isNew).map(key));
+  return (items: CleMaterial[], complete: boolean) => {
+    const known = complete && previous ? new Set(previous) : undefined;
+    const materials = items.map(item => {
+      const isNew = complete ? !!known && !known.has(key(item)) : priorNew.has(key(item));
+      if (!!item.isNew === isNew) return item;
+      const copy = { ...item };
+      if (isNew) copy.isNew = true;
+      else delete copy.isNew;
+      return copy;
+    });
+    return { materials, ...(!complete && previous ? { previousMaterialKeys: previous } : {}) };
+  };
 }
 
 function preferNamedMaterial(left: CleMaterial, right: CleMaterial) {
@@ -1743,7 +1781,7 @@ function appendUniqueRecords(
   }
 }
 
-function createCheckpointStore() {
+function createCheckpointStore(context: CleRefreshContext) {
   let raw = readCoordinationValue(CLE_CACHE_KEY);
   let saved = loadCleCache(raw) || EMPTY_CLE_DATA;
   return {
@@ -1765,6 +1803,7 @@ function createCheckpointStore() {
       const next = { ...saved, listCrawls: { ...saved.listCrawls, [name]: state }, listCrawlHistory };
       const write = saveCleCache(next);
       if (!write.ok) return false;
+      if (write.serialized !== latest) context.wroteListCheckpoint = true;
       saved = next;
       raw = write.serialized;
       return true;
@@ -1786,7 +1825,7 @@ export async function fetchAllResults(
   const key = normalizePageUrl(url, url);
   const liveUsers = new Map<string, string>();
   const store = context?.listStore ?? (context?.persistLists
-    ? context.checkpointStore ??= createCheckpointStore()
+    ? context.checkpointStore ??= createCheckpointStore(context)
     : undefined);
   const previous = store?.read(key);
   try {
@@ -1982,11 +2021,11 @@ function materialContentsPath(courseId: string, contentId?: string) {
   return contentId ? `${root}/${encodeURIComponent(contentId)}` : root;
 }
 
-async function fetchContents(courseId: string, scan: MaterialScan, parentId?: string, recursive = false, context?: CleRefreshContext) {
+async function fetchContents(courseId: string, scan: MaterialScan, parentId?: string, recursive = false) {
   const path = materialContentsPath(courseId, parentId) + (parentId ? "/children" : "");
   const params = new URLSearchParams({ limit: String(MATERIALS_PAGE_SIZE), fields: CONTENT_FIELDS });
   if (recursive) params.set("recursive", "true");
-  const list = (url: string) => fetchAllResults(url, scan.tabId, "資料一覧", context, { strict: true, material: true });
+  const list = (url: string) => fetchAllResults(url, scan.tabId, "資料一覧", scan.context, { strict: true, material: true });
   const ultra = async () => {
     // Ultra uses a literal ROOT and string handlers. Never follow activity,
     // assessment or tracking links from the outline.
@@ -2091,7 +2130,7 @@ async function fetchDocumentDetails(
   let failed = false;
   for (const prefix of materialPrefixesFor(courseId)) {
     try {
-      const detail = await fetchJson(`${API_ORIGIN}${prefix}${path}`, scan.tabId);
+      const detail = await fetchJson(`${API_ORIGIN}${prefix}${path}`, scan.tabId, scan.context);
       if (!isJsonRecord(detail)) {
         failed = true;
         continue;
@@ -2135,6 +2174,7 @@ function materialPreview(owner: string | null, notify?: MaterialPreview): Materi
 }
 
 type MaterialScan = {
+  context: CleRefreshContext;
   preview?: MaterialPreview;
   ultra?: boolean;
   priorFiles?: Map<string, CleMaterial[]>;
@@ -2213,7 +2253,7 @@ async function fetchAttachmentList(
   try {
     const { items, base } = await fetchMaterialEndpoint(courseId, async (prefix) => {
       const base = `${API_ORIGIN}${prefix}${suffix}`;
-      const items = await fetchAllResults(`${base}?limit=${MATERIALS_PAGE_SIZE}`, scan.tabId, "添付資料", undefined, { strict: true, material: true });
+      const items = await fetchAllResults(`${base}?limit=${MATERIALS_PAGE_SIZE}`, scan.tabId, "添付資料", scan.context, { strict: true, material: true });
       return { items, base };
     });
     return items.flatMap((attachment): CleMaterial[] => {
@@ -2346,6 +2386,7 @@ async function fetchUnownedMaterials(
   const documents = new Map<string, CleDocumentStub>();
   const warnings: string[] = [];
   const scan: MaterialScan = {
+    context: { deadlineAt: Date.now() + CLE_REFRESH_DEADLINE_MS },
     tabId, preview, documents, warnings, observedContents: new Set(), failedContents: new Set(), failedFolders: new Set(),
     foldersByPath: new Map(), rootFailed: false,
   };
@@ -2358,7 +2399,7 @@ async function fetchUnownedMaterials(
         0,
         scan,
       );
-      const namedMaterials = await resolveMaterialNames(courseId, materials, tabId, documents, cached?.materials);
+      const namedMaterials = await resolveMaterialNames(courseId, materials, scan.context, tabId, documents, cached?.materials);
       const uniqueByResource = new Map<string, CleMaterial>();
       namedMaterials.forEach((material) => {
         const key = materialIdentity(material);
@@ -2379,9 +2420,11 @@ async function fetchUnownedMaterials(
           const folderOrder = jaCollator.compare(left.folderPath.join("/"), right.folderPath.join("/"));
           return folderOrder || jaCollator.compare(left.title, right.title);
         });
+      const compareMaterials = createMaterialComparison(cached);
+      const items = !unique.length && cached?.materials.length && !scan.observedContents.size ? cached.materials : unique;
       const result = {
         courseId,
-        materials: !unique.length && cached?.materials.length && !scan.observedContents.size ? cached.materials : unique,
+        ...compareMaterials(items, warnings.length === 0),
         updatedAt: new Date().toISOString(),
         complete: warnings.length === 0,
         warnings: [...new Set(warnings)],
@@ -2449,6 +2492,7 @@ export async function fetchCourseMaterials(
     return [...byId.values()].sort((left, right) => timestampValue(right.addedAt) - timestampValue(left.addedAt) ||
       jaCollator.compare(left.folderPath.join("/"), right.folderPath.join("/")) || jaCollator.compare(left.title, right.title));
   };
+  const compareMaterials = createMaterialComparison(cached);
   let result = cached || base;
   let lastSave = Date.now();
   const publish = (complete = false, flush = false) => {
@@ -2458,9 +2502,9 @@ export async function fetchCourseMaterials(
     lastSave = Date.now();
     const next: CleMaterialList = {
       courseId,
-      materials: !complete && cached?.materials.length
+      ...compareMaterials(!complete && cached?.materials.length
         ? unique([...cached.materials, ...state.materials])
-        : state.materials,
+        : state.materials, complete),
       updatedAt: complete ? new Date().toISOString() : cached?.updatedAt || new Date().toISOString(),
       complete, warnings: [...new Set(warnings)], ...(complete ? {} : { crawl: state }),
     };
@@ -2496,7 +2540,7 @@ export async function fetchCourseMaterials(
   const request = (async () => {
     try {
       const scan: MaterialScan = {
-        tabId, ultra: state.ultra, documents: new Map(state.documents), warnings, observedContents: new Set(), failedContents: new Set(),
+        context, tabId, ultra: state.ultra, documents: new Map(state.documents), warnings, observedContents: new Set(), failedContents: new Set(),
         failedFolders: new Set(), foldersByPath: new Map(), rootFailed: false,
       };
       if (!force && !resume && owner && cached?.complete && resourceOwner(cached, "materials") === owner) {
@@ -2522,7 +2566,7 @@ export async function fetchCourseMaterials(
             return;
           }
           const contents = folder.contentId && scan.tree ? scan.tree.get(folder.contentId) || []
-            : await fetchContents(courseId, scan, folder.contentId || undefined, false, context);
+            : await fetchContents(courseId, scan, folder.contentId || undefined);
           if (scan.ultra) state.ultra = true;
           if (!folder.contentId && !scan.ultra && contents.some(item => contentHasChildren(item) && contentHandlerId(item)) && !resume) {
             try {
@@ -2566,7 +2610,7 @@ export async function fetchCourseMaterials(
           if (!publish()) throw new Error("資料の途中保存に失敗しました。");
         });
       }
-      state.materials = unique(await resolveMaterialNames(courseId, state.materials, tabId, new Map(state.documents), previousNames));
+      state.materials = unique(await resolveMaterialNames(courseId, state.materials, context, tabId, new Map(state.documents), previousNames));
       const complete = state.stable && !warnings.length;
       if (!complete) state.retryAt = Date.now() + MANUAL_REFRESH_TTL_MS;
       if (!publish(complete, true)) throw new Error("資料一覧の保存に失敗しました。");
@@ -3005,7 +3049,6 @@ async function fetchTaskStatus(
   const student = course.student?.get(task.id);
   const bulk = course.bulk?.get(task.id);
   let grade = taskGradeFromCourse(task, course);
-  let gradeError: unknown;
   if (!grade) {
     try {
       const value = await fetchJson(`${path}/users/me`, tabId, context);
@@ -3016,7 +3059,7 @@ async function fetchTaskStatus(
       };
     } catch (error) {
       if (isCleAuthenticationError(error) || shouldStopOptionalReads(error)) throw error;
-      gradeError = error;
+      return { task, verified: false, error };
     }
   }
   const finish = (evidence: TaskStatusEvidence): TaskStatusFetchResult => ({
@@ -3054,7 +3097,7 @@ async function fetchTaskStatus(
     gradeSucceeded: Boolean(grade),
   });
   if (evidence.verified && evidence.status) return finish(evidence);
-  return { task, verified: false, error: gradeError };
+  return { task, verified: false };
 }
 
 function gradebookTask(
@@ -3244,6 +3287,7 @@ function mergeCachedTaskStatuses(tasks: CleTask[], previousTasks: CleTask[]) {
   const previousByKey = new Map(previousTasks.map((task) => [cachedTaskKey(task), task]));
   return tasks.map((task) => {
     const previous = previousByKey.get(cachedTaskKey(task));
+    if (previous === task) return task;
     return previous
       ? {
         ...task,
@@ -3399,7 +3443,9 @@ async function refreshTaskStatuses(
   context?: CleRefreshContext,
   firstLoad = false,
 ) {
-  const { candidates, ready } = taskStatusCandidates(tasks, { force, priorityCourseId });
+  const now = Date.now();
+  const released = tasks.filter(task => (task.release?.start ?? 0) <= now);
+  const { candidates, ready } = taskStatusCandidates(released, { force, priorityCourseId, now });
   const statuses = new Map<string, CleTask>();
   const byId = new Map(courses.map((course) => [course.courseId, course]));
   const byCourse = new Map<string, CleTask[]>();
@@ -3984,15 +4030,17 @@ async function refreshAnnouncements(
   previous: Record<string, CleAnnouncementCourseCache>,
   recentCourseIds: Set<string>,
   priorityCourseCode: string,
+  bypassBackoff: boolean,
   tabId?: number,
   context?: CleRefreshContext,
 ) {
+  let updatedCount = 0;
   const cache = { ...previous };
   const now = Date.now();
   const candidates = courses
     .filter((course) => {
       const entry = cache[course.courseId];
-      if (entry?.nextRetryAt && entry.nextRetryAt > now) return false;
+      if (!bypassBackoff && entry?.nextRetryAt && entry.nextRetryAt > now) return false;
       return !isFresh(entry?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS);
     })
     .sort((left, right) => {
@@ -4009,13 +4057,7 @@ async function refreshAnnouncements(
     try {
       ensureRefreshTime(context);
       const announcements = await fetchAnnouncements(course, tabId, context);
-      const old = cache[course.courseId];
-      if (!announcements.length && (old?.announcements.length || 0) > 0) {
-        throw new CleRequestError(
-          `${course.name}の連絡事項が空応答だったため、以前のデータを保持します。`,
-          { retryable: true },
-        );
-      }
+      updatedCount++;
       cache[course.courseId] = {
         announcements,
         updatedAt: new Date().toISOString(),
@@ -4026,6 +4068,13 @@ async function refreshAnnouncements(
       if (isCleAuthenticationError(error)) throw error;
       if (error instanceof CleDeadlineError) return;
       const old = cache[course.courseId];
+      if (error instanceof CleRequestError && (error.status === 403 || error.status === 404)) {
+        cache[course.courseId] = {
+          announcements: old?.announcements || [], updatedAt: new Date().toISOString(), failureCount: 0, nextRetryAt: 0,
+        };
+        updatedCount++;
+        return;
+      }
       const failureCount = (old?.failureCount || 0) + 1;
       const base = 60 * 1000 * (2 ** Math.min(failureCount - 1, 6));
       const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(base / 4)));
@@ -4052,7 +4101,7 @@ async function refreshAnnouncements(
   const pendingCount = courses.filter((course) =>
     !isFresh(cache[course.courseId]?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS)
   ).length;
-  return { announcements, cache, updatedAt, pendingCount };
+  return { announcements, cache, updatedAt, pendingCount, updatedCount };
 }
 
 const MESSAGE_PAGINATION_VERSION = 3;
@@ -4115,9 +4164,10 @@ export async function refreshCle(
       onProgress?.(`${[...completed].join(" / ")} 取得済み`);
     };
     const now = new Date().toISOString();
+    const bypassBackoff = force || Boolean(options.bypassBackoff);
     const coursesFresh = !force &&
       isFresh(clePartUpdatedAt(previous, "coursesUpdatedAt"), CLE_COURSES_TTL_MS);
-    const tasksFresh = !force &&
+    let tasksFresh = !force &&
       previous?.taskScopeVersion === CLE_TASK_SCOPE_VERSION &&
       isFresh(clePartUpdatedAt(previous, "tasksUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASKS_TTL_MS);
     const messagesTtl = options.refreshRecent
@@ -4125,34 +4175,35 @@ export async function refreshCle(
       : options.messagesFocused
       ? CLE_MESSAGES_FOCUSED_TTL_MS
       : CLE_MESSAGES_TTL_MS;
-    const previousMessagesComplete =
+    let previousMessagesComplete =
       previous?.messagesComplete !== false &&
       (previous?.messagesPendingCount || 0) === 0;
     // One bounded upgrade recovery for legacy pagination failures. Older
     // versions replaced the cause with a generic waiting message. The global
     // cooldown/lease still applies; a subsequent failure uses normal backoff.
     const recoverLegacyBoundary = needsMessageRecoveryUpgrade(previous);
-    const messagesFresh = !force &&
+    let messagesFresh = !force &&
       previousMessagesComplete &&
       isFresh(clePartUpdatedAt(previous, "messagesUpdatedAt"), messagesTtl);
-    const willFetchMessages = !messagesFresh && (force || recoverLegacyBoundary || retryAvailable(CLE_MESSAGES_FAILURE_KEY));
-    const taskStatusesFresh = !force &&
+    let willFetchMessages = !messagesFresh && (bypassBackoff || recoverLegacyBoundary || retryAvailable(CLE_MESSAGES_FAILURE_KEY));
+    let taskStatusesFresh = !force &&
       isFresh(clePartUpdatedAt(previous, "taskStatusesUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASK_STATUSES_TTL_MS);
     const activeCourses = options.activeCourses || [];
     const courseFailure = readFailureState(CLE_COURSES_FAILURE_KEY);
     const verifySession = () => fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
     // A cached membership and a gradebook queried by userId do not establish
     // who is signed in. Verify before using an account-specific continuation.
-    const resumeMessages = willFetchMessages && previous.messagesComplete === false
+    let resumeMessages = willFetchMessages && previous.messagesComplete === false
       ? validateMessageCursor(previous.messagesNextPage) : null;
-    if (coursesFresh && previous.ownerHash && courseFailure.nextRetryAt <= Date.now() &&
+    const courseRetryAllowed = bypassBackoff || courseFailure.nextRetryAt <= Date.now();
+    if (coursesFresh && previous.ownerHash && courseRetryAllowed &&
         (resumeMessages || (previous.taskStatusPendingCount && selectTaskStatusTargets(previous.tasks, { force: false }).targets.length))) {
       await verifySession();
       if (!context.ownerHash || context.ownerHash !== previous.ownerHash) {
         return { ...storedPrevious, warnings: ["利用者を確認できないため、以前のデータを保持しました。"] };
       }
     }
-    const coursesPromise = coursesFresh || (!force && courseFailure.nextRetryAt > Date.now())
+    const coursesPromise = coursesFresh || !courseRetryAllowed
       ? Promise.resolve({
         courses: previous?.courses || [],
         updatedAt: clePartUpdatedAt(previous, "coursesUpdatedAt"),
@@ -4164,7 +4215,14 @@ export async function refreshCle(
       })
       : fetchCourses(tabId, context)
         .then((courses) => {
-          if (context.ownerHash) previous = ownerView(storedPrevious, EMPTY_CLE_DATA, CLE_OWNER_RESOURCES, context.ownerHash);
+          if (context.ownerHash) {
+            previous = ownerView(storedPrevious, EMPTY_CLE_DATA, CLE_OWNER_RESOURCES, context.ownerHash);
+            if (storedPrevious.ownerHash && context.ownerHash !== storedPrevious.ownerHash) {
+              tasksFresh = messagesFresh = taskStatusesFresh = previousMessagesComplete = false;
+              resumeMessages = null;
+              willFetchMessages = true;
+            }
+          }
           const partial = [...context.partialLists!].some(url => new URL(url).pathname.endsWith("/users/me/courses"));
           if (partial) {
             const error = [...context.listErrors!.entries()].find(([url]) => new URL(url).pathname.endsWith("/users/me/courses"))?.[1];
@@ -4198,6 +4256,11 @@ export async function refreshCle(
             coursesVerified: false,
           };
         });
+    // Resolve membership before reusing account-specific freshness or backoff.
+    const tasksDeferred = !bypassBackoff && !retryAvailable(CLE_TASKS_FAILURE_KEY);
+    if (storedPrevious.ownerHash && !coursesFresh && (tasksFresh || !willFetchMessages || tasksDeferred)) {
+      await coursesPromise;
+    }
     const scopePromise = coursesPromise.then((result) => {
       const resolvedCourses = resolveActiveCleCourses(result.courses, activeCourses);
       const getFocus = options.focus;
@@ -4218,7 +4281,7 @@ export async function refreshCle(
     });
     const discoveredGrades = new Map<string, CourseGradeEvidence>();
     const tasksPromise =
-      tasksFresh || (!force && !retryAvailable(CLE_TASKS_FAILURE_KEY))
+      tasksFresh || (tasksDeferred && !(context.ownerHash && context.ownerHash !== storedPrevious.ownerHash))
         ? scopePromise.then(({ courses, coursesVerified }) => {
           if (!tasksFresh) warnings.push("課題: 再試行待機中のため以前のデータを使用");
           markDone("課題キャッシュ");
@@ -4394,31 +4457,33 @@ export async function refreshCle(
           announcements: previous ? restoreCleAnnouncements(previous).announcements || [] : [],
           cache: previousCache,
           updatedAt: clePartUpdatedAt(previous, "announcementsUpdatedAt"),
-          pendingCount: Math.max(1, activeCourses.length),
+          updatedCount: 0, pendingCount: Math.max(1, activeCourses.length),
         };
       }
       // Explicit scope can start while the message list is still paging. When
       // no scope is known, the latest messages still identify relevant courses.
       const recentMessages = activeCourses.length ? previous?.messages || [] : (await messagesPromise).messages;
       const recentCourseIds = new Set([...tasks.map((task) => task.courseId), ...recentMessages.map((message) => message.courseId)]);
-      const candidates = activeCourses.length ? resolvedCourses : courses.filter((course) => recentCourseIds.has(course.courseId));
+      const candidates = activeCourses.length ? resolvedCourses : courses.filter((course) => course.available !== false && recentCourseIds.has(course.courseId));
       onProgress?.("連絡事項を取得中");
       const result = await refreshAnnouncements(candidates, previousCache, recentCourseIds,
-        options.focus?.().courseCode ?? options.priorityCourseCode ?? "", tabId, context);
+        options.focus?.().courseCode ?? options.priorityCourseCode ?? "", bypassBackoff || Boolean(options.refreshRecent), tabId, context);
       preview({ announcements: result.announcements });
       return result;
     });
-    const [{ courses, updatedAt: coursesUpdatedAt, taskResult }, messagesResult, statusResult, announcementResult] =
-      await allOrDrain([scopeAndTasks, messagesPromise, statusPromise, announcementPromise]);
-    // Cached courses and message-only responses can leave the session unidentified.
-    // Reuse grade evidence when available, and respect the membership retry window.
-    if (coursesFresh && storedPrevious.ownerHash && !context.ownerHash && !context.ownerConflict &&
-        courseFailure.nextRetryAt <= Date.now()) {
-      await verifySession();
-    }
-    const tasks = discoveredGrades.size && !context.ownerConflict
-      ? await refreshTaskReleases(statusResult.tasks, force, tabId, context)
-      : statusResult.tasks;
+    const releasesPromise = statusPromise.then(async statusResult => {
+      // Cached courses and message-only responses can leave the session unidentified.
+      // Reuse grade evidence when available, and respect the membership retry window.
+      if (coursesFresh && storedPrevious.ownerHash && !context.ownerHash && !context.ownerConflict &&
+          courseRetryAllowed) {
+        await verifySession();
+      }
+      return discoveredGrades.size && !context.ownerConflict
+        ? await refreshTaskReleases(statusResult.tasks, force, tabId, context)
+        : statusResult.tasks;
+    });
+    const [{ courses, updatedAt: coursesUpdatedAt, taskResult }, messagesResult, statusResult, announcementResult, tasks] =
+      await allOrDrain([scopeAndTasks, messagesPromise, statusPromise, announcementPromise, releasesPromise]);
     const { messages } = messagesResult;
     let taskStatusesUpdatedAt = clePartUpdatedAt(previous, "taskStatusesUpdatedAt");
     if (statusResult.targetCount === 0) {
@@ -4442,7 +4507,7 @@ export async function refreshCle(
 
     const announcements = announcementResult.announcements;
     const announcementsUpdatedAt = announcementResult.updatedAt;
-    if (Object.values(announcementResult.cache).some(entry => entry.updatedAt === now)) markResource("announcements", false);
+    if (announcementResult.updatedCount) markResource("announcements", false);
     if (courses.length && !announcementResult.pendingCount && ![...context.partialLists!].some(url => url.includes("/announcements"))) {
       markResource("announcements", true);
     }
@@ -4455,7 +4520,7 @@ export async function refreshCle(
     const tasksUpdatedAt = taskResult.updatedAt;
     const messagesUpdatedAt = messagesResult.updatedAt;
     removeCoordinationValue(CLE_FAILURE_KEY);
-    const checkpoints = loadCleCache();
+    const checkpoints = context.wroteListCheckpoint ? loadCleCache() : storedPrevious;
     const next: CleData = {
       courses,
       tasks,
@@ -4499,6 +4564,7 @@ export async function refreshCle(
       !state.complete || Boolean(storedPrevious.ownerHash &&
         (!context.ownerHash || (identifiedSwitch ? state.ownerHash !== context.ownerHash : state.ownerHash && state.ownerHash !== context.ownerHash)))));
     owned.listCrawlHistory = Object.fromEntries(Object.entries(next.listCrawlHistory || {}).filter(([key]) => key in (owned.listCrawls || {})));
+    if (!context.ownerHash && !storedPrevious.ownerHash && announcementResult.updatedCount) owned.announcements = announcements;
     if (!context.ownerHash && !storedPrevious.ownerHash && (completedResources.has("tasks") || completedResources.has("courses"))) owned.tasks = next.tasks;
     owned.unreadMessages = owned.messages.reduce((sum, message) => sum + message.unreadCount, 0);
     if (owned.ownerHash && storedPrevious.ownerHash && owned.ownerHash !== storedPrevious.ownerHash) {
@@ -4507,7 +4573,7 @@ export async function refreshCle(
     }
     return owned;
   } catch (error) {
-    recordFailure(CLE_FAILURE_KEY);
+    if (!isCleAuthenticationError(error)) recordFailure(CLE_FAILURE_KEY);
     throw error;
   } finally {
     onProgress?.("");

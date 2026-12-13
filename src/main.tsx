@@ -6,7 +6,11 @@ import { loadOnboardingRecord, saveOnboardingRecordResult } from "./storage";
 import { loadTheme } from "./ThemeToggle";
 import "./styles.css";
 import "./desktop.css";
-import "./settings.css";
+
+const initialOnboardingComplete = Boolean(loadOnboardingRecord());
+const preloadedApp = initialOnboardingComplete ? import("./App") : undefined;
+// The effect below reports failures once language initialization finishes.
+void preloadedApp?.catch(() => {});
 
 const Onboarding = lazy(() => import("./Onboarding"));
 
@@ -15,7 +19,7 @@ if (!root) throw new Error("Root element not found.");
 document.documentElement.setAttribute("data-theme", loadTheme());
 
 function Root() {
-  const [onboardingComplete, setOnboardingComplete] = useState(() => Boolean(loadOnboardingRecord()));
+  const [onboardingComplete, setOnboardingComplete] = useState(initialOnboardingComplete);
   const [unverifiedStart, setUnverifiedStart] = useState(false);
   const [openSettings, setOpenSettings] = useState(false);
 
@@ -25,7 +29,7 @@ function Root() {
   useEffect(() => {
     if (!onboardingComplete) return;
     let active = true;
-    import("./App").then(
+    (preloadedApp ?? import("./App")).then(
       module => { if (active) setApp(module); },
       error => { if (active) setLoadError(error instanceof Error ? error : new Error(String(error))); },
     );

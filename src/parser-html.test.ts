@@ -16,6 +16,17 @@ describe("detached HTML parsing under extension CSP", () => {
       .toBe(`${content}<a ${metadata}\ndata-kp-click="${call}">text</a>`);
   });
 
+  it("skips clean tags but still scans past repeated raw text and removes slash handlers", () => {
+    const raw = ["script", "STYLE", "title", "textarea", "script"].map(name =>
+      `<${name} class="safe"><i onclick="literal"></${name} >`).join("");
+    expect(withoutInlineHandlers('<a href="#"onclick="x">')).toBe('<a href="#">');
+    const prefix = `<div><img alt="only > text">${raw}</div>`;
+    const html = prefix + '<b/OnLoad=x><a DATA-KP-CLICK="fake" onclick="ok">';
+    for (let i = 0; i < 2; i++) {
+      expect(withoutInlineHandlers(html, { keepKoanClicks: true })).toBe(prefix + '<b/><a  data-kp-click="ok">');
+    }
+  });
+
   it("leaves ordinary content unchanged", () => {
     const html = '<form id="ScheduleListForm"><input name="page" value="2"></form>';
     expect(withoutInlineHandlers(html, { keepKoanClicks: true })).toBe(html);

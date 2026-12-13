@@ -54,6 +54,25 @@ async function materialFixture(switchOwner = false) {
 }
 
 describe("durable material folders", () => {
+  it.each([true, false])("compares additions only across complete scans (known owner %s)", async known => {
+    if (known) saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: (await hashCacheOwner("cle", "fixture"))! });
+    let ids: string[] = ["old"];
+    let modified = "2020-01-01T00:00:00Z";
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async ({ request }: { request: { url: string } }) =>
+      envelope({ results: new URL(request.url).pathname.endsWith("/contents")
+        ? ids.map(id => ({ id, title: id, modified, contentHandler: "resource/x-bb-file" }))
+        : [{ id: "attachment", fileName: "file.pdf" }] })
+    } });
+    const scan = async () => (await fetchCourseMaterials("changes", undefined, true)).materials
+      .filter(item => item.isNew).map(item => item.contentId);
+    expect(await scan()).toEqual([]);
+    ids = ["old", "added"];
+    modified = "2021-01-01T00:00:00Z";
+    expect(await scan()).toEqual(["added"]);
+    expect(getCachedCourseMaterials("changes")?.materials.filter(item => item.isNew).map(item => item.contentId)).toEqual(["added"]);
+    expect(await scan()).toEqual([]);
+  });
+
   it.each([true, false])("shows named files while another attachment is pending (owner known %s)", async known => {
     if (known) saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: (await hashCacheOwner("cle", "fixture"))! });
     let release!: () => void;
@@ -146,6 +165,7 @@ describe("durable material folders", () => {
     expect(first.materials.map(item => item.id)).toContain("obsolete");
     expect(first.materials.map(item => item.contentId)).toContain("file-1");
     expect(first.crawl?.doneFolders).toContain("root");
+    expect(first.materials.some(item => item.isNew)).toBe(false);
     expect(f.requests).toHaveLength(4);
     f.model.failFolder = false;
     f.requests.length = 0;
@@ -154,6 +174,7 @@ describe("durable material folders", () => {
     const resumed = await restored.fetchCourseMaterials("course-1", undefined, true);
     expect(resumed.complete).toBe(true);
     expect(resumed.materials.map(item => item.contentId).sort()).toEqual(["file-1", "file-2"]);
+    expect(resumed.materials.filter(item => item.isNew)).toHaveLength(2);
     expect(resumed.crawl).toBeUndefined();
     expect(f.requests).toHaveLength(2);
     expect(f.requests.every(path => !path.includes("file-1") && !path.endsWith("/contents?limit=100"))).toBe(true);
@@ -187,7 +208,18 @@ describe("durable material folders", () => {
     f.model.failFolder = false;
     const complete = await fetchCourseMaterials("course-1", undefined, true);
     expect(complete.ownerHash).toBe(f.owner);
+    expect(complete.materials.some(item => item.isNew)).toBe(false);
     expect(complete.materials.map(item => item.id)).not.toContain("obsolete");
+  });
+
+  it("treats additions after a complete empty list as new", async () => {
+    const { model } = await materialFixture();
+    model.empty = true;
+    expect((await fetchCourseMaterials("course-1", undefined, true)).materials).toEqual([]);
+    model.empty = false;
+    model.failFolder = false;
+    const result = await fetchCourseMaterials("course-1", undefined, true);
+    expect(result.materials.filter(item => item.isNew)).toHaveLength(2);
   });
 
   it("confirms zero only with a stable listing and known owner", async () => {
@@ -445,4 +477,35 @@ it.each(["same", "unknown", "different"])("checks the session on a messages-only
     if (mode === "unknown") expect(result.updatedAt).toBe(previous.updatedAt);
     if (mode === "different") expect(visibleCleData(result).messages).toEqual([]);
   }
+});
+
+it("ignores old freshness after membership changes and records partial announcements even on a later tick", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const ownerHash = (await hashCacheOwner("cle", "fixture-before"))!;
+    const now = new Date().toISOString();
+    const previous = { ...EMPTY_CLE_DATA, ownerHash, tasksUpdatedAt: now, messagesUpdatedAt: now, taskStatusesUpdatedAt: now };
+    saveCleCache(previous);
+    const paths: string[] = [];
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async (message: any) => {
+      const path = new URL(message.request.url).pathname;
+      paths.push(path);
+      const ids = Array.from({ length: 13 }, (_, i) => "c" + i);
+      if (path.endsWith("/users/me/courses")) return envelope({ results: ids.map(courseId => ({
+        courseId, userId: "fixture-after", course: { name: courseId },
+      })) });
+      if (path.endsWith("/messages/summary")) return envelope({ results: ids.map(courseId => ({ courseId, numUnreadMessages: 1 })) });
+      if (path.endsWith("/announcements")) {
+        vi.setSystemTime(Date.now() + 10);
+        return envelope({ results: [{ id: "fixture", title: "合成", created: now }] });
+      }
+      return envelope({ results: [] });
+    } } });
+    const result = await refreshCle(previous);
+    expect(result.ownerHash).not.toBe(ownerHash);
+    expect(paths.some(path => path.endsWith("/calendars/items"))).toBe(true);
+    expect(paths.some(path => path.endsWith("/messages/summary"))).toBe(true);
+    expect(visibleCleData(result).announcements).toHaveLength(12);
+    expect(visibleCleData(result).announcementsPendingCount).toBe(1);
+  } finally { vi.useRealTimers(); }
 });

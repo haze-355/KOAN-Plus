@@ -13,9 +13,9 @@ MITライセンスのオープンソースです。
 
 このREADMEは、リポジトリのバージョン **2.0.0** の実装を説明しています。Chromeに加え、デスクトップ版Firefox 140以降に対応しています。ストアで配布されているバージョンとは異なる場合があります。
 
-**2026-09-07の確認記録では、Chrome版1.5.0が公開済み、1.6.0が審査待ちです。** 1.6.0は審査合格後に自動公開する設定で提出しました。同日時点でFirefox版は未提出です。提出内容は [変更履歴](./CHANGELOG.md) と [Chrome提出記録](./docs/chrome-submission-1.6.0.md)、最新の配布状況は上記のChrome Web Storeで確認してください。
+2026-12-13時点のChrome公開版は **1.6.0** です。[変更履歴](./CHANGELOG.md)と[Firefoxの開発手順](./docs/firefox-verification.md)を参照してください。旧版の提出・検証記録は [docs/archive](./docs/archive/) にあります。
 
-Firefoxの開発・提出には、[ビルドと確認手順](./docs/firefox-verification.md)、[公開手順](./docs/firefox-publishing.md)、[審査用の再ビルド手順](./BUILDING.md)を用意しています。
+大学アカウントなしで画面を試すには、依存関係をインストール後に `npm run demo:store` を実行し、http://127.0.0.1:4178 を開きます。[合成データのデモ](./scripts/store-demo/README.md)では大学との通信や実際のログインは行いません。[画面例](./assets/store/2.0/screenshots.png)も参照できます。
 
 ## できること
 
@@ -86,7 +86,7 @@ npm run build
 [GitHub Issues](https://github.com/haze-355/KOAN-Plus/issues) またはPull Requestを利用してください。
 学内ID、認証情報、個人の成績やメッセージ本文を添付しないでください。脆弱性は公開Issueへ書かず [SECURITY.md](./SECURITY.md) に従って報告してください。
 
-[貢献手順](./CONTRIBUTING.md)と[行動規範](./CODE_OF_CONDUCT.md)をご確認ください。検証コマンドは [CI](./.github/workflows/ci.yml) を参照してください。
+[貢献手順](.github/CONTRIBUTING.md)と[行動規範](.github/CODE_OF_CONDUCT.md)をご確認ください。検証コマンドは [CI](./.github/workflows/ci.yml) を参照してください。
 
 ```sh
 npm run dev                 # UIの開発サーバー

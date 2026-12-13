@@ -260,3 +260,11 @@ describe("durable waits and authentication submission", () => {
     await expect(state.reserve("new-explicit-settings", 1, "password", "next")).resolves.toBeUndefined();
   });
 });
+
+it.each([["ID", "正しくありません"], ["パスワード", "間違って"], ["認証コード", "無効"], ["アカウント", "ロック"]])(
+  "requires nearby rejection evidence for %s", (field, rejection) => {
+    expect(policy.pageFailure("<p>" + field + "が" + rejection + "</p>", idp.url)).toMatchObject({ kind: "credentials" });
+    expect(policy.pageFailure("<p>" + field + "ご利用にあたっての注意事項。".repeat(5) + rejection + "</p>", idp.url))
+      .toMatchObject({ kind: "authentication" });
+  },
+);

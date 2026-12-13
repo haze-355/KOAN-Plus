@@ -7,7 +7,7 @@ import { SYNC_STATE_KEY } from "../src/sync";
 async function setup(page: Page, options: {
   auto?: boolean; gradesAge?: number; noticesAge?: number; recentAge?: number; hidden?: boolean;
   failGrades?: boolean; emptyGrades?: boolean; holdGrades?: boolean; mfaEnabled?: boolean;
-  holdKoanAuth?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
+  holdKoanAuth?: boolean; holdCleAuth?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
   cleMessageWarning?: boolean; cleMessageRecovery?: boolean; cleTerminalLoop?: boolean;
   announcementCourse?: boolean; sampleGradeCourse?: boolean; coldDashboard?: boolean; holdCalendar?: boolean; materialDuringSync?: boolean;
 } = {}) {
@@ -79,6 +79,7 @@ async function setup(page: Page, options: {
         return { ok: true, tabId: 1, portalHtml: '<div id="portal-body"></div>', portalUrl: "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main" };
       }
       if (message.type === "auth-ensure-cle") {
+        if (options.holdCleAuth) await new Promise(resolve => { state.releaseCleAuth = resolve; });
         if (options.cleAuthError) return { ok: false, error: options.cleAuthError };
         return { ok: true, tabId: 2 };
       }
@@ -94,6 +95,9 @@ async function setup(page: Page, options: {
         if (options.coldDashboard && options.holdCalendar && url.pathname.endsWith("/users/me/courses")) {
           const results = [{ courseId: "fixture", course: { courseId: "2026-01-123456-TEST", name: "合成同期授業" } }];
           return { ok: true, response: { ok: true, status: 200, text: JSON.stringify({ results, paging: { nextPage: null } }) } };
+        }
+        if (options.materialDuringSync && url.pathname.endsWith("/fixture/contents")) {
+          await new Promise(resolve => { state.releaseMaterials = resolve; });
         }
         if (options.holdCalendar && url.pathname.endsWith("/calendars/items")) {
           await new Promise(resolve => { state.releaseCalendar = resolve; });
@@ -470,6 +474,45 @@ for (const failure of [
   });
 }
 
+test("dashboard actions stay busy after KOAN fails until CLE finishes", async ({ page }) => {
+  await setup(page, {
+    coldDashboard: true, mfaEnabled: false,
+    holdCleAuth: true, cleAuthError: "fixture CLE unavailable",
+  });
+  await page.route(new URL(PORTAL_URL).origin + "/**", route => route.fulfill({ status: 503, body: "fixture unavailable" }));
+  await page.goto("/");
+  const update = page.getByRole("button", { name: "更新", exact: true });
+  await expect.poll(() => page.evaluate(() => typeof (window as any).releaseCleAuth)).toBe("function");
+  const schedule = page.getByRole("button", { name: "時間割を再取得", exact: true });
+  await expect(schedule).toBeVisible();
+  const details = page.locator(".sync-details");
+  await details.locator("summary").click();
+  const sourceAction = (source: string) => details.locator(".source-status")
+    .filter({ has: page.getByText(source, { exact: true }) }).getByRole("button");
+  const actions = [schedule, sourceAction("KOAN"), sourceAction("CLE")];
+  const refreshing = page.getByRole("button", { name: "更新中…", exact: true });
+  await expect(refreshing).toHaveCount(1);
+  for (const button of [...actions, refreshing]) {
+    await expect(button).toBeDisabled();
+    await expect(button).toHaveAttribute("aria-busy", "true");
+    await expect(button).toHaveText("更新中…");
+    await expect(button).toHaveCSS("cursor", "wait");
+  }
+  const icon = page.locator(".update-group .refresh-icon");
+  await expect(icon).toHaveCSS("animation-iteration-count", "infinite");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(icon).toHaveCSS("animation-name", "none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.evaluate(() => (window as any).releaseCleAuth());
+  await expect(update).toBeEnabled();
+  await expect(icon).toHaveCSS("animation-name", "none");
+  for (const button of actions) {
+    await expect(button).toBeEnabled();
+    await expect(button).not.toHaveAttribute("aria-busy", "true");
+    await expect(button).toHaveText("再試行");
+  }
+});
+
 test("CLE starts after successful KOAN authentication even when the KOAN data fetch later fails", async ({ page }) => {
   await setup(page, { mfaEnabled: false, recentAge: 120_000, cleMessagesAge: 120_000 });
   let releaseKoanData!: () => void;
@@ -768,7 +811,13 @@ test("opening materials during a live CLE refresh uses its verified tab", async 
   await expect.poll(() => page.evaluate(() => typeof (window as any).releaseCalendar)).toBe("function");
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await page.getByRole("button", { name: /合成同期授業/ }).first().click();
-  await page.getByRole("tab", { name: /^資料/ }).click();
+  const materials = page.locator("#course-tab-materials");
+  await expect(materials).toHaveAccessibleName("資料 未取得");
+  await materials.click();
+  await expect(materials).toHaveAccessibleName("資料 取得中…");
+  await expect.poll(() => page.evaluate(() => typeof (window as any).releaseMaterials)).toBe("function");
+  await page.evaluate(() => (window as any).releaseMaterials());
+  await expect(materials).toHaveAccessibleName("資料 0");
   await expect(page.getByText("ダウンロードできる資料はありません")).toBeVisible();
   expect(await calls(page, "auth-ensure-cle")).toBe(1);
   const tab = await page.evaluate(() => (window as any).syncMessages.find((message: any) =>

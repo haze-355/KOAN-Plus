@@ -48,7 +48,7 @@
 
 ### 11. お問い合わせ
 
-本拡張機能のサイドバーにある「お問い合わせ」から連絡できます。
+本拡張機能の設定画面にある「お問い合わせ」から連絡できます。
 
 ## English
 
@@ -100,7 +100,7 @@ These Terms are governed by the laws of Japan. To the extent permitted by law, a
 
 ### 11. Contact
 
-You can get in touch using the “Contact” link in the Extension’s sidebar.
+You can get in touch using the “Contact” link on the Extension’s Settings page.
 
 ## 简体中文
 
@@ -152,7 +152,7 @@ You can get in touch using the “Contact” link in the Extension’s sidebar.
 
 ### 11. 联系我们
 
-您可以通过本扩展程序侧边栏中的“联系我们”与开发者联系。
+您可以通过本扩展程序设置页面中的“联系我们”与开发者联系。
 
 ## 繁體中文
 
@@ -204,7 +204,7 @@ You can get in touch using the “Contact” link in the Extension’s sidebar.
 
 ### 11. 聯絡我們
 
-您可透過本擴充功能側邊欄的「聯絡我們」與開發者聯繫。
+您可透過本擴充功能設定頁面的「聯絡我們」與開發者聯繫。
 
 ## 한국어
 
@@ -256,4 +256,4 @@ You can get in touch using the “Contact” link in the Extension’s sidebar.
 
 ### 11. 문의
 
-본 확장 프로그램의 사이드바에 있는 ‘문의’를 통해 연락할 수 있습니다.
+본 확장 프로그램의 설정 화면에 있는 ‘문의’를 통해 연락할 수 있습니다.

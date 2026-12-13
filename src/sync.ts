@@ -19,7 +19,20 @@ function attemptTime(attempt: Attempt) {
   return attempt.retryAt - MANUAL_REFRESH_TTL_MS * 2 ** Math.min(attempt.failures || 0, 6);
 }
 
-function readState(): SyncState | undefined {
+let cachedRaw: string | null | undefined;
+let cachedState: SyncState = {};
+
+function parseSyncState(raw: string | null): SyncState {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch { /* Treat invalid JSON as an empty shared state. */ }
+  }
+  return {};
+}
+
+export function readSyncState(): SyncState | undefined {
   let raw: string | null;
   try {
     raw = localStorage.getItem(SYNC_STATE_KEY);
@@ -27,13 +40,11 @@ function readState(): SyncState | undefined {
     return undefined;
   }
 
-  let state: SyncState = {};
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) state = parsed;
-    } catch { /* Treat invalid JSON as an empty shared state. */ }
+  if (raw !== cachedRaw) {
+    cachedRaw = raw;
+    cachedState = parseSyncState(raw);
   }
+  const state = failedWrites.size ? { ...cachedState } : cachedState;
   for (const target of failedWrites) {
     const local = memory[target]!;
     const shared = state[target];
@@ -47,27 +58,53 @@ function readState(): SyncState | undefined {
   return state;
 }
 
-function readAttempt(target: SyncTarget): Attempt {
-  const value = (readState() ?? memory)[target];
+function readAttempt(target: SyncTarget, state = readSyncState() ?? memory): Attempt {
+  const value = state[target];
   const { retryAt = 0, failures = 0 } = value ?? {};
   return {
+    updatedAt: value?.updatedAt,
     retryAt: Number.isFinite(retryAt) ? retryAt : 0,
     failures: Number.isFinite(failures) ? Math.max(0, failures) : 0,
   };
 }
 
-export function syncRetryAt(target: SyncTarget, explicitRetry = false) {
-  const { retryAt, failures } = readAttempt(target);
+export function syncRetryAt(target: SyncTarget, explicitRetry = false, state = readSyncState() ?? memory) {
+  const attempt = readAttempt(target, state);
+  const { retryAt, failures } = attempt;
   // A deliberate retry can resume after one minute; unattended retries still
   // back off exponentially. Keep a minimum interval even before resource I/O.
   if (explicitRetry && failures > 0) {
-    return retryAt - MANUAL_REFRESH_TTL_MS * 2 ** Math.min(failures, 6) + MANUAL_REFRESH_TTL_MS;
+    return Math.min(retryAt, attemptTime(attempt) + MANUAL_REFRESH_TTL_MS);
   }
   return retryAt;
 }
 
+export function clearSyncState(storage: Storage, groups: readonly string[]) {
+  const targets: SyncTarget[] = [];
+  if (groups.includes("koan") || groups.includes("cle")) targets.push("dashboard");
+  if (groups.includes("koan")) targets.push("reference");
+  if (groups.includes("grades")) targets.push("grades");
+  if (!targets.length) return;
+  const raw = storage.getItem(SYNC_STATE_KEY);
+  const state = parseSyncState(raw);
+  for (const target of targets) delete state[target];
+  const sources = state.dashboardSources;
+  if (sources && typeof sources === "object") {
+    for (const source of ["koan", "cle"]) {
+      if (groups.includes(source)) delete (sources as Record<string, unknown>)[source];
+    }
+  }
+  if (raw) storage.setItem(SYNC_STATE_KEY, JSON.stringify(state));
+  cachedRaw = undefined;
+  memory = { ...memory };
+  for (const target of targets) {
+    delete memory[target];
+    failedWrites.delete(target);
+  }
+}
+
 function writeAttempt(target: SyncTarget, value: Attempt) {
-  const shared = readState();
+  const shared = readSyncState();
   const state = shared ?? memory;
   const updatedAt = Math.max(Date.now(), (state[target]?.updatedAt || 0) + 1);
   memory = { ...state, [target]: { ...value, updatedAt } };
@@ -77,7 +114,10 @@ function writeAttempt(target: SyncTarget, value: Attempt) {
     return;
   }
   try {
-    localStorage.setItem(SYNC_STATE_KEY, JSON.stringify(memory));
+    const raw = JSON.stringify(memory);
+    localStorage.setItem(SYNC_STATE_KEY, raw);
+    cachedRaw = raw;
+    cachedState = memory;
     failedWrites.clear();
   } catch { failedWrites.add(target); }
 }

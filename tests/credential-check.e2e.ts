@@ -3,7 +3,7 @@ import { checkMessages } from "../src/useCredentialCheck";
 import { TERMS_VERSION, PRIVACY_VERSION } from "../src/storage";
 
 for (const mode of ["welcome", "setup", "edit"]) {
-  test("explicit credential confirmation in " + mode, async ({ page }, info) => {
+  test("credential confirmation in " + mode, async ({ page }, info) => {
     await page.addInitScript(({ mode, termsVersion, privacyVersion }) => {
       if (mode !== "welcome") localStorage.setItem("koan-plus-onboarding-v1", JSON.stringify({
         completed: true, acceptedAt: new Date().toISOString(), termsVersion, privacyVersion,
@@ -36,6 +36,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
       const { starts, saves } = (window as any).checkFixture;
       return [starts, saves];
     });
+    const startLabel = mode === "welcome" ? "ログインを確認して保存" : "ログインを確認";
     const next = mode === "welcome" ? "保存して利用開始" : mode === "setup" ? "次へ" : "保存";
     const unverified = mode === "welcome" ? "このまま保存して開始" : `このまま${next}`;
     const primary = page.locator(".credential-submit");
@@ -48,7 +49,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
       await expect(status).toHaveText(message);
       if (phase === "idle") await expect(status).toBeHidden();
       else await expect(status).toBeVisible();
-      const labels: Partial<Record<keyof typeof checkMessages, string>> = { idle: "ログインを確認", checking: "確認中…", mfa: "二段階認証待ち…", complete: next, sso: unverified, manualReturn: unverified };
+      const labels: Partial<Record<keyof typeof checkMessages, string>> = { idle: startLabel, checking: "確認中…", mfa: "二段階認証待ち…", complete: next, sso: unverified, manualReturn: unverified };
       await expect(primary).toHaveText(labels[phase] ?? "再確認");
       if (phase === "checking" || phase === "mfa") {
         await expect(primary).toBeDisabled();
@@ -72,7 +73,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
     };
     await assertState("idle");
     expect(await counts()).toEqual([0, 0]);
-    await button("ログインを確認").click();
+    await button(startLabel).click();
     await expect(input).toBeDisabled();
     await assertState("checking");
     if (mode === "edit") {
@@ -80,10 +81,10 @@ for (const mode of ["welcome", "setup", "edit"]) {
       await page.evaluate(() => (window as any).checkFixture.reply("complete"));
       await button("ログイン情報を変更").click();
       await expect(input).toHaveValue("");
-      await expect(button("ログインを確認")).toBeDisabled();
+      await expect(button(startLabel)).toBeDisabled();
       await input.fill("synthetic");
       await page.locator('[autocomplete=current-password]').fill("fixture");
-      await button("ログインを確認").click();
+      await button(startLabel).click();
     }
     const attempts = mode === "edit" ? 4 : 3;
     await page.evaluate(() => (window as any).checkFixture.reply({ phase: "unknown", code: "CC-04-I" }));
@@ -119,11 +120,25 @@ for (const mode of ["welcome", "setup", "edit"]) {
       await button("戻る").click();
     }
     await input.fill("next");
-    await button("ログインを確認").click();
+    await button(startLabel).click();
+    if (mode === "welcome") {
+      await page.evaluate(() => (window as any).checkFixture.reply("sso"));
+      await expect(page.getByText("二段階認証を設定", { exact: true })).toBeVisible();
+      await expect(page.getByText(/入力内容は次回ログイン時/)).toBeVisible();
+      expect(await counts()).toEqual([attempts + 8, 1]);
+      await expect(page.locator(".mfa-choices button")).toHaveCount(3);
+      await button("自動認証を設定せずに始める").click();
+      await expect(button("設定")).toBeVisible();
+      expect(await counts()).toEqual([attempts + 8, 1]);
+      await page.reload();
+      await expect(button("設定")).toBeVisible();
+      await expect(page.locator(".onboarding-shell")).toHaveCount(0);
+      return;
+    }
     await reply("sso");
     await input.fill("changed");
-    await expect(button("ログインを確認")).toBeEnabled();
-    await button("ログインを確認").click();
+    await expect(button(startLabel)).toBeEnabled();
+    await button(startLabel).click();
     await reply("mfa");
     await expect(input).toBeDisabled();
     await reply("complete");
@@ -132,7 +147,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
       await button("次へ").click();
       await button("スキップして確認へ").click();
     }
-    await button(mode === "setup" ? "保存して有効化" : mode === "edit" ? "保存" : "保存して利用開始").click();
+    await button(mode === "setup" ? "保存して有効化" : "保存").click();
     await expect.poll(counts).toEqual([attempts + 9, 1]);
   });
 }
@@ -171,12 +186,23 @@ for (const existing of [false, true]) {
       await page.getByLabel("大阪大学個人ID").fill("fixture");
       await page.locator('[autocomplete=current-password]').fill("synthetic");
       await page.locator('[autocomplete=current-password]').press("Enter");
-      await expect(button("ログインを確認")).toBeDisabled();
+      await expect(button("ログインを確認して保存")).toBeDisabled();
     }
     for (const title of ["利用規約", "プライバシーポリシー"]) {
       await button(title).click();
-      await expect(page.getByRole("dialog", { name: title })).toBeVisible();
-      await page.keyboard.press("Escape");
+      const dialog = page.getByRole("dialog", { name: title });
+      const body = dialog.getByRole("region", { name: title });
+      const close = dialog.getByRole("button", { name: "閉じる" });
+      await expect(body).toBeFocused();
+      await page.keyboard.press("End");
+      await expect.poll(() => body.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+      await expect(close).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Tab");
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(body).toBeFocused();
+      if (existing) await close.click();
+      else await page.keyboard.press("Escape");
       await expect(button(title)).toBeFocused();
       await expect(consent).not.toBeChecked();
     }
@@ -233,7 +259,7 @@ for (const outcome of ["stopped", "disconnected", "conflict", "withdraw"]) {
     await page.locator("[autocomplete=current-password]").fill("synthetic");
     const consent = page.locator(".onboarding-consent input");
     await consent.check();
-    await button("ログインを確認").click();
+    await button("ログインを確認して保存").click();
     const save = button("未確認のまま保存して自動ログイン");
     await expect(save).toBeEnabled();
     if (outcome === "withdraw") {
@@ -256,9 +282,8 @@ for (const outcome of ["stopped", "disconnected", "conflict", "withdraw"]) {
       expect(await counts()).toEqual([1, 1, outcome === "conflict" ? 1 : 0, 0]);
       return;
     }
-    await expect(page.getByText(/MFAの設定/)).toBeVisible();
-    await expect(button("ぽけはんのQRコードを読み取る")).toBeEnabled();
-    await button("あとで設定する").click();
+    await expect(button("ぽけはんから引き継ぐ")).toBeEnabled();
+    await button("自動認証を設定せずに始める").click();
     await expect.poll(counts).toEqual([1, 1, 1, 1]);
     await expect(page.getByText("自動ログイン失敗・設定で修正")).toBeVisible();
     await page.locator(".sync-details summary").click();

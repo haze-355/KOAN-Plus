@@ -1,10 +1,10 @@
 # Firefox開発版のビルドと確認
 
-対象はデスクトップ版Firefox 140以降で、Android対応は対象外です。この文書には、ビルド・確認手順と2026-09-06の検証記録をまとめています。記録上の提出・公開状況は [変更履歴](../CHANGELOG.md)、提出手順は [Firefoxへの公開](./firefox-publishing.md) を参照してください。
+対象はデスクトップ版Firefox 140以降で、Android対応は対象外です。この文書には、ビルド・確認手順と2026-09-06の検証記録をまとめています。記録上の提出・公開状況は [変更履歴](../CHANGELOG.md)、1.6.0候補の提出手順は [Firefoxへの公開](./archive/firefox-publishing.md) を参照してください。
 
 ## ビルド
 
-[package.json](../package.json) に記載したNode.jsとnpmを用意します。過去の `v1.6.0` 候補を再現する場合は、ソースZIPと [BUILDING.md](../BUILDING.md) の記録を使ってください。
+[package.json](../package.json) に記載したNode.jsとnpmを用意します。過去の `v1.6.0` 候補を再現する場合は、ソースZIPと [BUILDING.md](./archive/BUILDING.md) の記録を使ってください。
 
 ```sh
 npm ci

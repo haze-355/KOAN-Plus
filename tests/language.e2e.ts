@@ -11,6 +11,78 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("theme toggle keeps its appearance when leaving onboarding", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  const toggle = page.locator(".theme-toggle-btn");
+  const appearance = () => toggle.evaluate(el => {
+    const { width, height, border, borderRadius, color, backgroundColor } = getComputedStyle(el);
+    return { width, height, border, borderRadius, color, backgroundColor };
+  });
+  await expect(toggle).toBeVisible();
+  const light = await appearance();
+  const language = await page.locator(".language-select select").evaluate(el => {
+    const { borderRadius, borderColor } = getComputedStyle(el);
+    return { borderRadius, borderColor };
+  });
+  expect(light.borderRadius).toEqual(language.borderRadius);
+  await toggle.click();
+  await page.mouse.move(0, 0);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const dark = await appearance();
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Continue without saving" }).click();
+  await expect(page.getByRole("navigation")).toBeVisible();
+  await expect.poll(appearance).toEqual(dark);
+  await toggle.click();
+  await page.mouse.move(0, 0);
+  await expect.poll(appearance).toEqual(light);
+  await expect(page.locator(".sync-details summary")).toHaveCSS("border-color", "rgba(0, 0, 0, 0)");
+  for (const selector of [".theme-toggle-btn", ".update-group > button"]) {
+    const control = page.locator(selector);
+    await expect(control).toHaveCSS("border-radius", language.borderRadius);
+    await expect(control).toHaveCSS("border-color", language.borderColor);
+  }
+});
+
+test("refresh and theme buttons share interaction colors in both themes", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Continue without saving" }).click();
+  const refresh = page.locator(".update-group > button");
+  const toggle = page.locator(".theme-toggle-btn");
+  const states = async (button: typeof refresh) => {
+    const colors = () => button.evaluate(el => {
+      const { backgroundColor, borderColor, color, outline } = getComputedStyle(el);
+      return { backgroundColor, borderColor, color, outline };
+    });
+    await page.mouse.move(0, 0);
+    await button.blur();
+    const idle = await colors();
+    await button.hover();
+    const hover = await colors();
+    await page.mouse.down();
+    const pressed = await colors();
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+    await button.focus();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(button).toBeFocused();
+    const focus = await colors();
+    expect(hover.backgroundColor).not.toBe(idle.backgroundColor);
+    expect(pressed.backgroundColor).not.toBe(hover.backgroundColor);
+    expect(focus.outline).not.toBe(idle.outline);
+    return { idle, hover, pressed, focus };
+  };
+  await expect(refresh).toBeEnabled();
+  expect(await states(refresh)).toEqual(await states(toggle));
+  await toggle.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(await states(refresh)).toEqual(await states(toggle));
+});
+
 test("browser default, onboarding switch, settings and reload", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Set up automatic login" })).toBeVisible();

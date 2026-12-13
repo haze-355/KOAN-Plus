@@ -48,12 +48,44 @@ test("schedule updates and resize snap, date clicks still move and reveal", asyn
   await expect(page.locator(".daily-schedule")).toHaveCSS("animation-name", "none");
   expect(await transitions()).toBe(0);
   await week.evaluate(el => { el.style.width = "240px"; });
-  await expect.poll(() => week.evaluate(el => parseFloat(getComputedStyle(el, "::before").width) ===
-    el.querySelector<HTMLElement>("[aria-pressed=true]")!.offsetWidth)).toBe(true);
+  await expect.poll(() => week.evaluate(el => Math.abs(parseFloat(getComputedStyle(el, "::before").width) -
+    el.querySelector<HTMLElement>("[aria-pressed=true]")!.getBoundingClientRect().width) < 0.1)).toBe(true);
   expect(await transitions()).toBe(0);
   await week.locator("button").first().click();
   await expect(page.locator(".daily-schedule")).toHaveCSS("animation-name", "content-reveal");
   await expect.poll(transitions).toBeGreaterThan(0);
+});
+
+test("settings shows progress while its module is still loading", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/SettingsPage.tsx*", async route => {
+    await pending;
+    await route.continue();
+  });
+  await start(page);
+  try {
+    await page.getByRole("navigation").getByText("設定").click();
+    await expect(page.locator("main > .loading-placeholder .skeleton-list")).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(page.locator("#settings-panel-auth")).toBeVisible();
+});
+
+test("prefetched settings renders its tabs on the first frame", async ({ page }) => {
+  await start(page);
+  const settings = page.getByRole("navigation").getByText("設定");
+  await settings.focus();
+  await page.evaluate(async () => {
+    const path = "/src/SettingsPage.tsx";
+    await import(path);
+  });
+  const hasTabs = await settings.evaluate(button => new Promise<boolean>(resolve => {
+    button.click();
+    requestAnimationFrame(() => resolve(!!document.querySelector("#settings-tab-auth")));
+  }));
+  expect(hasTabs).toBe(true);
 });
 
 test("first sync decision and saved MFA never show provisional actions", async ({ page }) => {
@@ -63,10 +95,11 @@ test("first sync decision and saved MFA never show provisional actions", async (
   await expect(tasks.getByText("取得する")).toHaveCount(0);
   await page.getByRole("navigation").getByText("設定").click();
   const panel = page.locator("#settings-panel-auth");
+  await expect(panel.locator(".auth-pending .skeleton-list")).toBeVisible();
   await expect(panel.locator(".privacy-hint, .settings-card")).toHaveCount(0);
   await page.evaluate(() => (window as any).finishAuth());
   await page.waitForFunction(() => (window as any).readingMfa);
-  await expect(panel.locator(".auth-pending")).toBeVisible();
+  await expect(panel.locator(".auth-pending .skeleton-list")).toBeVisible();
   await expect(panel.locator(".privacy-hint, .settings-card")).toHaveCount(0);
   await page.evaluate(() => (window as any).finishMfa());
   await expect(panel.locator(".privacy-hint")).toBeVisible();
@@ -117,4 +150,18 @@ test("cold task pane reveals once when data replaces the skeleton", async ({ pag
   }, { key: CLE_CACHE_KEY, data: fixture.cle });
   await expect(page.locator(".next-actions .compact-task-row").first()).toBeVisible();
   expect(await page.evaluate(() => (window as any).taskReveals)).toEqual(["result-reveal"]);
+});
+
+test("navigation animates the grade bars in sequence and respects reduced motion", async ({ page }) => {
+  await start(page);
+  await page.addStyleTag({ content: ".app-nav svg * { animation-play-state: paused !important; }" });
+  const grades = page.locator(".app-nav").getByRole("button", { name: "成績", exact: true });
+  const icon = grades.locator("svg");
+  const delays = () => icon.evaluate(svg => svg.getAnimations({ subtree: true })
+    .map(animation => animation.effect!.getTiming().delay));
+  await grades.hover();
+  expect(await delays()).toEqual([0, 75, 150]);
+  await expect(icon).toHaveCSS("transform", "none");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await delays()).toEqual([]);
 });

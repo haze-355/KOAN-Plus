@@ -36,7 +36,7 @@ function harness(tabs = [{ id: 1, status: "loading" }], execute, fetch = vi.fn()
   context.chrome.storage.local ??= policyArea();
   vm.runInContext(readFileSync("public/response-policy.js", "utf8"), context);
   vm.runInContext(source, context);
-  const ready = vi.fn(async () => {});
+  const ready = vi.fn(async id => ({ id, url: portalUrl, status: "complete" }));
   context.waitForTabComplete = ready;
   const request = (message) => new Promise(resolve => listener(message, sender, resolve));
   const start = (options = { url }, tabId = 1) => request({ type: "koan-fetch", request: options, tabId });
@@ -76,7 +76,7 @@ describe("KOAN tab transport", () => {
     const { chrome, start } = harness(undefined, () => new Promise(() => {}));
     const result = start({ url, options: { method: "POST", body: "_eventId=display" } });
     await vi.advanceTimersByTimeAsync(21001);
-    expect(await result).toMatchObject({ ok: false, kind: "network" });
+    expect(await result).toMatchObject({ ok: false, kind: "network", tabUnresponsive: true });
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
   });
   it("does not send a POST if injection resumes after its deadline", async () => {

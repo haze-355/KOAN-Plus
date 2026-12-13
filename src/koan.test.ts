@@ -594,7 +594,7 @@ describe("light refresh parsing", () => {
     const { fetch, parse } = stubKoanPages({});
     const data = { ...freshKoanData(), schedule: savedSchedule, noticesUpdatedAt: null };
     await expect(refreshLight(data, { portalHtml: html })).rejects.toMatchObject({
-      message: "KOANにログインしてから更新してください。",
+      kind: "authentication", message: "KOANにログインしてから更新してください。",
     });
     expect(parse).toHaveBeenCalledWith(html, "text/html");
     expect(fetch).not.toHaveBeenCalled();
@@ -973,7 +973,10 @@ describe("board search and page size", () => {
         else if (mode !== "empty") name = type === "4" ? "small" : type!;
       } else {
         gets.push(url);
-        if (url === BOARD_URL) name = "root";
+        if (url === BOARD_URL) {
+          name = "root";
+          if (gets.length > 1) controls(root, "renewed", "search");
+        }
         else if (url.includes("fixtureNext")) name = "next";
         else if (mode === "genre" && url === genreUrl(0)) name = "genre";
         else return { ok: true, url, text: async () => "genreEmpty" };
@@ -989,7 +992,9 @@ describe("board search and page size", () => {
     const result = await refreshSnapshot({ ...freshKoanData(), snapshotComplete: true,
       snapshotUpdatedAt: mode === "full" ? null : "2026-11-01T16:00:00Z", notices: [notice("old")] });
     expect(result.snapshotComplete).toBe(true);
-    expect(gets).toEqual([BOARD_URL, new URL("?fixtureNext=1", BOARD_URL).href]);
+    expect(gets).toEqual([BOARD_URL, ...(mode === "mismatch" ? [BOARD_URL] : []), new URL("?fixtureNext=1", BOARD_URL).href]);
+    if (mode === "mismatch") expect(posts.filter(p => p.has("_eventId_search")).map(p => p.get("_flowExecutionKey")))
+      .toEqual(["root", "renewed"]);
     expect(Object.fromEntries(posts[0])).toEqual({ _flowExecutionKey: "root", _eventId_search: "検索", status: "1" });
     const searches = posts.filter(p => p.get("_eventId") === "findSelect");
     expect(searches.slice(-3).map(p => p.get("keijitypeCd"))).toEqual(["4", "1", "3"]);
@@ -1453,4 +1458,101 @@ describe("immediate notice links", () => {
     expect(getKnownNoticeUrl({ ...target, live: true, href: "https://example.org/" })).toBeNull();
     expect(getKnownNoticeUrl({ ...target, live: true, href: "javascript:alert(1)" })).toBeNull();
   });
+});
+
+describe("KOAN recovery", () => {
+  it("releases a live lease on pagehide without removing a successor", () => {
+    const values = stubLocalStorage();
+    const target = new EventTarget();
+    vi.stubGlobal("window", target);
+    const release = acquireLease("fixture", 60_000, "busy");
+    acquireLease("replacement", 60_000, "busy");
+    values.set("replacement", JSON.stringify({ owner: "other", expiresAt: Date.now() + 5000 }));
+    target.dispatchEvent(new Event("pagehide"));
+    expect(values.has("fixture")).toBe(false);
+    expect(values.get("replacement")).toContain("other");
+    release();
+  });
+
+  it.each([401, 403, 404, 429, 503, 502, 504, "timeout", "disconnect", "wait", "login"])(
+    "limits GET retry to transient failures (%s)", async status => {
+      vi.useFakeTimers();
+      stubLocalStorage();
+      stubKoanPages({});
+      const fetch = vi.fn(async (url: string) => {
+        if (status === "disconnect") throw new TypeError();
+        if (status === "timeout") throw new DOMException("fixture", "AbortError");
+        return { url, ok: status === "login", status: status === "login" ? 200 : status === "wait" ? 502 : status,
+          headers: { get: () => status === "wait" ? "60" : null }, text: async () => "<html>セッションが切れました</html>" };
+      });
+      vi.stubGlobal("fetch", fetch);
+      const pending = expect(refreshSnapshot(freshKoanData())).rejects.toMatchObject({
+        kind: status === "login" || status === 401 ? "authentication" : expect.any(String),
+      });
+      await vi.runAllTimersAsync();
+      await pending;
+      expect(fetch).toHaveBeenCalledTimes([502, 504, "timeout", "disconnect"].includes(status) ? 2 : 1);
+    });
+
+  it("propagates a subrequest 401 and records an all-failed light refresh", async () => {
+    const values = stubLocalStorage();
+    stubKoanPages({});
+    const data = { ...freshKoanData(), schedule: savedSchedule, noticesUpdatedAt: null };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce({ ok: false, status: 401 }).mockResolvedValue({ ok: false, status: 403 }));
+    await expect(refreshLight(data, { portalHtml })).rejects.toMatchObject({ kind: "authentication" });
+    const result = await refreshLight(data, { portalHtml, bypassBackoff: true });
+    expect(result.warnings).toHaveLength(1);
+    expect(values.has("koan-plus-light-refresh-failure-v1")).toBe(true);
+  });
+
+  it("fetches every light resource despite fresh timestamps after an account switch", async () => {
+    stubLocalStorage();
+    const html = "current-user-id";
+    const { requests } = stubKoanPages({ [html]: {
+      ...emptyPage(), getElementById: () => ({}),
+      querySelectorAll: (key: string) => key.includes("current-user-id") ? [{ getAttribute: () => "fixture-new" }] : [],
+    } as unknown as Document });
+    await refreshLight({ ...freshKoanData(), ownerHash: "fixture-old" }, { portalHtml: html });
+    expect(requests.map(r => r.url)).toEqual(expect.arrayContaining([
+      SCHEDULE_URL, COURSE_REGISTRATION_URL, CHANGES_URL, SURVEYS_URL, BOARD_URL,
+    ]));
+  });
+
+  it.each(["network", "form", "table"])("falls back to a tab after %s failure and classifies missing responses", async mode => {
+    stubLocalStorage();
+    const form = { querySelector: () => ({ value: "fixture" }) };
+    stubKoanPages({ form: { querySelector: () => ({ closest: () => form }) } as unknown as Document });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => ({
+      url, ok: mode !== "network", status: mode === "network" ? 500 : 200,
+      text: async () => mode === "table" && options.method !== "POST" ? "form" : "invalid",
+    })));
+    const sendMessage = vi.fn(async ({ type }) => type === "request-wait" ? { ok: true } : undefined);
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    await expect(refreshGrades(undefined, 7)).rejects.toMatchObject({ kind: "network" });
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "koan-fetch", tabId: 7 }));
+  });
+});
+
+it.each([403, 404, 429, 503, 502])("does not bypass a denial or server wait via a prepared tab (HTTP %i)", async status => {
+  stubLocalStorage();
+  stubKoanPages({});
+  const sendMessage = vi.fn(async (_message: { type: string }) => ({ ok: true }));
+  vi.stubGlobal("chrome", { runtime: { sendMessage } });
+  const fetch = vi.fn(async () => ({ ok: false, status, headers: { get: () => status === 502 ? "90" : null } }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(refreshGrades(undefined, 9)).rejects.toMatchObject({ status });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(sendMessage.mock.calls.every(([message]) => message.type === "request-wait")).toBe(true);
+});
+
+it("does not replay a failed flow POST after a gateway timeout", async () => {
+  stubLocalStorage();
+  const form = { querySelector: () => ({ value: "fixture" }) };
+  stubKoanPages({ form: { querySelector: () => ({ closest: () => form }) } as unknown as Document });
+  const fetch = vi.fn(async (url: string, options: RequestInit) => options.method === "POST"
+    ? { ok: false, status: 504 }
+    : { url, ok: true, status: 200, text: async () => "form" });
+  vi.stubGlobal("fetch", fetch);
+  await expect(refreshGrades()).rejects.toMatchObject({ status: 504 });
+  expect(fetch.mock.calls.map(([, options]) => options.method || "GET")).toEqual(["GET", "GET", "POST", "POST"]);
 });

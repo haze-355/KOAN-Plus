@@ -1,6 +1,6 @@
 # Firefox Add-onsへの公開（1.6.0）
 
-Firefox Add-ons（AMO）への提出に使うファイルと操作を説明します。以下の生成例は、2026-09-06に用意した `v1.6.0` タグの候補を再現するものです。記録上の提出・公開状況は [変更履歴](../CHANGELOG.md) を参照してください。
+Firefox Add-ons（AMO）への提出に使うファイルと操作を説明します。以下の生成例は、2026-09-06に用意した `v1.6.0` タグの候補を再現するものです。記録上の提出・公開状況は [変更履歴](../../CHANGELOG.md) を参照してください。
 
 ## 用意するファイル
 
@@ -35,7 +35,7 @@ Viteで変換・結合したコードを配布するため、Mozillaには対応
 2. 配布方法は **On this site**（AMO上で公開）を選びます。
 3. 本体欄に `koan-plus-1.6.0-firefox.zip` をアップロードします。検証結果を確認し、対応プラットフォームはデスクトップを指定します。Androidは対象外です。
 4. ソースコードを提供する選択肢で **Yes** を選び、`koan-plus-1.6.0-source.zip` を添付します。
-5. 名前、概要、説明、カテゴリ、サポート先、MITライセンス、プライバシーポリシーを入力します。プライバシー説明は [PRIVACY.md](../PRIVACY.md) に合わせます。
+5. 名前、概要、説明、カテゴリ、サポート先、MITライセンス、プライバシーポリシーを入力します。プライバシー説明は [PRIVACY.md](../../PRIVACY.md) に合わせます。
 6. 下記の審査員向け説明を記入し、内容を見直して **Submit Version** を押します。その後の状態・追加確認はAMOとメールで確認します。
 
 公開後の更新は、同じアドオンの管理ページから新しいバージョンを追加します。拡張ID `@koan-plus.haze-355` は変更しません。[Mozilla: Submitting an add-on](https://extensionworkshop.com/documentation/publish/submitting-an-add-on/)
@@ -81,7 +81,7 @@ what has and has not been tested. Android is not supported.
 
 ## 提出前の未確認項目と公開後の確認
 
-- 最低対応版Firefox 140、実ファイルの個別・一括保存、MFA自動入力・登録には未確認項目があります。実施範囲は [検証記録](./firefox-verification.md) を参照してください。
+- 最低対応版Firefox 140、実ファイルの個別・一括保存、MFA自動入力・登録には未確認項目があります。実施範囲は [検証記録](../firefox-verification.md) を参照してください。
 - ローカルの `web-ext lint` とAMOの検証結果は別です。既知の警告の説明も検証記録にありますが、審査通過を保証するものではありません。
 - 掲載画像を使う場合は合成データで作成し、実際の学生情報や認証画面を掲載しません。
 - 公開できたら署名済み版を通常のFirefoxへインストールして確認し、READMEなどにAMOの公開URLと確認日を記録します。Chrome版の提出・公開状況は、Firefox版とは別に管理します。

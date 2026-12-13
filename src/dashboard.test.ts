@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Notice } from "./koan";
-import { changeTimestamp, upcomingChanges, isUniversityImportant, noticeAttentionReason } from "./dashboard";
+import { changeTimestamp, upcomingChanges, isUniversityImportant } from "./dashboard";
 
 describe("notice provenance", () => {
   const notice: Notice = {
@@ -9,9 +9,7 @@ describe("notice provenance", () => {
   };
   it("never infers the university's importance flag from the title", () => {
     expect(isUniversityImportant(notice)).toBe(false);
-    expect(noticeAttentionReason(notice)).toBe("未読・件名に「試験」を含む");
     expect(isUniversityImportant({ ...notice, priority: "○" })).toBe(true);
-    expect(noticeAttentionReason({ ...notice, priority: "○" })).toContain("大学の重要指定");
   });
 });
 

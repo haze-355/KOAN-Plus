@@ -8,11 +8,11 @@
 
 コード、テスト用データ、ログ、スクリーンショット、動画、Issue、PR には、最初から架空の値で作った例だけを使ってください。
 実在の氏名・学籍番号・メールアドレス、認証情報、セッションURL、大学サービスの応答や学務データは含めないでください。
-脆弱性の報告は [SECURITY.md](./SECURITY.md) の非公開手順に従ってください。
+脆弱性の報告は [SECURITY.md](../SECURITY.md) の非公開手順に従ってください。
 
 ## 開発と確認
 
-[.nvmrc](./.nvmrc) の Node.js と [package.json](./package.json) 指定の npm 11.4.2 を用意し、リポジトリのルートで実行します。
+[.nvmrc](../.nvmrc) の Node.js と [package.json](../package.json) 指定の npm 11.4.2 を用意し、リポジトリのルートで実行します。
 
 ```sh
 npm ci

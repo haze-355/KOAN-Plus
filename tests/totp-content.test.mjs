@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const source = readFileSync("public/auth-content.js", "utf8");
 const envelope = (values = {}) => ({ ok: true, code: "123456", attemptId: "first", validFrom: 34_000, validUntil: 56_000, autoSubmit: true, ...values });
 async function settle() { for (let i = 0; i < 80; i++) await Promise.resolve(); }
-function content({ request = async () => envelope(), check, inputEvent, registration = false, protocol = "chrome-extension:" } = {}) {
+function content({ readyState, onMessage, request = async () => envelope(), check, inputEvent, registration = false, protocol = "chrome-extension:" } = {}) {
   const timers = [], listeners = {}, stored = new Map();
   class Element {
     click = vi.fn();
@@ -35,11 +35,11 @@ function content({ request = async () => envelope(), check, inputEvent, registra
     setTimeout: (fn, delay) => { timers.push({ fn, delay }); } }; window.top = window;
   const context = vm.createContext({ URL, Date, crypto: webcrypto, Uint32Array, window, Event: class {}, HTMLElement: Element, HTMLInputElement: Input,
     location, sessionStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-    document: { title: "synthetic", body: { textContent: "認証コード", innerText: registration ? `手動入力コード：${"A".repeat(16)}` : "認証コード" },
+    document: { readyState, title: "synthetic", body: { textContent: "認証コード", innerText: registration ? `手動入力コード：${"A".repeat(16)}` : "認証コード" },
       getElementById: key => key === "koan-plus-mfa-banner" ? button : key === "registerButton" ? register : !registration && key === "OTP_CODE" ? input : null,
       querySelector: key => key.includes('name="viewId"') ? view : registration && key.includes('name="totpCode"') ? input : key.includes(".Btn1Def") ? button : null,
       querySelectorAll: () => [button], contains: () => true },
-    chrome: { runtime: { getURL: () => `${protocol}//synthetic/`, sendMessage } },
+    chrome: { runtime: { onMessage, getURL: () => `${protocol}//synthetic/`, sendMessage } },
   });
   vm.runInContext(source, context);
   return { input, button, register, sendMessage, timers, listeners, stored };
@@ -52,6 +52,29 @@ describe("content-side TOTP timing", () => {
     const f = content(); await settle();
     expect(f.input.value).toBe("123456"); expect(f.button.click).toHaveBeenCalledOnce();
     expect(f.sendMessage.mock.calls.map(([m]) => m.type)).toEqual(["auth-totp", "auth-totp-check", "auth-totp-check"]);
+  });
+
+  it.each(["allowed", "revoked", "expired"])("rechecks OTP after load without reissuing it (%s)", async outcome => {
+    let allowed = true;
+    const f = content({ readyState: "interactive", request: async () => envelope({ validUntil: 41_000 }),
+      check: async ({ attemptId }) => ({ ok: true, attemptId, allowed }) });
+    await settle();
+    expect(f.input.value).toBe("123456");
+    expect(f.button.click).not.toHaveBeenCalled();
+    expect(f.timers[0].delay).toBe(1000);
+    allowed = outcome !== "revoked";
+    if (outcome === "expired") {
+      vi.setSystemTime(41_000);
+      f.timers[0].fn();
+    }
+    f.listeners.load();
+    await settle();
+    expect(f.button.click).not.toHaveBeenCalled();
+    f.timers.find(timer => timer.delay === 0).fn();
+    await settle();
+    expect(f.button.click).toHaveBeenCalledTimes(outcome === "allowed" ? 1 : 0);
+    expect(f.sendMessage.mock.calls.map(([m]) => m.type)).toEqual(outcome === "expired"
+      ? ["auth-totp", "auth-totp-check"] : ["auth-totp", "auth-totp-check", "auth-totp-check"]);
   });
 
   it("refreshes an expired pre-input code once", async () => {
@@ -183,5 +206,66 @@ describe("registration code submission", () => {
     vi.setSystemTime(56_200); f.timers.shift().fn(); await settle();
     expect(f.register.click).not.toHaveBeenCalled();
     expect(f.sendMessage.mock.calls.filter(([m]) => m.type === "auth-mfa-pending-save")).toHaveLength(1);
+  });
+});
+
+it("wakes a throttled TOTP wait only at retryAt and ignores the late timer", async () => {
+  const listeners = new Set();
+  const onMessage = { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) };
+  const wake = () => listeners.forEach(fn => fn({ type: "auth-totp-wake" }));
+  const request = vi.fn().mockResolvedValueOnce({ ok: true, retryAt: 64000 })
+    .mockResolvedValue(envelope({ validFrom: 64000, validUntil: 86000 }));
+  const f = content({ onMessage, request });
+  await settle();
+  wake();
+  await settle();
+  expect(request).toHaveBeenCalledOnce();
+  vi.setSystemTime(64000);
+  wake();
+  await settle();
+  expect(f.button.click).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+  f.timers[0].fn();
+  await settle();
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(f.button.click).toHaveBeenCalledOnce();
+});
+
+describe("delayed OTP submit", () => {
+  it.each(["Verify", "Authenticate"])("waits for %s and rechecks permission before one click", async label => {
+    const f = content();
+    Object.assign(f.button, { textContent: label, value: "", disabled: true });
+    await settle();
+    expect(f.button.click).not.toHaveBeenCalled();
+    f.button.disabled = false;
+    f.timers.shift().fn();
+    await settle();
+    expect(f.sendMessage.mock.calls.map(([m]) => m.type)).toEqual([
+      "auth-totp", "auth-totp-check", "auth-totp-check", "auth-totp-check",
+    ]);
+    expect(f.button.click).toHaveBeenCalledOnce();
+  });
+
+  it.each(["timeout", "expired", "manual", "revoked", "pagehide"])("never resends or clicks after %s", async reason => {
+    let checks = 0;
+    const f = content({ check: m => ({ ok: true, attemptId: m.attemptId, allowed: ++checks < 3 || reason !== "revoked" }) });
+    f.button.disabled = true;
+    await settle();
+    if (reason === "manual") f.input.value = "654321";
+    if (reason === "pagehide") f.listeners.pagehide();
+    if (reason === "expired") vi.setSystemTime(56_000);
+    if (reason !== "timeout") f.button.disabled = false;
+    for (let i = 0; i < 25; i++) {
+      const timer = f.timers.shift();
+      if (!timer) break;
+      vi.setSystemTime(Date.now() + timer.delay);
+      timer.fn();
+      await settle();
+    }
+    if (reason === "timeout") expect(Date.now()).toBe(42_500);
+    if (reason === "manual") expect(f.input.value).toBe("654321");
+    expect(f.button.click).not.toHaveBeenCalled();
+    expect(f.sendMessage.mock.calls.filter(([m]) => m.type === "auth-totp")).toHaveLength(1);
+    expect(f.timers).toHaveLength(0);
   });
 });

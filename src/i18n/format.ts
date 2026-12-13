@@ -51,9 +51,9 @@ const ja = {
   passed: (count: number) => `修得 ${count}科目`,
   unread: (count: number) => `未読メッセージ ${count}件`,
   loadingMaterials: (count: number) => `${count}件を表示中・残りの資料を読み込んでいます…`,
-  materials: (count: number, time: string) => `${count}件 / 取得 ${time}`,
   added: (time: string) => `追加 ${time}`,
   download: (count: number) => `${count}件の資料をすべてダウンロード`,
+  downloadSelected: (count: number) => `選択した${count}件をダウンロード`,
   downloading: (progress: string) => `一括取得中（${progress}件）`,
   verified: (action: string) => `ログインを確認しました。「${action}」を押してください。`,
   syncing: (view: string) => `${view}を同期中`,
@@ -68,7 +68,6 @@ const ja = {
   nextClass: (day: string) => `次の授業日へ（${day}）`,
   period: (value: string) => `${value}限`,
   retryMinutes: (n: number) => `掲示同期の再試行まで約${n}分`,
-  keyword: (word: string) => `件名に「${word}」を含む`,
   points: (value: number) => `${value}点`,
 };
 
@@ -84,9 +83,9 @@ const en: typeof ja = {
   passed: count => `Passed · ${count}`,
   unread: count => `Unread messages · ${count}`,
   loadingMaterials: count => `Showing ${count} · Loading more materials…`,
-  materials: (count, time) => `Files: ${count} / Loaded ${time}`,
   added: time => `Added ${time}`,
   download: count => `Download all files (${count})`,
+  downloadSelected: count => `Download selected (${count})`,
   downloading: progress => `Downloading files (${progress})`,
   verified: action => `Login verified. Select “${action}”.`,
   syncing: view => `Syncing ${view}`,
@@ -101,7 +100,6 @@ const en: typeof ja = {
   nextClass: day => `Next class day (${day})`,
   period: value => `P${value}`,
   retryMinutes: n => `Retrying notice sync in about ${n} min`,
-  keyword: word => `Subject contains “${word}”`,
   points: value => `${value} pts`,
 };
 
@@ -117,9 +115,9 @@ const zhHans: typeof ja = {
   passed: count => `已通过${count}门课程`,
   unread: count => `${count}条未读消息`,
   loadingMaterials: count => `已显示${count}份，正在加载其余资料…`,
-  materials: (count, time) => `${count}份 / 获取时间 ${time}`,
   added: time => `添加时间 ${time}`,
   download: count => `下载全部${count}份资料`,
+  downloadSelected: count => `下载选中的${count}份资料`,
   downloading: progress => `正在下载${progress}份资料`,
   verified: action => `登录验证成功。请点击“${action}”。`,
   syncing: view => `正在同步${view}`,
@@ -134,7 +132,6 @@ const zhHans: typeof ja = {
   period: value => `第${value}节`,
   points: value => `${value}分`,
   retryMinutes: n => `约${n}分钟后重试同步公告`,
-  keyword: word => `主题含“${word}”`,
 };
 
 const zhHant: typeof ja = {
@@ -149,9 +146,9 @@ const zhHant: typeof ja = {
   passed: count => `已通過${count}門課程`,
   unread: count => `${count} 則未讀訊息`,
   loadingMaterials: count => `已顯示 ${count} 份，正在載入其餘教材…`,
-  materials: (count, time) => `${count} 份 / 取得時間 ${time}`,
   added: time => `新增時間 ${time}`,
   download: count => `下載全部 ${count} 份教材`,
+  downloadSelected: count => `下載選取的 ${count} 份教材`,
   downloading: progress => `正在下載 ${progress} 份教材`,
   verified: action => `已確認登入。請按「${action}」。`,
   syncing: view => `正在同步${view}`,
@@ -166,7 +163,6 @@ const zhHant: typeof ja = {
   period: value => `第${value}節`,
   points: value => `${value} 分`,
   retryMinutes: n => `約 ${n} 分鐘後重新同步公告`,
-  keyword: word => `主旨含「${word}」`,
 };
 
 const ko: typeof ja = {
@@ -181,9 +177,9 @@ const ko: typeof ja = {
   passed: count => `${count}과목 이수`,
   unread: count => `읽지 않은 메시지 ${count}건`,
   loadingMaterials: count => `${count}건 표시 중 · 나머지 자료 불러오는 중…`,
-  materials: (count, time) => `${count}건 / 불러온 시간 ${time}`,
   added: time => `추가일 ${time}`,
   download: count => `자료 ${count}건 모두 다운로드`,
+  downloadSelected: count => `선택한 자료 ${count}건 다운로드`,
   downloading: progress => `자료 ${progress}건 다운로드 중`,
   verified: action => `로그인을 확인했습니다. ‘${action}’ 버튼을 누르세요.`,
   syncing: view => `${view} 동기화 중`,
@@ -198,7 +194,6 @@ const ko: typeof ja = {
   period: value => `${value}교시`,
   points: value => `${value}점`,
   retryMinutes: n => `약 ${n}분 후 공지 동기화 재시도`,
-  keyword: word => `제목에 ‘${word}’ 포함`,
 };
 
 export const messages = { ja, en, "zh-Hans": zhHans, "zh-Hant": zhHant, ko } satisfies Record<Language, typeof ja>;

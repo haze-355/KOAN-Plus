@@ -3,7 +3,7 @@ import { createContext, useLayoutEffect, useRef, useState, type ReactNode, type 
 const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)");
 
 // Measure only the controls. The indicator is out of flow and cannot resize them.
-export function useSelectionIndicator<T extends HTMLElement>(selection: string | boolean, animateSelection = true) {
+export function useSelectionIndicator<T extends HTMLElement>(selection: string | boolean) {
   const ref = useRef<T>(null);
   useLayoutEffect(() => {
     const group = ref.current;
@@ -39,13 +39,13 @@ export function useSelectionIndicator<T extends HTMLElement>(selection: string |
     // offsets there avoids forcing layout during React's commit.
     let first = true;
     const observer = new ResizeObserver(() => {
-      measure(first && animateSelection);
+      measure(first);
       first = false;
     });
     observer.observe(group);
     for (const child of group.children) observer.observe(child);
     return () => observer.disconnect();
-  }, [selection, animateSelection]);
+  }, [selection]);
   return ref;
 }
 
@@ -56,8 +56,8 @@ function reveal(element: HTMLElement) {
   if (current && current.playState !== "finished" && current.playState !== "idle") return;
   const preference = reduced();
   if (preference.matches) return;
-  const animation = element.animate([{ opacity: .86 }, { opacity: 1 }], {
-    duration: 160, easing: "ease-out", id: "result-reveal",
+  const animation = element.animate([{ opacity: 0.75 }, { opacity: 1 }], {
+    duration: 120, easing: "cubic-bezier(0.22, 1, 0.36, 1)", id: "result-reveal",
   });
   reveals.set(element, animation);
   const cancel = () => animation.cancel();
@@ -116,23 +116,6 @@ function useExit(closing: boolean, remove: () => void, overlay = false) {
     return () => { current = false; };
   }, [closing, remove, overlay]);
   return ref;
-}
-
-// Until ready, the initial state is unknown: settle into it without animating.
-export function Collapsible({ open, ready = true, children }: { open: boolean; ready?: boolean; children: ReactNode }) {
-  const [mounted, setMounted] = useState(open);
-  const [settled, setSettled] = useState(ready);
-  if (open && !mounted) setMounted(true);
-  useLayoutEffect(() => {
-    if (!ready || settled) return;
-    const frame = requestAnimationFrame(() => setSettled(true));
-    return () => cancelAnimationFrame(frame);
-  }, [ready, settled]);
-  const ref = useExit(!open && mounted && settled, () => setMounted(false));
-  if (!open && mounted && !settled) setMounted(false);
-  return <div ref={ref} className={settled ? "mfa-management" : "mfa-management instant"} inert={!open}>
-    <div>{mounted && children}</div>
-  </div>;
 }
 
 export const DialogClosing = createContext(false);

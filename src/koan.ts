@@ -7,7 +7,7 @@ import { MANUAL_REFRESH_TTL_MS } from "./sync";
 import { isAuthenticationError, httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
 import { KOAN_CACHE_KEY, loadCache, saveCache, loadGradesCache } from "./storage";
 import { applyCacheOwnership, documentCacheOwner, ownerView, type CacheOwnership } from "./cache-owner";
-import { groupCredits } from "./grades";
+import { groupCredits } from "./grade-cache";
 
 const BASE_URL = "https://koan.osaka-u.ac.jp/campusweb/";
 export const PORTAL_URL = `${BASE_URL}campusportal.do?page=main`;
@@ -55,7 +55,6 @@ const NOTICE_URL_FAILURE_TTL_MS = 10 * 60 * 1000;
 const NOTICE_URL_CACHE_MAX_ITEMS = 200;
 const NOTICE_URL_CACHE_MAX_SIBLINGS = 175;
 const NOTICE_RESOLVE_ATTEMPT_TTL_MS = 10 * 1000;
-const KOAN_LOGIN_REQUIRED = "KOANにログインしてから更新してください。";
 
 // Keep a large soft limit so ordinary users never lose old notices merely
 // because a new semester started. The hard limit is still small enough to
@@ -267,8 +266,10 @@ async function fetchHtml(url: string, options?: RequestInit): Promise<{ doc: Doc
   const key = method === "GET" ? url : "";
   const existing = key ? htmlRequests.get(key) : undefined;
   if (existing) return existing;
-  const request = (async () => {
+  const read = async (retry: boolean): Promise<{ doc: Document; url: string }> => {
     await universityWait("koan");
+    let retryable = false;
+    let reading = true;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -278,12 +279,17 @@ async function fetchHtml(url: string, options?: RequestInit): Promise<{ doc: Doc
         ...options,
         signal: controller.signal,
       });
-      const until = serverRetryAt(response.headers?.get("retry-after"));
+      reading = false;
+      const retryAfter = response.headers?.get("retry-after");
+      const until = serverRetryAt(retryAfter);
+      retryable = !retryAfter && (response.status === 502 || response.status === 504);
       if (until) await universityWait("koan", until);
       const failure = httpFailure(response.status, until);
       if (failure) throw failure;
       if (!response.ok) throw requestFailure("network");
+      reading = !retryAfter;
       const text = await response.text();
+      reading = false;
       const htmlError = pageFailure(text, response.url);
       if (htmlError) throw htmlError;
       requireKoanUrl(response.url);
@@ -292,15 +298,18 @@ async function fetchHtml(url: string, options?: RequestInit): Promise<{ doc: Doc
         url: response.url,
       };
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        throw requestFailure("network");
+      const disconnected = reading && (error instanceof TypeError || (error instanceof Error && error.name === "AbortError"));
+      if (!retry || (!retryable && !disconnected)) {
+        if (disconnected) throw requestFailure("network");
+        throw error;
       }
-      if (error instanceof TypeError) throw requestFailure("network");
-      throw error;
     } finally {
       window.clearTimeout(timeout);
     }
-  })();
+    await new Promise(resolve => window.setTimeout(resolve, 300));
+    return read(false);
+  };
+  const request = read(method === "GET");
   if (key) htmlRequests.set(key, request);
   try {
     return await request;
@@ -577,7 +586,8 @@ export function acquireLease(key: string, milliseconds: number, message: string)
   }
 
   let released = false;
-  return () => {
+  const release = () => {
+    globalThis.window?.removeEventListener?.("pagehide", release);
     if (released) return;
     released = true;
     const latestResult = safeStorageGet(key);
@@ -585,6 +595,8 @@ export function acquireLease(key: string, milliseconds: number, message: string)
     // An expired owner must never delete a newer execution's lease.
     if (latest?.owner === owner) safeStorageRemove(key);
   };
+  globalThis.window?.addEventListener?.("pagehide", release);
+  return release;
 }
 
 function requireCooldown(key: string, milliseconds: number, message: string) {
@@ -646,8 +658,8 @@ async function fetchHtmlFromKoanTab(
     32000,
     "成績取得から応答がありませんでした。保存済みデータを保持し、再試行します。",
   );
-  if (!result.ok || !result.response) {
-    throw responseFailure(result);
+  if (!result?.ok || !result.response) {
+    throw responseFailure(result || {});
   }
   // The worker already applied pageFailure before returning the HTML.
   const failure = httpFailure(result.response.status, serverRetryAt(result.response.retryAfter));
@@ -704,7 +716,7 @@ function parseNumber(value: string) {
 }
 
 function requireLogin(doc: Document) {
-  if (!doc.getElementById("portal-body")) throw new Error(KOAN_LOGIN_REQUIRED);
+  if (!doc.getElementById("portal-body")) throw Object.assign(requestFailure("authentication"), { message: "KOANにログインしてから更新してください。" });
 }
 
 function hasPortalBodyMarkup(html: string) {
@@ -1587,6 +1599,7 @@ export async function refreshLight(
   options?: {
     force?: boolean;
     refreshRecent?: boolean;
+    bypassBackoff?: boolean;
     portalHtml?: string;
     portalUrl?: string;
     onPreview?: (patch: Partial<KoanData>) => void;
@@ -1598,8 +1611,8 @@ export async function refreshLight(
   const completedResources = new Set<string>();
   const partialResources = new Set<string>();
   const force = Boolean(options?.force);
-  if (!force) requireRetryAvailable(LIGHT_FAILURE_KEY, "KOAN通常更新");
-  if (!force) {
+  if (!force && !options?.bypassBackoff) {
+    requireRetryAvailable(LIGHT_FAILURE_KEY, "KOAN通常更新");
     requireCooldown(LIGHT_ATTEMPT_KEY, 60 * 1000, "通常更新の再試行は1分後にできます。");
   }
   const release = acquireLease(LIGHT_LEASE_KEY, 90 * 1000, "別の画面で通常更新中です。");
@@ -1613,38 +1626,17 @@ export async function refreshLight(
       completed.add(label);
       onProgress?.(`${[...completed].join(" / ")} 取得済み`);
     };
+    let authenticationError: unknown;
+    let failedResources = 0;
     const keepCached = (label: string, error: unknown) => {
+      if (isAuthenticationError(error)) { authenticationError = error; return; }
+      failedResources++;
       const message = error instanceof Error ? error.message : String(error);
       warnings.push(`${label}: ${message}`);
       markDone(`${label}キャッシュ`);
     };
     const now = new Date().toISOString();
     const recentTtl = options?.refreshRecent ? MANUAL_REFRESH_TTL_MS : LIGHT_REFRESH_TTL_MS;
-    const changesFresh = !force &&
-      isFresh(koanPartUpdatedAt(previous, "changesUpdatedAt"), recentTtl);
-    const futureChangesFresh = !force &&
-      "futureChangesUpdatedAt" in previous &&
-      isFresh(
-        koanPartUpdatedAt(previous, "futureChangesUpdatedAt"),
-        FUTURE_CHANGES_REFRESH_TTL_MS,
-      );
-    const surveysFresh = !force &&
-      "surveysUpdatedAt" in previous &&
-      isFresh(
-        koanPartUpdatedAt(previous, "surveysUpdatedAt"),
-        SURVEYS_REFRESH_TTL_MS,
-      );
-    const noticesFresh = !force &&
-      isFresh(koanPartUpdatedAt(previous, "noticesUpdatedAt"), recentTtl);
-    const scheduleFresh = !force &&
-      isFresh(koanPartUpdatedAt(previous, "scheduleUpdatedAt"), SCHEDULE_REFRESH_TTL_MS);
-    const futureScheduleFresh = !force &&
-      isFresh(
-        koanPartUpdatedAt(previous, "futureScheduleUpdatedAt"),
-        FUTURE_SCHEDULE_REFRESH_TTL_MS,
-      );
-    const coursesFresh = !force &&
-      isFresh(koanPartUpdatedAt(previous, "coursesUpdatedAt"), COURSES_REFRESH_TTL_MS);
     const portalHtml = options?.portalHtml || "";
     let portalDoc: Document | undefined;
     if (!hasPortalBodyMarkup(portalHtml) || /current-user-id|loginUserId|ログインID/i.test(portalHtml)) {
@@ -1654,6 +1646,32 @@ export async function refreshLight(
     const owner = portalDoc ? await documentCacheOwner(portalDoc) : null;
     if (!owner && storedPrevious.ownerHash) warnings.push("利用者を確認できないため、以前のデータを保持しました。");
     if (owner) previous = visibleKoanData(storedPrevious, owner);
+    const reuse = !force && !(owner && storedPrevious.ownerHash && owner !== storedPrevious.ownerHash);
+    const changesFresh = reuse &&
+      isFresh(koanPartUpdatedAt(previous, "changesUpdatedAt"), recentTtl);
+    const futureChangesFresh = reuse &&
+      "futureChangesUpdatedAt" in previous &&
+      isFresh(
+        koanPartUpdatedAt(previous, "futureChangesUpdatedAt"),
+        FUTURE_CHANGES_REFRESH_TTL_MS,
+      );
+    const surveysFresh = reuse &&
+      "surveysUpdatedAt" in previous &&
+      isFresh(
+        koanPartUpdatedAt(previous, "surveysUpdatedAt"),
+        SURVEYS_REFRESH_TTL_MS,
+      );
+    const noticesFresh = reuse &&
+      isFresh(koanPartUpdatedAt(previous, "noticesUpdatedAt"), recentTtl);
+    const scheduleFresh = reuse &&
+      isFresh(koanPartUpdatedAt(previous, "scheduleUpdatedAt"), SCHEDULE_REFRESH_TTL_MS);
+    const futureScheduleFresh = reuse &&
+      isFresh(
+        koanPartUpdatedAt(previous, "futureScheduleUpdatedAt"),
+        FUTURE_SCHEDULE_REFRESH_TTL_MS,
+      );
+    const coursesFresh = reuse &&
+      isFresh(koanPartUpdatedAt(previous, "coursesUpdatedAt"), COURSES_REFRESH_TTL_MS);
     const preview = (patch: Partial<KoanData>) => {
       if (!storedPrevious.ownerHash || owner === storedPrevious.ownerHash) options?.onPreview?.(patch);
     };
@@ -1804,6 +1822,8 @@ export async function refreshLight(
           };
         }),
     ]);
+    // Drain sibling reads before releasing the lease for reauthentication.
+    if (authenticationError) throw authenticationError;
     onProgress?.("取得結果を整理中");
     const schedule = scheduleResult.pages.length
       ? mergeCurrentSchedule(
@@ -1841,7 +1861,8 @@ export async function refreshLight(
       surveysUpdatedAt: surveysResult.updatedAt,
       noticesUpdatedAt: boardResult.updatedAt,
     };
-    safeStorageRemove(LIGHT_FAILURE_KEY);
+    if (failedResources && !completedResources.size && !partialResources.size) recordFailure(LIGHT_FAILURE_KEY);
+    else if (completedResources.size || partialResources.size) safeStorageRemove(LIGHT_FAILURE_KEY);
     const owned = applyCacheOwnership(storedPrevious, { ...previous, ...result }, owner,
       [...completedResources], KOAN_OWNER_RESOURCES, [...partialResources]);
     if (!owner && !storedPrevious.ownerHash) return { ...result, freshNotices: boardResult.unread };
@@ -2232,7 +2253,8 @@ async function fetchGenre(
     if (direct) return read(direct, number, verification);
     // An opaque next-link can only be followed through its current live flow.
     // Bridge pages are checkpointed and charged against the same request budget.
-    while (index < number) {
+    const initialCursor = cursor;
+    while (index < number && cursor === initialCursor) {
       if (!page.next) throw new Error("掲示一覧の再開位置を確認できませんでした。");
       index++;
       const cachedStep = pages.get(index);
@@ -2254,6 +2276,7 @@ async function fetchGenre(
     }
     return { complete, ...(warning ? { warning } : {}) };
   } catch (error) {
+    if (isAuthenticationError(error)) throw error;
     const paused = error instanceof NoticeCrawlStop;
     const cyclic = error instanceof Error && /循環|再開位置/.test(error.message);
     state = { ...state, state: paused ? "partial" : "failed", ...(cyclic ? { cursor: undefined } : {}) };
@@ -2267,11 +2290,12 @@ async function fetchGenre(
 export async function refreshSnapshot(
   previous: KoanData,
   onProgress?: (value: string) => void,
-  onCheckpoint?: (value: SnapshotUpdate) => void,
+  onCheckpoint?: (value: Partial<SnapshotUpdate>) => void,
+  bypassBackoff = false,
 ): Promise<SnapshotUpdate> {
-  requireRetryAvailable(SNAPSHOT_FAILURE_KEY, "掲示同期");
+  if (!bypassBackoff) requireRetryAvailable(SNAPSHOT_FAILURE_KEY, "掲示同期");
   requireCooldown(SNAPSHOT_COMPLETED_KEY, SNAPSHOT_TTL_MS, "掲示同期は6時間に1回までです。");
-  requireCooldown(SNAPSHOT_ATTEMPT_KEY, 10 * 60 * 1000, "掲示同期の再試行は10分後にできます。");
+  if (!bypassBackoff) requireCooldown(SNAPSHOT_ATTEMPT_KEY, 10 * 60 * 1000, "掲示同期の再試行は10分後にできます。");
   requireNoActiveLease(NOTICE_RESOLVE_LEASE_KEY, "掲示を検索中です。完了後に同期してください。");
   const release = acquireLease(SNAPSHOT_LEASE_KEY, SNAPSHOT_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の画面で掲示を同期中です。");
   const storedPrevious = previous;
@@ -2284,12 +2308,15 @@ export async function refreshSnapshot(
     owner = await documentCacheOwner(root.doc);
     previous = visibleKoanData(storedPrevious, owner || storedPrevious.ownerHash);
   } catch (error) {
-    const failed: KoanData = { ...storedPrevious, snapshotComplete: false, snapshotState: "failed",
-      snapshotGenres: Object.fromEntries(GENRES.map(genre => [genre, genreState(storedPrevious.snapshotGenres?.[genre])])),
-      warnings: ["掲示一覧の取得に失敗したため、以前のデータを保持します。"] };
-    saveCache(failed);
-    onCheckpoint?.(failed);
-    recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000); release(); throw error;
+    try {
+      const latest = loadCache<KoanData>() ?? storedPrevious;
+      const failed = { snapshotComplete: false, snapshotState: "failed" as const,
+        snapshotGenres: Object.fromEntries(GENRES.map(genre => [genre, genreState(latest.snapshotGenres?.[genre])])) };
+      saveCache({ ...latest, ...failed });
+      onCheckpoint?.(failed);
+      recordFailure(SNAPSHOT_FAILURE_KEY, 10 * 60 * 1000);
+      throw error;
+    } finally { release(); }
   }
   const snapshotGenres = Object.fromEntries(GENRES.map(genre => [genre, genreState(previous.snapshotGenres?.[genre])]));
   const snapshotGenreSyncAt = { ...(previous.snapshotGenreSyncAt || {}) };
@@ -2370,6 +2397,11 @@ export async function refreshSnapshot(
           break;
         } catch (error) {
           if (!(error instanceof SearchMismatch)) throw error;
+          requireTimeBudget(deadline, "掲示同期の制限時間に達しました。");
+          const fresh = await fetchHtml(BOARD_URL);
+          root = { ...fresh, ...requireBoardRoot(fresh.doc, true) };
+          const freshOwner = await documentCacheOwner(root.doc);
+          if (freshOwner && owner && freshOwner !== owner) throw requestFailure("authentication");
           if (!(error instanceof SearchCountMismatch)) break;
         }
       }
@@ -2802,32 +2834,36 @@ function parseCumulativeGpa(table: Element | undefined) {
 export async function refreshGrades(
   onProgress?: (message: string) => void,
   tabId?: number,
+  bypassBackoff = false,
 ): Promise<GradeData> {
-  requireCooldown(GRADES_ATTEMPT_KEY, 60 * 1000, "成績取得の再試行は1分後にできます。");
+  if (!bypassBackoff) requireCooldown(GRADES_ATTEMPT_KEY, 60 * 1000, "成績取得の再試行は1分後にできます。");
   const release = acquireLease(GRADES_LEASE_KEY, 90 * 1000, "別の画面で成績を取得中です。");
   safeStorageSet(GRADES_ATTEMPT_KEY, String(Date.now()));
   try {
     onProgress?.("履修成績を取得中");
     onProgress?.("単位修得状況を取得中");
+    const read = async (url: string, viaTab?: number) => {
+      const page = await submitFullRangeFlow(url, viaTab == null ? fetchHtml : fetchHtmlFromKoanTab, viaTab);
+      const index = indexTables(page.doc);
+      const history = url === GRADE_HISTORY_URL;
+      const table = findTable(index.tables, history
+        ? ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]
+        : ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]);
+      if (!table) throw new Error((history ? "履修成績" : "単位修得状況") + "の表を確認できませんでした。以前の成績データを保持します。");
+      return { ...page, ...index, table };
+    };
     // Drain both requests before releasing the lease or starting a fresh tab flow.
-    const direct = await Promise.all([GRADE_HISTORY_URL, CREDIT_STATUS_URL].map(url =>
-      submitFullRangeFlow(url).then(page => ({ page }), (error: unknown) => ({ error }))));
+    const direct = await Promise.allSettled([read(GRADE_HISTORY_URL), read(CREDIT_STATUS_URL)]);
     for (const result of direct) {
-      if ("error" in result && !isAuthenticationError(result.error)) throw result.error;
+      if (result.status === "fulfilled") continue;
+      const failure = result.reason as FailureResponse | undefined;
+      if (tabId == null || failure?.retryAt || (failure?.kind &&
+          !["authentication", "structure", "network"].includes(failure.kind))) throw result.reason;
     }
-    const gradeHistory = "page" in direct[0] ? direct[0].page
-      : await submitFullRangeFlow(GRADE_HISTORY_URL, fetchHtmlFromKoanTab, tabId);
-    const creditStatus = "page" in direct[1] ? direct[1].page
-      : await submitFullRangeFlow(CREDIT_STATUS_URL, fetchHtmlFromKoanTab, gradeHistory.tabId ?? tabId);
-    const historyTable = findTable(indexTables(gradeHistory.doc).tables, ["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]);
-    if (!historyTable) {
-      throw new Error("履修成績の表を確認できませんでした。以前の成績データを保持します。");
-    }
-    const { tables, creditsTotalHeading } = indexTables(creditStatus.doc);
-    const creditsTable = findTable(tables, ["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"]);
-    if (!creditsTable) {
-      throw new Error("単位修得状況の表を確認できませんでした。以前の成績データを保持します。");
-    }
+    const gradeHistory = direct[0].status === "fulfilled" ? direct[0].value : await read(GRADE_HISTORY_URL, tabId);
+    const creditStatus = direct[1].status === "fulfilled" ? direct[1].value : await read(CREDIT_STATUS_URL, gradeHistory.tabId ?? tabId);
+    const historyTable = gradeHistory.table;
+    const { tables, creditsTotalHeading, table: creditsTable } = creditStatus;
     const termTable = findTable(tables, ["年度", "学期", "ＧＰＡ", "計算日時"]);
     const cumulativeTable = tables.find(({ headers }) =>
       headers.has("ＧＰＡ") && headers.has("計算日時") && !headers.has("年度"),

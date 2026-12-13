@@ -33,9 +33,26 @@
   const credentialsMatch = (idInput, passwordInput, credentials) => {
     const currentId = idInput.value.trim();
     const currentPassword = passwordInput.value;
-    const idMatches = !currentId || currentId === credentials.id;
+    const idMatches = !currentId || currentId === credentials.id.trim();
     const passwordMatches = !currentPassword || currentPassword === credentials.password;
     return idMatches && passwordMatches;
+  };
+
+  const waitForPageLoad = (validUntil = Infinity) => {
+    if (document.readyState !== "loading" && document.readyState !== "interactive") return true;
+    const remaining = Math.min(8000, validUntil - Date.now());
+    if (remaining <= 0) return false;
+    return new Promise(resolve => {
+      const finish = loaded => {
+        window.clearTimeout?.(timeout);
+        window.removeEventListener?.("load", onLoad);
+        resolve(loaded);
+      };
+      // Let the page's own onload handlers finish before checking the form.
+      const onLoad = () => window.setTimeout(() => finish(true), 0);
+      const timeout = window.setTimeout(() => finish(false), remaining);
+      window.addEventListener("load", onLoad, { once: true });
+    });
   };
 
   const submitIdpLogin = () => {
@@ -46,7 +63,17 @@
   window.addEventListener("pagehide", () => { totpOperation++; });
   const waitUntil = (until) => new Promise(resolve => {
     // Long server waits may exceed the browser timer's signed 32-bit range.
-    window.setTimeout(resolve, Math.min(60_000, Math.max(0, until - Date.now())));
+    const messages = chrome.runtime?.onMessage;
+    const finish = () => {
+      window.clearTimeout?.(timer);
+      messages?.removeListener?.(wake);
+      resolve();
+    };
+    const wake = message => {
+      if (message?.type === "auth-totp-wake" && Date.now() >= until) finish();
+    };
+    const timer = window.setTimeout(finish, Math.min(60_000, Math.max(0, until - Date.now())));
+    messages?.addListener?.(wake);
   });
 
   const useTotp = async (request, input, fill, submit) => {
@@ -62,7 +89,7 @@
       return current() && fresh() && result?.ok && result.attemptId === response.attemptId && result.allowed;
     };
     const click = button => {
-      if (!current() || !fresh() || input.value !== response.code || !(button instanceof HTMLElement) || !document.contains(button)) return false;
+      if (!current() || !fresh() || input.value !== response.code || !(button instanceof HTMLElement) || !document.contains(button) || button.disabled) return false;
       button.click();
       return true;
     };
@@ -88,7 +115,8 @@
         if (!check.allowed) return;
         // From this point even a thrown input event or a lost reply is not a safe retry.
         fill(response);
-        if (response.autoSubmit && await permitted() && fresh() && input.value === response.code) await submit(response, permitted, click);
+        if (!response.autoSubmit || !await waitForPageLoad(response.validUntil)) return;
+        if (await permitted() && fresh() && input.value === response.code) await submit(response, permitted, click);
         return;
       }
     } catch { /* An unknown result never authorizes another automatic send. */ }
@@ -124,14 +152,14 @@
 
   const findOtpSubmitButton = () => {
     const cleTotpSubmit = document.getElementById("totp-submit-button");
-    if (cleTotpSubmit instanceof HTMLElement && /送信|submit/i.test(visibleText(cleTotpSubmit))) return cleTotpSubmit;
+    if (cleTotpSubmit instanceof HTMLElement && /送信|submit|verify|authenticate/i.test(visibleText(cleTotpSubmit))) return cleTotpSubmit;
 
     const explicit = document.querySelector('.Btn1Def[type="submit"], input.Btn1Def, button.Btn1Def');
-    if (explicit instanceof HTMLElement && /認証|確認/.test(visibleText(explicit))) return explicit;
+    if (explicit instanceof HTMLElement && /認証|確認|verify|authenticate/i.test(visibleText(explicit))) return explicit;
 
     return [...document.querySelectorAll('button, input[type="submit"], input[type="button"]')].find((button) => {
       if (button.classList.contains("autofill-floating-btn")) return false;
-      return /認証|確認|送信|submit/i.test(visibleText(button));
+      return /認証|確認|送信|submit|verify|authenticate/i.test(visibleText(button));
     });
   };
 
@@ -170,66 +198,109 @@
     return;
   }
 
-  if (location.origin === CLE_ORIGIN) {
-    const samlButton = document.getElementById("loginsaml");
-    if (samlButton instanceof HTMLElement &&
-        /大阪大学個人IDを持っている方/.test(visibleText(samlButton))) {
-      chrome.runtime.sendMessage({ type: "auth-auto-login-state" }).then((response) => {
-        if (!response?.ok || !response.enabled || !response.autoSubmit) return;
-        samlButton.click();
-      });
-      return;
+  // Only these two reads are safe to repeat after a lost response.
+  const readLogin = async (stateOnly = false) => {
+    const type = stateOnly ? "auth-auto-login-state" : "auth-credentials";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await chrome.runtime.sendMessage({ type });
+      } catch {
+        if (attempt < 2) await new Promise(resolve => window.setTimeout(resolve, 150));
+      }
     }
+  };
 
-    const cleIdInput = document.getElementById("user_id") || document.querySelector('input[name="user_id"]');
-    const clePasswordInput = document.getElementById("password") || document.querySelector('input[name="password"]');
-    const cleLoginSubmit = document.getElementById("entry-login") || document.querySelector('button[name="login"], input[name="login"]');
-    if (cleIdInput instanceof HTMLInputElement &&
-        clePasswordInput instanceof HTMLInputElement &&
-        cleLoginSubmit instanceof HTMLElement) {
-      chrome.runtime.sendMessage({ type: "auth-credentials" }).then((response) => {
-        if (!response?.ok || !response.credentials) return;
-        if (!credentialsMatch(cleIdInput, clePasswordInput, response.credentials)) return;
-        if (!cleIdInput.value) setValue(cleIdInput, response.credentials.id);
-        if (!clePasswordInput.value) setValue(clePasswordInput, response.credentials.password);
-        if (response.autoSubmit) chrome.runtime.sendMessage({ type: "auth-submit-cle" }).catch(() => {});
-      });
-      return;
-    }
-    return;
-  }
-
-  const idInput = document.getElementById("USER_ID");
-  const passwordInput = document.getElementById("USER_PASSWORD");
-  const loginSubmit = document.querySelector('input[name="cmdForm.Submit"]');
-  if (idInput instanceof HTMLInputElement &&
-      passwordInput instanceof HTMLInputElement &&
-      loginSubmit instanceof HTMLInputElement) {
-    chrome.runtime.sendMessage({ type: "auth-credentials" }).then((response) => {
-      if (!response?.ok || !response.credentials) return;
-      if (!credentialsMatch(idInput, passwordInput, response.credentials)) return;
-      if (!idInput.value) setValue(idInput, response.credentials.id);
-      if (!passwordInput.value) setValue(passwordInput, response.credentials.password);
-      if (response.autoSubmit) submitIdpLogin(loginSubmit);
+  const observeUntil = (target, options, milliseconds, start) => {
+    if (typeof MutationObserver === "undefined") return;
+    const deadline = Date.now() + milliseconds;
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      observer.disconnect();
+      window.clearTimeout?.(timer);
+    };
+    const observer = new MutationObserver(() => {
+      if (!stopped && (Date.now() >= deadline || start())) stop();
     });
-    return;
-  }
+    const timer = window.setTimeout(stop, milliseconds);
+    observer.observe(target, options);
+  };
 
-  const pageText = `${document.title} ${document.body.textContent || ""}`;
+  const fillLogin = async (id, password, submit, cle) => {
+    const response = await readLogin();
+    if (!response?.ok || !response.credentials || !credentialsMatch(id, password, response.credentials)) return;
+    if (!id.value) setValue(id, response.credentials.id);
+    if (!password.value) setValue(password, response.credentials.password);
+    if (!response.autoSubmit) return;
+    if (cle) {
+      await chrome.runtime.sendMessage({ type: "auth-submit-cle" });
+      return;
+    }
+    if (!await waitForPageLoad()) return;
+    const submitWhenReady = () => {
+      if (submit.disabled) return false;
+      if (submit.isConnected !== false && id.isConnected !== false && password.isConnected !== false &&
+          id.value.trim() === response.credentials.id.trim() && password.value === response.credentials.password) submitIdpLogin();
+      return true;
+    };
+    if (!submitWhenReady()) observeUntil(submit, { attributes: true, attributeFilter: ["disabled"] }, 2500, submitWhenReady);
+  };
+
   const registrationPage = location.origin === "https://auth-mfa.auth.osaka-u.ac.jp"
     && (location.pathname || new URL(location.href).pathname) === "/AttributeRegistSite/MfaInfoServlet";
-  if (!registrationPage && /認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) {
+  const startLogin = () => {
+    const cle = location.origin === CLE_ORIGIN;
+    if (cle) {
+      const saml = document.getElementById("loginsaml");
+      if (saml instanceof HTMLElement && /大阪大学個人IDを持っている方/.test(visibleText(saml))) {
+        readLogin(true).then(response => {
+          if (response?.ok && response.enabled && response.autoSubmit && saml.isConnected !== false) saml.click();
+        }).catch(() => {});
+        return true;
+      }
+    }
+    const id = cle ? document.getElementById("user_id") || document.querySelector('input[name="user_id"]')
+      : document.getElementById("USER_ID");
+    const password = cle ? document.getElementById("password") || document.querySelector('input[name="password"]')
+      : document.getElementById("USER_PASSWORD");
+    const submit = cle ? document.getElementById("entry-login") || document.querySelector('button[name="login"], input[name="login"]')
+      : document.querySelector('input[name="cmdForm.Submit"]');
+    if (id instanceof HTMLInputElement && password instanceof HTMLInputElement &&
+        (cle ? submit instanceof HTMLElement : submit instanceof HTMLInputElement)) {
+      void fillLogin(id, password, submit, cle).catch(() => {});
+      return true;
+    }
+    if (cle || registrationPage) return false;
+    const pageText = `${document.title} ${document.body?.textContent || ""}`;
+    if (!/認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) return false;
     const otpInput = findOtpInput();
-    if (otpInput instanceof HTMLInputElement && !otpInput.value) {
+    if (!(otpInput instanceof HTMLInputElement)) return false;
+    if (!otpInput.value) {
       void useTotp(values => chrome.runtime.sendMessage({ type: "auth-totp", ...values }), otpInput, response => {
         setValue(otpInput, response.code);
         const remember = findRememberOtpCheckbox();
         if (remember instanceof HTMLInputElement && !remember.checked) remember.click();
-
-      }, (_response, _permitted, click) => {
-        click(findOtpSubmitButton());
+      }, async (response, permitted, click) => {
+        const button = findOtpSubmitButton();
+        if (button?.disabled) {
+          const deadline = Math.min(Date.now() + 2500, response.validUntil);
+          while (button.disabled && Date.now() < deadline) {
+            await new Promise(resolve => window.setTimeout(resolve, Math.min(100, deadline - Date.now())));
+            if (!document.contains(button) || otpInput.value !== response.code) return;
+          }
+          if (button.disabled || Date.now() > deadline || !await permitted()) return;
+        }
+        click(button);
       });
     }
+    return true;
+  };
+
+  if (!startLogin() && !registrationPage) {
+    observeUntil(document.documentElement, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ["id", "name", "type", "value"],
+    }, 5000, startLogin);
   }
 
   if (location.origin === "https://auth-mfa.auth.osaka-u.ac.jp") {

@@ -174,7 +174,7 @@ test("closing a dialog releases focus immediately and reopening interrupts its e
   await expect(overlay).toHaveCount(0);
 });
 
-test("cache deletion requires confirmation and preserves onboarding", async ({ page }) => {
+test("cache deletion requires confirmation and preserves onboarding", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1024, height: 768 });
   await seedOnce(page, fixture());
   await page.goto("/");
@@ -183,6 +183,15 @@ test("cache deletion requires confirmation and preserves onboarding", async ({ p
   await page.locator(".storage-management-summary").click();
   await page.getByRole("button", { name: "キャッシュを削除", exact: true }).click();
   await expect(page.getByRole("heading", { name: "削除するデータを選択", exact: true })).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  await dialog.screenshot({ animations: "disabled", path: testInfo.outputPath("cache.png") });
+  const total = dialog.locator(".cache-selection-total strong");
+  const initialTotal = await total.innerText();
+  await dialog.getByRole("checkbox", { name: "KOAN", exact: true }).uncheck();
+  await expect(total).not.toHaveText(initialTotal);
+  for (const box of await dialog.getByRole("checkbox").all()) await box.uncheck();
+  await expect(total).toHaveText("0 B");
+  await expect(dialog.getByRole("button", { name: "選択したデータを削除" })).toBeDisabled();
   await expect(page.getByText(/認証情報・二段階認証情報・テーマ・利用規約への同意は削除されません/)).toBeVisible();
   await expect(page.getByRole("button", { name: "選択したデータを削除", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "キャンセル", exact: true }).click();
@@ -208,7 +217,12 @@ test("fresh, idle and partial refresh states remain distinguishable", async ({ p
   await expect(page.locator("main .page-source-status, main .source-status-strip")).toHaveCount(0);
   await expect(page.locator(".collection-feedback").filter({ hasText: "はまだ取得していません" }).first()).toBeVisible();
   await details.locator("summary").click();
-  await expect(details.locator(".sync-popover")).toBeVisible();
+  const popover = details.getByRole("region", { name: "同期の詳細" });
+  await expect(popover).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(popover).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(popover.locator(".sync-times dd").last()).toBeInViewport();
   await expect(details.locator(".source-status")).toHaveCount(4);
   await expect(details.locator(".source-status-name")).toHaveText(["KOAN", "CLE", "掲示", "成績"]);
   await expect(page.locator("main [role=alert]")).toHaveCount(0);
@@ -394,11 +408,19 @@ test("material preview allows a single download before the final attachment arri
   await page.getByRole("button", { name: /資料授業/ }).first().click();
   await page.getByRole("tab", { name: /^資料/ }).click();
   await expect(page.getByText(/1件を表示中/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "fastをダウンロード" })).toBeEnabled();
+  const single = page.getByRole("button", { name: "fastをダウンロード" });
+  const refresh = page.getByRole("button", { name: "再取得", exact: true });
+  await expect(single).toBeEnabled();
+  await expect(refresh).toBeDisabled();
+  await expect(refresh).toHaveAttribute("aria-busy", "true");
+  await expect(refresh).toHaveText("更新中…");
   const batch = page.getByRole("button", { name: /件の資料をすべてダウンロード/ });
   await expect(batch).toBeDisabled();
   await page.evaluate(() => window.dispatchEvent(new Event("fixture-release")));
-  await expect(page.getByText("slow.pdf")).toBeVisible();
+  await expect(page.getByRole("button", { name: "slowをダウンロード" })).toBeVisible();
+  await expect(single).toBeEnabled();
+  await expect(refresh).toBeEnabled();
+  await expect(refresh).toHaveText("再取得");
   await expect(batch).toBeEnabled();
   await expect(page.getByText(/1件を表示中/)).toHaveCount(0);
 });
@@ -434,10 +456,11 @@ test("material download controls name the item and batch count", async ({ page }
             id: `material-${index + 2}`,
             contentId: `content-${index + 2}`,
             attachmentId: `attachment-${index + 2}`,
-            title: `演習資料${index + 1}`,
+            title: index < 6 ? `exercise-${index + 1}.pdf` : `演習資料${index + 1}`,
             fileName: `exercise-${index + 1}.pdf`,
             mimeType: "application/pdf",
-            size: 2048,
+            size: index === 18 ? 0 : 2048,
+            isNew: index === 0,
             addedAt: updatedAt,
             folderPath: [],
             downloadUrl: `https://www.cle.osaka-u.ac.jp/materials/exercise-${index + 1}.pdf`,
@@ -462,22 +485,55 @@ test("material download controls name the item and batch count", async ({ page }
   const batch = page.getByRole("button", { name: "20件の資料をすべてダウンロード", exact: true });
   const last = page.getByRole("button", { name: "演習資料19をダウンロード", exact: true });
   await expect(batch).toBeInViewport({ ratio: 1 });
+  const files = page.locator(".course-materials");
+  const toolbar = files.locator(".materials-toolbar");
+  await expect(toolbar).not.toContainText(/件|取得日時|容量不明/);
+  await expect(files.getByText("NEW", { exact: true })).toHaveCount(1);
+  const controls = toolbar.locator(":scope > *");
+  await expect(controls).toHaveCount(3);
+  expect(await controls.evaluateAll(items => new Set(items.map(item => item.getBoundingClientRect().top)).size)).toBe(1);
+  const top = (await toolbar.boundingBox())!.y;
+  await files.locator(".material-info").first().hover();
+  expect(await files.locator(".material-row button").first().evaluate(el => getComputedStyle(el).backgroundColor))
+    .toBe("rgba(0, 0, 0, 0)");
   await expect(last).not.toBeInViewport();
   await last.scrollIntoViewIfNeeded();
   await expect(last).toBeInViewport({ ratio: 1 });
   await expect(batch).toBeInViewport({ ratio: 1 });
-  const files = page.locator(".course-materials");
-  await files.getByRole("searchbox").fill("ＥＸＥＲＣＩＳＥ-1.");
+  await files.locator(".materials-list").evaluate(el => { el.scrollTop = el.scrollHeight; });
+  expect((await toolbar.boundingBox())!.y).toBe(top);
+  expect(await files.locator(".materials-list").evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  const first = files.locator(".material-info").first();
+  await expect(first.locator("strong")).toHaveText("講義資料");
+  await expect(first.locator("strong")).toHaveAttribute("title", "lecture.pdf");
+  await expect(first).not.toContainText("lecture.pdf");
+  await expect(first.locator("small")).toHaveText(/PDF · .+ · 1 KB/);
+  const duplicate = files.locator(".material-info").nth(1);
+  await expect(duplicate.locator("strong")).toContainText("exercise-1");
+  await expect(duplicate.locator("span")).toHaveCount(0);
+  await expect(duplicate.locator("small")).toContainText("PDF · ");
+  const search = files.getByRole("textbox", { name: "資料を検索" });
+  await expect(files.getByLabel("開始履歴なし")).toHaveCount(0);
+  await expect(files.locator(".materials-refresh .refresh-icon")).toBeVisible();
+  for (const item of [files.locator(".materials-toolbar"), files.locator(".material-row").first()]) {
+    expect(await item.evaluate(el => el.clientWidth === el.parentElement!.clientWidth)).toBe(true);
+  }
+  await search.fill("lecture.pdf");
   await expect(files.locator(".material-row")).toHaveCount(1);
-  await files.getByRole("searchbox").fill("");
+  await expect(first.locator("strong")).toHaveText("講義資料");
+  await search.fill("ＥＸＥＲＣＩＳＥ-1.");
+  await expect(files.locator(".material-row")).toHaveCount(1);
+  await files.getByRole("button", { name: "検索語を消去" }).click();
+  await expect(search).toBeFocused();
   await files.getByLabel("選択 lecture.pdf").check();
   await files.getByLabel("選択 exercise-1.pdf").check();
-  await expect(files.locator(".materials-actions")).toContainText("3 KB");
-  await files.getByRole("button", { name: /対象をダウンロード/ }).click();
-  await expect(files.getByText("開始済み")).toHaveCount(1);
+  await expect(files.locator(".materials-download-all")).toHaveAttribute("title", /3 KB/);
+  await files.getByRole("button", { name: "選択した2件をダウンロード" }).click();
+  await expect(files.locator(".materials-result")).toContainText("ダウンロード開始 1件");
+  await expect(files.getByText("開始済み")).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("koan-plus-material-starts-v1"))).toBeNull();
   expect(await page.evaluate(() => (window as any).selectedFiles)).toEqual(["資料授業/lecture.pdf", "資料授業/exercise-1.pdf"]);
-  await files.getByLabel("開始履歴なし").check();
-  await expect(files.locator(".material-row")).toHaveCount(19);
+  await expect(files.locator(".material-row")).toHaveCount(20);
   await expect(files.getByLabel("選択 exercise-1.pdf")).toBeVisible();
 });
 
@@ -516,7 +572,9 @@ test("notice filters prioritize importance and keep search controls concise", as
   await expect(page.getByRole("heading", { name: "条件に一致する掲示はありません" })).toBeVisible();
   await academic.click();
   await states.getByRole("button", { name: /^要確認/ }).click();
-  await expect(page.getByText("候補の理由：未読・件名に「試験」を含む", { exact: true })).toBeVisible();
+  const candidate = page.locator(".desktop-notice-row").filter({ hasText: "試験の日程変更について" });
+  await expect(candidate.locator(".notice-flag")).toHaveText("未読");
+  await expect(page.locator("#notice-results")).not.toContainText("候補の理由");
   await page.getByRole("textbox", { name: "掲示を検索" }).fill("一致しない語句");
   await expect(page.locator(".desktop-notice-row")).toHaveCount(0);
   await page.getByRole("button", { name: "検索語を消去" }).click();
@@ -579,11 +637,9 @@ test("course tabs keep timetable and changes visible, merge communications, and 
   expect(await side.boundingBox()).toEqual(initialBounds);
   const rows = await side.locator(".desktop-course-meta dd").evaluateAll(items =>
     items.map(item => ({ left: item.getBoundingClientRect().left, top: item.getBoundingClientRect().top })));
-  expect(rows).toHaveLength(3);
+  expect(rows).toHaveLength(2);
   expect(rows[1].left).toBe(rows[0].left);
-  expect(rows[2].left).toBe(rows[0].left);
   expect(rows[1].top).toBeGreaterThan(rows[0].top);
-  expect(rows[2].top).toBeGreaterThan(rows[1].top);
   const detail = page.locator(".desktop-course-detail");
   await expect(detail.getByRole("tab", { name: "課題 2" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByRole("link", { name: /取り組むレポート/ })).toBeVisible();
@@ -626,6 +682,32 @@ test("home shows tasks and both communication sources at the same time", async (
   await expect(body).toBeFocused();
   await home.getByRole("button", { name: "閉じる", exact: true }).click();
   await expect(home.getByRole("button", { name: /連絡一覧/ })).toBeFocused();
+});
+
+test("long CLE announcements scroll by keyboard with the close action in view", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 600 });
+  const value = courseOverviewFixture();
+  const title = "授業連絡 " + "ABC".repeat(40);
+  Object.assign(value.cle, { announcements: [{
+    id: "long", courseId: "cle-0", courseName: "基礎神経科学", title,
+    body: "<p>連絡の本文です。</p>".repeat(80), created: new Date().toISOString(),
+  }] });
+  await seed(page, value);
+  await page.goto("/");
+  const trigger = page.locator(".home-content").getByRole("button", { name: title });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: title });
+  const body = dialog.getByRole("region");
+  await expect(body).toBeFocused();
+  await page.keyboard.press("End");
+  await expect.poll(() => body.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
+  const close = dialog.getByRole("button", { name: "閉じる" });
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
 });
 
 test("desktop scrolling keeps both home panes and top navigation independent", async ({ page }) => {
@@ -757,7 +839,7 @@ test("home limits messages, announcements and notices to registered courses", as
   await expect(list.getByText("未読メッセージ 2件", { exact: true })).toHaveCount(1);
 });
 
-test("benefits filter distinguishes explicit rewards from research requiring confirmation", async ({ page }) => {
+test("benefits filter includes research candidates without extra classification labels", async ({ page }) => {
   const value = fixture();
   Object.assign(value.koan, { notices: [
     "学生向け無料講座の案内", "謝礼あり：実験参加者募集", "認知研究参加者募集", "旅費・謝金を受けるみなさまへ", "地域ボランティア募集", "無料をうたう詐欺への注意喚起",
@@ -767,12 +849,16 @@ test("benefits filter distinguishes explicit rewards from research requiring con
   await page.getByRole("button", { name: "掲示", exact: true }).click();
   await page.getByRole("button", { name: /^特典・謝礼/ }).click();
   await expect(page.locator(".desktop-notice-row")).toHaveCount(3);
-  await expect(page.locator(".notice-benefit-reason")).toHaveText(["無料・無償", "謝礼あり", "研究参加・謝礼未確認"]);
+  await expect(page.locator(".desktop-notice-row .row-subject")).toHaveText([
+    "学生向け無料講座の案内全学 / 担当係",
+    "謝礼あり：実験参加者募集全学 / 担当係",
+    "認知研究参加者募集全学 / 担当係",
+  ]);
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 
-test("settings keeps actions together and reveals supporting information on demand", async ({ page }) => {
+test("settings shows auth actions and keeps language available on both tabs", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 960 });
   await seed(page, fixture());
   await page.addInitScript(() => Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: { sendMessage: async (message: { type: string }) => {
@@ -790,26 +876,32 @@ test("settings keeps actions together and reveals supporting information on dema
   await main.getByRole("tab", { name: "ログインと認証" }).press("ArrowRight");
   await expect(main.getByRole("tab", { name: "データ管理" })).toBeFocused();
   await expect(main.getByRole("button", { name: "キャッシュを削除", exact: true })).toBeInViewport();
+  await expect(main.getByRole("combobox", { name: "表示言語" })).toBeVisible();
   await main.getByRole("tab", { name: "データ管理" }).press("Home");
   await expect(main.getByRole("tab", { name: "ログインと認証" })).toBeFocused();
   await expect(main.getByRole("button", { name: "キャッシュを削除", exact: true })).not.toBeVisible();
   await main.getByRole("button", { name: "ログイン情報を変更", exact: true }).click();
-  await expect(main.getByLabel("大阪大学個人ID", { exact: true })).toBeVisible();
-  await main.getByRole("button", { name: "キャンセル", exact: true }).click();
-  await expect(main.getByLabel("大阪大学個人ID", { exact: true })).toHaveCount(0);
-  const manage = main.getByRole("button", { name: "管理", exact: true });
-  await manage.click();
-  const management = main.locator(".mfa-management");
-  await expect(management.getByRole("button", { name: "再設定" })).toBeVisible();
-  await manage.click();
-  await expect(management.locator("button")).toHaveCount(0);
-  await expect(management).toHaveCSS("height", "0px");
-  const help = page.locator(".credential-details");
-  await expect(help.locator(".credential-safety-body")).not.toBeVisible();
-  await help.locator("summary").press("Enter");
-  await expect(help.getByText("使用範囲", { exact: true })).toBeVisible();
-  await help.locator("summary").press("Enter");
-  await expect(help.locator(".credential-safety-body")).not.toBeVisible();
+  await expect(page.getByLabel("大阪大学個人ID", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "キャンセル", exact: true }).click();
+  await expect(page.getByLabel("大阪大学個人ID", { exact: true })).toHaveCount(0);
+  await expect(main.locator(".auth-card")).toHaveCount(1);
+  await main.screenshot({ animations: "disabled", path: testInfo.outputPath("settings.png") });
+  await page.getByRole("button", { name: "ダークモードに切り替え" }).click();
+  await main.screenshot({ animations: "disabled", path: testInfo.outputPath("settings-dark.png") });
+  await expect(main.getByText(/共用PC/)).toBeVisible();
+  const reset = main.getByRole("button", { name: "再設定" });
+  const manual = page.getByRole("button", { name: "手動入力", exact: true });
+  const key = page.getByLabel("手動入力用キー", { exact: true });
+  await reset.click();
+  await manual.click();
+  await page.getByRole("dialog").screenshot({ animations: "disabled", path: testInfo.outputPath("manual.png") });
+  await key.fill("fixture");
+  await page.keyboard.press("Escape");
+  await expect(reset).toBeFocused();
+  await reset.click();
+  await manual.click();
+  await expect(key).toHaveValue("");
+  await page.keyboard.press("Escape");
   await expectNoHorizontalOverflow(page);
 });
 
@@ -931,7 +1023,38 @@ test("a filtered zero explains filters rather than claiming no notices exist", a
   await expect(page.getByRole("button", { name: /合成の掲示/ })).toBeVisible();
 });
 
-test("MFA registration shows only the current step", async ({ page }) => {
+test("settings deletion dialogs distinguish credentials from MFA and restore focus", async ({ page }, testInfo) => {
+  await seed(page, fixture());
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: {
+      sendMessage: async ({ type }: { type: string }) => {
+        if (type === "auth-settings") return { ok: true, configured: true, enabled: false, mfaEnabled: true, idHint: "fixture" };
+        if (type === "auth-get-secrets") return { ok: true, configured: true, totpSecret: "JBSWY3DPEHPK3PXP" };
+        return { ok: true };
+      },
+    } } });
+  });
+  await page.goto("/");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("設定").click();
+  for (const [trigger, title, file] of [
+    ["認証情報を削除", "認証情報を削除しますか", "credentials"],
+    ["登録情報を削除", "二段階認証情報を削除しますか", "mfa"],
+  ]) {
+    const edit = button(file === "credentials" ? "ログイン情報を変更" : "再設定");
+    await edit.click();
+    await button(trigger).click();
+    const dialog = page.getByRole("dialog", { name: title, exact: true });
+    await expect(dialog.getByRole("button", { name: "キャンセル" })).toBeFocused();
+    await dialog.screenshot({ animations: "disabled", path: testInfo.outputPath(file + ".png") });
+    await page.keyboard.press("Escape");
+    await expect(button(trigger)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(edit).toBeFocused();
+  }
+});
+
+test("MFA registration shows only the current step", async ({ page }, testInfo) => {
   await seed(page, fixture());
   await page.addInitScript(() => {
     Object.defineProperty(window, "chrome", { configurable: true, value: {
@@ -946,15 +1069,17 @@ test("MFA registration shows only the current step", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "設定", exact: true }).click();
   await page.getByRole("button", { name: "新しく登録する", exact: true }).click();
+  await page.getByRole("button", { name: "二段階認証を自動登録する", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const heading = dialog.getByRole("heading", { level: 3 });
   await expect(heading).toHaveText(["二段階認証を自動登録します"]);
+  await page.getByRole("dialog").screenshot({ animations: "disabled", path: testInfo.outputPath("consent.png") });
   for (const box of await dialog.getByRole("checkbox").all()) await box.check();
   await dialog.getByRole("button", { name: "登録を開始", exact: true }).click();
   await expect(heading).toHaveText(["二段階認証を登録中…"]);
 });
 
-test("MFA QR dialog keeps copy feedback inside and masks secrets again after closing", async ({ page }, testInfo) => {
+async function openMfaSettings(page: Page) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await seed(page, fixture());
   await page.addInitScript(() => {
@@ -968,6 +1093,40 @@ test("MFA QR dialog keeps copy feedback inside and masks secrets again after clo
   });
   await page.goto("/");
   await page.getByRole("button", { name: "設定", exact: true }).click();
+}
+
+test("MFA QR is ready without fetching scripts after opening settings", async ({ page }) => {
+  await openMfaSettings(page);
+  await page.route("**/*.js*", route => route.abort());
+  await page.getByRole("button", { name: "登録情報・QRコードを表示", exact: true }).click();
+  await expect(page.locator(".qr-box canvas")).toHaveJSProperty("width", 200);
+});
+
+test("MFA QR drawing failure offers manual setup and retries on a fresh canvas", async ({ page }) => {
+  await openMfaSettings(page);
+  const errors: string[] = [];
+  page.on("console", message => { if (message.type() === "error") errors.push(message.type()); });
+  await page.evaluate(() => {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, ...args: Parameters<typeof original>) {
+      if (this.closest(".qr-box")) return null;
+      return original.apply(this, args);
+    } as typeof original;
+    Object.assign(window, { restoreCanvas: () => { HTMLCanvasElement.prototype.getContext = original; } });
+  });
+  await page.getByRole("button", { name: "登録情報・QRコードを表示", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "登録情報・QRコード", exact: true });
+  await expect(dialog.getByRole("alert")).toContainText("QRコードを表示できませんでした");
+  await expect(dialog.getByRole("button", { name: "手動入力用キーを表示" })).toBeEnabled();
+  await page.evaluate(() => (window as Window & { restoreCanvas(): void }).restoreCanvas());
+  await dialog.getByRole("button", { name: "再試行" }).click();
+  await expect(dialog.locator(".qr-box canvas")).toHaveJSProperty("width", 200);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("MFA QR dialog keeps copy feedback inside and masks secrets again after closing", async ({ page }, testInfo) => {
+  await openMfaSettings(page);
   await page.screenshot({ animations: "disabled", path: testInfo.outputPath("settings-collapsed.png") });
   const open = page.getByRole("button", { name: "登録情報・QRコードを表示", exact: true });
   await open.click();

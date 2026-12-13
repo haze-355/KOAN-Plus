@@ -370,3 +370,27 @@ describe("bulletin page checkpoints", () => {
     expect(result.notices.some(value => value.title.endsWith("old"))).toBe(true);
   });
 });
+
+it("preserves a concurrent light update when the first board request fails", async () => {
+  const h = fixture([]);
+  h.failRoot = true;
+  const checkpoint = vi.fn();
+  const failed = expect(refreshSnapshot(h.previous, undefined, checkpoint)).rejects.toMatchObject({ kind: "network" });
+  h.values.set(KOAN_CACHE_KEY, JSON.stringify({ ...h.previous, notices: [item("new")], lightUpdatedAt: "fixture" }));
+  await vi.runAllTimersAsync();
+  await failed;
+  expect(loadCache<KoanData>()).toMatchObject({ lightUpdatedAt: "fixture", notices: [item("new")], snapshotState: "failed" });
+  expect(checkpoint.mock.calls[0][0]).not.toHaveProperty("lightUpdatedAt");
+  expect(checkpoint.mock.calls[0][0]).not.toHaveProperty("notices");
+});
+
+it("stops bridging immediately if an opaque continuation shrinks during verification", async () => {
+  const h = fixture(pages(14));
+  h.opaque = true;
+  await run(h);
+  h.rows = [["synthetic-1"], ["replacement"]];
+  const result = await resume(h);
+  expect(h.requests.map(request => request.page)).toEqual([0, 1, 2]);
+  expect(result.snapshotComplete).toBe(true);
+  expect(result.notices.map(notice => notice.title)).toContain("合成掲示 replacement");
+});

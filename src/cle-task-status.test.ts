@@ -157,6 +157,13 @@ function stubStatusRefresh(previousTask: CleTask, grade: unknown, attempts: unkn
 }
 
 describe("task status cache rechecks", () => {
+  it("excludes unreleased tasks from both reads and remaining work", async () => {
+    const { previous, sendMessage } = stubStatusRefresh(task({ release: { checkedAt: NOW, start: Date.parse(DUE) } }), {}, {});
+    const result = await refreshCle(previous);
+    expect(result.taskStatusPendingCount).toBe(0);
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
   it.each(["grade", "attempts"] as const)("preserves a valid cached state after a failed %s request", async (failed) => {
     const previousTask = task({
       status: "採点済み", score: 18, statusSource: "published-grade",
@@ -166,7 +173,8 @@ describe("task status cache rechecks", () => {
     const result = await refreshCle(previous, undefined, undefined, false, { bypassBackoff: true });
     expect(result.tasks).toMatchObject([{ ...previousTask, statusFailureCount: 1 }]);
     expect(result.taskStatusPendingCount).toBe(1);
-    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage).toHaveBeenCalledTimes(failed === "grade" ? 1 : 2);
+    expect(sendMessage.mock.calls[0][0].request.url).toContain("/users/me");
   });
 
   it("trusts a fully paged attempt history longer than the legacy ten-row limit", async () => {

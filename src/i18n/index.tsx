@@ -87,7 +87,10 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
 
   // Keep the current UI mounted while switching languages, including unsaved form fields.
   useEffect(() => {
-    if (!ready) return;
+    if (!ready) {
+      if (saved && saved !== "ja") void catalogs[saved]().catch(() => {});
+      return;
+    }
     if (requested === "ja") {
       setLoaded(japanese);
       return;
@@ -102,7 +105,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
       },
     );
     return () => { active = false; };
-  }, [ready, requested]);
+  }, [ready, requested, saved]);
 
   useLayoutEffect(() => { document.documentElement.lang = language; }, [language]);
 

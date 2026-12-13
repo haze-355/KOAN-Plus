@@ -22,7 +22,7 @@ KOAN Plus may process and store:
 - CLE course mappings, assignment titles, due dates, submission or grading
   status, unread message counts, course announcement titles, bodies and dates,
   course material file names and download
-  URLs, local download start history (up to 2,000 file version fingerprints), and update timestamps;
+  URLs, any remaining download start history from earlier versions, and update timestamps;
 - display preferences and refresh coordination timestamps;
 - when auto-login or multi-factor authentication (MFA) assistance is configured,
   the university ID, password, secret used to generate time-based codes (TOTP
@@ -32,11 +32,17 @@ Course announcements are separate from CLE messages. Their bodies are retrieved
 and cached for display; CLE message bodies and KOAN bulletin bodies are not
 prefetched.
 
+If you use the camera to scan a QR code for MFA transfer, KOAN Plus processes
+the video temporarily on your device only. It does not record, save, or transmit the video.
+
 Dashboard data and preferences are stored in the extension origin's
 `localStorage`. Credentials and MFA data are encrypted with AES-GCM-256 and
 stored in IndexedDB together with a non-extractable encryption key.
 Short-lived tab and refresh coordination state is stored in
 the browser's extension session storage (`chrome.storage.session`).
+KOAN Plus uses `chrome.storage.local` to save the display language and share it
+with the extension script on KOAN bulletin pages. It also stores the state used
+to honor server wait times and limit authentication retries there.
 
 The local encryption prevents casual plaintext inspection. Because the key and
 ciphertext are available to the same extension runtime, it does not protect
@@ -68,7 +74,7 @@ expired academic data, including grades and bulletin metadata. Cached results
 are reused across tabs. Hidden or offline dashboards start no automatic sync.
 Manual refresh remains available; disabling auto-login stops periodic sync.
 
-The sidebar's **Contact** link opens a Google Form at `docs.google.com`.
+The **Contact** link in **Settings** opens a Google Form at `docs.google.com`.
 Opening the link always sends the KOAN Plus version to Google as a prefilled
 URL parameter. In Firefox, the browser User-Agent is included only when the
 optional `technicalAndInteraction` data permission is granted; otherwise the
@@ -102,7 +108,9 @@ KOAN Plus requests:
 
 - `scripting` to run restricted fetches and page actions in KOAN/CLE tabs;
 - `tabs` to find, open, update, and close authentication and CLE tabs;
-- `storage` for session-scoped refresh and tab coordination;
+- `storage` for tab and refresh coordination in `chrome.storage.session` and for
+  saving and sharing the display language with the script on KOAN bulletin pages
+  and tracking server wait times and authentication retries in `chrome.storage.local`;
 - `downloads` to save CLE course materials to the user's download folder;
 - `downloads.ui` (Chrome only) to temporarily hide Chrome's download bubble while a batch
   of materials is being saved, so it does not flash once per file;
@@ -129,7 +137,7 @@ KOAN Plus は、次のデータを処理・保存する場合があります。
 - KOANの時間割、履修科目、休講・教室変更、アンケート名・回答状態・実施期間、
   掲示の件名・掲載日などの情報、成績、単位、GPA、更新日時
 - CLEの科目対応、課題名、期限、提出・採点状態、未読メッセージ数、授業の連絡事項の件名・本文・日時、
-  配布資料のファイル名・取得用URL、端末内のダウンロード開始履歴（資料の版を識別する値を最大2,000件）、更新日時
+  配布資料のファイル名・取得用URL、旧版で保存されたダウンロード開始履歴がある場合はその履歴、更新日時
 - 表示設定、更新制御用のタイムスタンプ
 - 自動ログインや多要素認証（MFA）の補助を設定した場合の大阪大学個人ID、パスワード、
   認証コードの生成に使う秘密鍵（TOTPシークレット）、一時解除コード、MFAの利用への同意状態
@@ -137,10 +145,15 @@ KOAN Plus は、次のデータを処理・保存する場合があります。
 CLEの授業の連絡事項はメッセージとは別の情報で、表示のために本文も取得・保存します。
 CLEメッセージ本文とKOAN掲示本文の事前取得は行いません。
 
+MFAの引き継ぎでカメラを使ってQRコードを読み取る場合、映像は端末内でのみ一時的に処理します。
+映像の録画・保存・外部送信は行いません。
+
 ダッシュボードのデータと表示設定は、拡張機能専用の `localStorage` に保存されます。
 認証情報とMFA情報は AES-GCM（256ビット）で暗号化し、書き出し不可の暗号鍵とともに
 IndexedDB に保存します。タブと更新の制御に使う一時情報は、ブラウザ拡張機能の
 セッションストレージ（`chrome.storage.session`）に保存されます。
+`chrome.storage.local` には、KOAN掲示ページで動作する拡張機能のスクリプトと共有する表示言語設定と、
+サーバーから指定された待機時間を守り、認証情報の再送を制御するための状態を保存します。
 
 この暗号化は、保存データをそのまま開いて認証情報を読まれることを防ぐためのものです。
 暗号鍵と暗号化したデータは同じ拡張機能から利用できるため、端末やブラウザプロファイル、
@@ -169,7 +182,7 @@ MFAの補助では、保存したTOTPシークレットから端末内で認証�
 再利用します。非表示・オフライン中は新しい自動同期を開始しません。手動更新も
 利用でき、自動ログインを停止すると定期的な自動同期も停止します。
 
-サイドバーの「お問い合わせ」は `docs.google.com` の Google Forms を開きます。
+設定画面の「お問い合わせ」は `docs.google.com` の Google Forms を開きます。
 リンクを開くと、KOAN Plusのバージョンが常にフォームの事前入力用URLパラメータとして
 Googleに送信されます。ブラウザやOSの情報を含むUser-Agentは、Firefoxでは任意のデータ権限
 `technicalAndInteraction` が許可されている場合だけ付加します。許可されていない場合や、許可を確認できない場合は、
@@ -200,7 +213,8 @@ KOAN Plus は次の権限を要求します。
 
 - `scripting`: KOAN/CLEタブ内で、制限された取得処理とページ操作を行うため
 - `tabs`: 認証タブやCLEタブを検索、作成、更新、終了するため
-- `storage`: セッション単位の更新・タブ制御を保存するため
+- `storage`: タブと更新の一時的な制御情報を `chrome.storage.session` に保存し、KOAN掲示ページと共有する
+  表示言語設定と、サーバー待機・認証再送の制御に必要な状態を `chrome.storage.local` に保存するため
 - `downloads`: CLEの配布資料をユーザーのダウンロードフォルダへ保存するため
 - `downloads.ui`（Chromeのみ）: 一括保存中に Chrome のダウンロード表示を一時的に非表示にし、
   ファイルごとの点滅を防ぐため
@@ -227,7 +241,10 @@ KOAN Plus 可能会处理和存储以下数据：
 
 CLE 的课程通知和消息是两类不同的信息。为显示课程通知，扩展程序会获取并缓存其正文，但不会预先获取 CLE 消息正文或 KOAN 公告正文。
 
+迁移 MFA 设置时，如果您使用摄像头扫描二维码，KOAN Plus 只会在本机临时处理视频画面，不会录制、保存或对外传输这些画面。
+
 仪表板数据和显示设置存储在扩展程序专用的 `localStorage` 中。登录凭据和 MFA 数据使用 AES-GCM（256 位）加密，并与不可导出的加密密钥一同存储在 IndexedDB 中。用于协调标签页和更新的临时信息存储在浏览器的扩展程序会话存储空间（`chrome.storage.session`）中。
+扩展程序使用 `chrome.storage.local` 保存显示语言设置，供 KOAN 公告页面上的扩展程序脚本读取，同时保存用于遵守服务器指定的等待时间和控制身份验证信息重发的状态。
 
 本地加密旨在防止他人直接打开存储的数据就能以明文查看登录凭据。由于同一扩展程序运行环境可以访问密钥和密文，因此一旦设备、浏览器用户配置文件或扩展程序运行环境遭到入侵，这种加密就无法提供保护。
 
@@ -246,7 +263,7 @@ CLE 的课程通知和消息是两类不同的信息。为显示课程通知，�
 
 启用自动登录后，仪表板在可见且联网时会自动更新已过期的教务信息，包括成绩和公告列表中的元数据。各标签页会复用缓存的结果。仪表板处于隐藏或离线状态时，不会启动新的自动同步。用户仍可手动更新。停用自动登录后，定期自动同步也会停止。
 
-侧边栏的“联系我们”链接会打开位于 `docs.google.com` 的 Google Forms 表单。每次打开链接时，KOAN Plus 的版本号都会作为用于预填表单的 URL 参数发送给 Google。User-Agent 包含浏览器和操作系统信息。在 Firefox 中，只有在已授予可选数据权限 `technicalAndInteraction` 时才会附加 User-Agent。如果未授予或无法确认该权限，则不会附加 User-Agent 参数。Chrome 仍会附加 User-Agent。用户在表单中填写并提交的信息由 Google 根据其适用的条款和隐私政策处理。是否使用联系表单由用户自行决定，表单绝不会自动打开。
+设置页面的“联系我们”链接会打开位于 `docs.google.com` 的 Google Forms 表单。每次打开链接时，KOAN Plus 的版本号都会作为用于预填表单的 URL 参数发送给 Google。User-Agent 包含浏览器和操作系统信息。在 Firefox 中，只有在已授予可选数据权限 `technicalAndInteraction` 时才会附加 User-Agent。如果未授予或无法确认该权限，则不会附加 User-Agent 参数。Chrome 仍会附加 User-Agent。用户在表单中填写并提交的信息由 Google 根据其适用的条款和隐私政策处理。是否使用联系表单由用户自行决定，表单绝不会自动打开。
 
 ### 维护者不会自动收集的数据
 
@@ -264,7 +281,7 @@ KOAN Plus 申请以下权限：
 
 - `scripting`：在 KOAN/CLE 标签页中执行受限的数据获取和页面操作；
 - `tabs`：查找、打开、更新和关闭身份验证及 CLE 标签页；
-- `storage`：存储用于在会话期间协调更新和标签页的状态信息；
+- `storage`：使用 `chrome.storage.session` 临时存储协调更新和标签页所需的信息，使用 `chrome.storage.local` 保存与 KOAN 公告页面共享的显示语言设置，以及管理服务器等待时间和身份验证信息重发所需的状态；
 - `downloads`：将 CLE 课程资料保存到用户的下载文件夹；
 - `downloads.ui`（仅限 Chrome）：在批量保存资料时暂时隐藏 Chrome 的下载气泡，避免每保存一个文件就闪现一次；
 - Firefox 的可选数据收集权限：用于身份验证信息的 `authenticationInfo`，以及用于在联系表单中附加浏览器 User-Agent 的 `technicalAndInteraction`；
@@ -289,7 +306,10 @@ KOAN Plus 可能會處理及儲存下列資料：
 
 CLE 的課程通知與訊息分屬不同類型的資料。為了顯示課程通知，擴充功能會取得並快取通知內文，但不會預先擷取 CLE 訊息或 KOAN 公告的內文。
 
+移轉 MFA 設定時，若您使用攝影機掃描 QR 碼，KOAN Plus 只會在裝置上暫時處理影像，不會錄影、儲存影像或將影像傳送至外部。
+
 儀表板資料與顯示設定會儲存在擴充功能專屬的 `localStorage`。登入憑證及 MFA 資料會以 AES-GCM（256 位元）加密，並與無法匯出的加密金鑰一併儲存在 IndexedDB。用於協調分頁及更新作業的暫存資訊會儲存在瀏覽器擴充功能的工作階段儲存空間（`chrome.storage.session`）。
+擴充功能使用 `chrome.storage.local` 儲存顯示語言設定，供 KOAN 公告頁面上的擴充功能指令碼讀取，並儲存用來遵守伺服器指定的等候時間及控制驗證資訊重送的狀態。
 
 在裝置上加密的目的，是避免他人直接開啟儲存的資料就能以明文讀取登入憑證。由於同一個擴充功能執行環境可以存取金鑰及密文，一旦裝置、瀏覽器使用者設定檔或擴充功能執行環境遭入侵，這項加密措施便無法提供保護。
 
@@ -308,7 +328,7 @@ CLE 的課程通知與訊息分屬不同類型的資料。為了顯示課程通�
 
 啟用自動登入後，當儀表板顯示於畫面上且裝置已連上網路時，系統會自動更新已過期的學務資料，包括成績及公告列表的中繼資料。不同分頁會重複使用快取的結果。儀表板隱藏或裝置離線時，不會啟動新的自動同步作業。使用者仍可手動更新。停用自動登入後，定期自動同步也會停止。
 
-側邊欄的「聯絡我們」連結會開啟 `docs.google.com` 上的 Google Forms 表單。每次開啟連結時，KOAN Plus 的版本號都會以預先填入表單的 URL 參數傳送給 Google。User-Agent 包含瀏覽器及作業系統資訊。在 Firefox 中，只有在已授予選用資料權限 `technicalAndInteraction` 時，才會附加 User-Agent。若未授權或無法確認授權狀態，就不會附加 User-Agent 參數。Chrome 則會照常附加 User-Agent。使用者在表單中填寫並送出的資訊，由 Google 依其適用的條款及隱私權政策處理。使用者可自行決定是否使用聯絡表單，表單絕不會自動開啟。
+設定頁面的「聯絡我們」連結會開啟 `docs.google.com` 上的 Google Forms 表單。每次開啟連結時，KOAN Plus 的版本號都會以預先填入表單的 URL 參數傳送給 Google。User-Agent 包含瀏覽器及作業系統資訊。在 Firefox 中，只有在已授予選用資料權限 `technicalAndInteraction` 時，才會附加 User-Agent。若未授權或無法確認授權狀態，就不會附加 User-Agent 參數。Chrome 則會照常附加 User-Agent。使用者在表單中填寫並送出的資訊，由 Google 依其適用的條款及隱私權政策處理。使用者可自行決定是否使用聯絡表單，表單絕不會自動開啟。
 
 ### 維護者不會自動蒐集的資料
 
@@ -326,7 +346,7 @@ KOAN Plus 會要求下列權限：
 
 - `scripting`：在 KOAN/CLE 分頁中執行受限的資料擷取及頁面操作；
 - `tabs`：尋找、開啟、更新及關閉驗證分頁和 CLE 分頁；
-- `storage`：儲存用於協調工作階段內更新作業及分頁的狀態資訊；
+- `storage`：使用 `chrome.storage.session` 暫存協調更新作業及分頁所需的資訊，使用 `chrome.storage.local` 儲存與 KOAN 公告頁面共用的顯示語言設定，以及管理伺服器等候時間及驗證資訊重送所需的狀態；
 - `downloads`：將 CLE 教材儲存至使用者的下載資料夾；
 - `downloads.ui`（僅限 Chrome）：批次儲存教材時暫時隱藏 Chrome 的下載提示泡泡，避免每儲存一個檔案就閃現一次；
 - Firefox 的選用資料蒐集權限：用於驗證資訊的 `authenticationInfo`，以及用於在聯絡表單中附加瀏覽器 User-Agent 的 `technicalAndInteraction`；
@@ -351,7 +371,10 @@ KOAN Plus는 다음 데이터를 처리하고 저장할 수 있습니다.
 
 CLE 수업 공지와 메시지는 서로 다른 정보입니다. 수업 공지는 화면에 표시하기 위해 본문도 불러와 캐시에 저장합니다. CLE 메시지 본문과 KOAN 공지 본문은 미리 불러오지 않습니다.
 
+MFA 설정을 이전할 때 카메라로 QR 코드를 스캔하는 경우, KOAN Plus는 기기 내에서만 영상을 일시적으로 처리합니다. 영상을 녹화하거나 저장하거나 외부로 전송하지 않습니다.
+
 대시보드 데이터와 표시 설정은 확장 프로그램 전용 `localStorage`에 저장합니다. 로그인 인증 정보와 MFA 데이터는 AES-GCM(256비트)으로 암호화한 후 내보낼 수 없는 암호화 키와 함께 IndexedDB에 저장합니다. 탭과 업데이트를 조정하는 데 사용하는 임시 정보는 브라우저 확장 프로그램의 세션 저장소(`chrome.storage.session`)에 저장합니다.
+`chrome.storage.local`에는 KOAN 공지 페이지에서 실행되는 확장 프로그램 스크립트와 공유할 표시 언어 설정을 저장합니다. 서버가 지정한 대기 시간을 지키고 인증 정보 재전송을 제어하는 데 필요한 상태도 여기에 저장합니다.
 
 기기에서 데이터를 암호화하는 목적은 저장된 데이터를 열어 인증 정보를 평문으로 바로 읽을 수 없도록 하는 것입니다. 같은 확장 프로그램 실행 환경에서 암호화 키와 암호문에 모두 접근할 수 있으므로 기기, 브라우저 프로필 또는 확장 프로그램 실행 환경이 침해된 경우에는 이러한 암호화로 데이터를 보호할 수 없습니다.
 
@@ -370,7 +393,7 @@ CLE 수업 공지와 메시지는 서로 다른 정보입니다. 수업 공지�
 
 자동 로그인이 켜져 있으면 대시보드가 화면에 표시되고 기기가 온라인 상태인 동안 성적과 공지 목록의 메타데이터를 비롯한 오래된 학사 정보를 자동으로 업데이트합니다. 캐시에 저장된 결과는 여러 탭에서 재사용합니다. 대시보드가 보이지 않거나 기기가 오프라인 상태이면 새 자동 동기화를 시작하지 않습니다. 수동 업데이트도 가능합니다. 자동 로그인을 끄면 주기적인 자동 동기화도 중지됩니다.
 
-사이드바의 ‘문의’ 링크를 열면 `docs.google.com`의 Google Forms 양식이 열립니다. 링크를 열 때마다 양식을 미리 채우기 위한 URL 매개변수로 KOAN Plus 버전이 Google에 전송됩니다. User-Agent에는 브라우저와 운영체제에 관한 정보가 포함됩니다. Firefox에서는 선택적 데이터 권한인 `technicalAndInteraction`이 허용된 경우에만 User-Agent를 추가합니다. 권한이 없거나 허용 여부를 확인할 수 없으면 User-Agent 매개변수를 추가하지 않습니다. Chrome에서는 기존과 같이 User-Agent를 추가합니다. 사용자가 양식에 입력하여 제출한 정보는 Google이 해당 약관 및 개인정보 처리방침에 따라 처리합니다. 문의 양식 사용은 선택 사항이며 양식이 자동으로 열리는 일은 없습니다.
+설정 화면의 ‘문의’ 링크를 열면 `docs.google.com`의 Google Forms 양식이 열립니다. 링크를 열 때마다 양식을 미리 채우기 위한 URL 매개변수로 KOAN Plus 버전이 Google에 전송됩니다. User-Agent에는 브라우저와 운영체제에 관한 정보가 포함됩니다. Firefox에서는 선택적 데이터 권한인 `technicalAndInteraction`이 허용된 경우에만 User-Agent를 추가합니다. 권한이 없거나 허용 여부를 확인할 수 없으면 User-Agent 매개변수를 추가하지 않습니다. Chrome에서는 기존과 같이 User-Agent를 추가합니다. 사용자가 양식에 입력하여 제출한 정보는 Google이 해당 약관 및 개인정보 처리방침에 따라 처리합니다. 문의 양식 사용은 선택 사항이며 양식이 자동으로 열리는 일은 없습니다.
 
 ### 유지관리자가 자동으로 수집하지 않는 데이터
 
@@ -388,7 +411,7 @@ KOAN Plus는 다음 권한을 요청합니다.
 
 - `scripting` — KOAN/CLE 탭에서 제한된 데이터 가져오기 및 페이지 조작 수행
 - `tabs` — 인증 및 CLE 탭 검색, 열기, 업데이트, 닫기
-- `storage` — 세션 단위로 업데이트와 탭을 조정하는 데 필요한 상태 정보 저장
+- `storage` — `chrome.storage.session`에 탭과 업데이트 조정 정보를 임시로 저장하고, `chrome.storage.local`에 KOAN 공지 페이지와 공유하는 표시 언어 설정 및 서버 대기 시간과 인증 정보 재전송을 관리하는 데 필요한 상태 저장
 - `downloads` — CLE 수업 자료를 사용자의 다운로드 폴더에 저장
 - `downloads.ui`(Chrome 전용) — 자료를 일괄 저장할 때 파일마다 Chrome 다운로드 말풍선이 깜박이지 않도록 일시적으로 숨김
 - Firefox의 선택적 데이터 수집 권한 — 인증 정보에 사용하는 `authenticationInfo`와 문의 양식에 브라우저 User-Agent를 추가하는 데 사용하는 `technicalAndInteraction`

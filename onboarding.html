@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja" data-theme="light">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="/src/transition.css">
+    <title>初回設定プレビュー | KOAN Plus</title>
+    <style>
+      #preview {
+        position: fixed;
+        bottom: 16px;
+        left: 16px;
+        display: grid;
+        gap: 8px;
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--bg-elevated);
+        color: var(--text-strong);
+        box-shadow: var(--shadow-popover);
+        font: 13px/1.5 system-ui, sans-serif;
+      }
+      #preview button, #preview select {
+        color: inherit;
+        background: var(--bg-muted);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px;
+        cursor: pointer;
+      }
+      #preview button:hover { background: var(--bg-brand); }
+      #preview a { color: var(--onboarding-accent, var(--brand-strong)); }
+      @media (max-width: 1040px) {
+        body { display: flex; flex-direction: column; height: 100dvh; }
+        #root { flex: 1; min-height: 0; overflow: auto; }
+        #root .onboarding-shell, #root .transfer-shell { height: 100%; min-height: 0; }
+        #preview { position: static; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <aside id="preview" aria-label="プレビュー操作">
+      <strong>プレビュー・保存なし</strong>
+      <span>架空のIDとパスワードを入力</span>
+      <label>ログイン <select id="result">
+        <option value="complete">成功</option>
+        <option value="sso">ログイン済み</option>
+        <option value="rejected">失敗</option>
+        <option value="manual">手動確認</option>
+      </select></label>
+      <button id="restart">最初から再生</button>
+      <a href="?mfa" id="mfa">二段階認証から</a>
+      <a href="?saved" id="mode">保存済みの状態を見る</a>
+    </aside>
+    <script type="module" src="/scripts/onboarding-preview.jsx"></script>
+  </body>
+</html>

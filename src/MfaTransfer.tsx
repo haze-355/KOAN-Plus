@@ -1,12 +1,14 @@
 import { useLocale } from "./i18n";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { checkTransferAccount, importTransfer, requestAuthenticationInfoPermission, type AuthSettings } from "./auth";
-import { PokehanInfo } from "./PokehanInfo";
+import { useMfaWizard, type RegistrationSecrets, type WizardStatus } from "./useMfaWizard";
+import { getSavedMfaSecrets, checkTransferAccount, importTransfer, requestAuthenticationInfoPermission, type AuthSettings } from "./auth";
 import { parsePokehanQr } from "./pokehan";
-import device from "./settings-assets/device.svg";
+import "./settings.css";
 
 type Props = {
   onboarding?: boolean;
+  alreadySignedIn?: boolean;
+  onRegistered?: () => void;
   onCancel: () => void;
   onSaved: (settings: AuthSettings) => void;
 };
@@ -115,7 +117,7 @@ function Camera({ onRead, onError }: { onRead: (text: string) => void; onError: 
   return <div className="transfer-preview"><video ref={ref} muted playsInline aria-label={t("QRコード読み取り用カメラ")} /></div>;
 }
 
-export function MfaTransfer({ onboarding, onCancel, onSaved }: Props) {
+export function MfaTransfer({ onboarding, alreadySignedIn, onRegistered, onCancel, onSaved }: Props) {
   const { t, diagnostic } = useLocale();
   const [step, setStep] = useState<"intro" | "scan" | "checking" | "confirm" | "error">(onboarding ? "intro" : "scan");
   const [error, setError] = useState("");
@@ -154,39 +156,96 @@ export function MfaTransfer({ onboarding, onCancel, onSaved }: Props) {
       fail(e instanceof Error ? diagnostic(e.message, "保存できませんでした。") : t("保存できませんでした。"));
     } finally { setSaving(false); }
   }
+  const [savedSecrets, setSavedSecrets] = useState<RegistrationSecrets | null>(null);
+  const [registrationStatus, setRegistrationStatus] = useState<WizardStatus>("");
+  const wizard = useMfaWizard({
+    savedSecrets, setSaving, setStatus: setRegistrationStatus, onRegistered,
+    reloadSettings: async () => {
+      const result = await getSavedMfaSecrets();
+      if (!result.configured || !result.totpSecret) return null;
+      const secrets = { totpSecret: result.totpSecret, temporaryCancelCode: result.temporaryCancelCode ?? "" };
+      setSavedSecrets(secrets);
+      return secrets;
+    },
+  });
+
+  const intro = step === "intro";
+  const confirm = step === "confirm";
   function back() {
     pending.current = null;
-    if (onboarding && step !== "intro") setStep("intro");
+    if (onboarding) setStep("intro");
     else onCancel();
   }
-  const intro = step === "intro", confirm = step === "confirm";
-  return <section className="transfer-panel">
-    <header><strong>KOAN <span>Plus</span></strong>{onboarding && t("初回設定　2 / 2")}</header>
-    <h2 tabIndex={-1} ref={title}>{intro ? t("二段階認証を設定") : confirm ? t("このPCに登録しますか？") : t("QRコードを読み取る")}</h2>
+  const heading = intro ? t("二段階認証を設定")
+    : confirm ? t("個人IDが一致しました") : t("QRコードを読み取る");
+  return <>
+  <section className={onboarding ? "transfer-panel onboarding-panel" : "transfer-panel"}>
+    {!onboarding && <header><strong>KOAN <span>Plus</span></strong></header>}
+    <h2 tabIndex={-1} ref={title} className={confirm ? "transfer-match" : undefined}>
+      {confirm && <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+        <circle cx="15" cy="15" r="15" fill="currentColor" fillOpacity=".14" />
+        <path d="m8.5 15.5 4.3 4.3 8.7-9.3" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>}
+      {heading}
+    </h2>
     {intro ? <>
-      <p>{t("ぽけはんと同じ認証コードを、このPCでも生成できます。")}</p>
-      <PokehanInfo />
-      <div className="transfer-start">
-        <img src={device} alt="" />
-        <button className="primary-action" onClick={() => setStep("scan")}>{t("ぽけはんのQRコードを読み取る")}</button>
-        <small>{t("次の画面でPCのカメラを使います。")}</small>
+      <p>{t("設定すると、ログイン時にKOAN Plusが6桁の認証コードを自動入力します。")}</p>
+      {alreadySignedIn && <p className="setup-sso" role="status">{t("ログイン済みのため、入力内容は次回ログイン時に確認されます。")}</p>}
+      <div className="mfa-choices">
+        <button type="button" disabled={saving} aria-haspopup="dialog" aria-labelledby="mfa-register-label" aria-describedby="mfa-register-hint" onClick={() => {
+          setRegistrationStatus("");
+          wizard.openRegistration();
+        }}>
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path fill="var(--bg-brand)" d="M16 2.5c3.2 2.3 7.2 3.9 11 4.6v8.1c0 6.5-4.7 11.4-11 14.3C9.7 26.6 5 21.7 5 15.2V7.1c3.8-.7 7.8-2.3 11-4.6Z" />
+            <path d="m11 15.5 3.5 3.5 6.5-7" />
+          </svg>
+          <span id="mfa-register-label">{t("KOAN Plusで新しく登録")}</span>
+          <small id="mfa-register-hint">{t("阪大のMFA設定を更新し、このPCで認証コードを生成します。")}</small>
+        </button>
+        <button type="button" disabled={saving} onClick={() => setStep("scan")}
+          aria-labelledby="mfa-import-label" aria-describedby="mfa-import-hint">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="4" y="3" width="16" height="26" rx="3.5" fill="var(--bg-brand)" />
+            <path d="M10 6.5h4M11 25.5h2" />
+            <path d="M15 16h14m-5-5 5 5-5 5" stroke="var(--bg-elevated)" strokeWidth="6" />
+            <path d="M15 16h14m-5-5 5 5-5 5" />
+          </svg>
+          <span id="mfa-import-label">{t("ぽけはんから引き継ぐ")}</span>
+          <small id="mfa-import-hint">{t("カメラでQRコードを読み取ります。映像はこのPC内で処理し、保存・送信しません。")}</small>
+        </button>
+        <button type="button" disabled={saving} onClick={onCancel}
+          aria-labelledby="mfa-manual-label" aria-describedby="mfa-manual-hint">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="2" y="6" width="28" height="20" rx="4" fill="var(--bg-brand)" />
+            <path strokeWidth="2.5" strokeLinecap="butt" d="M5.75 11.5h2.5m3.5 0h2.5m3.5 0h2.5m3.5 0h2.5M5.75 16.5h2.5m3.5 0h2.5m3.5 0h2.5m3.5 0h2.5" />
+            <path d="M10 21h12" />
+          </svg>
+          <span id="mfa-manual-label">{t("自動認証を設定せずに始める")}</span>
+          <small id="mfa-manual-hint">{t("必要なときに今の認証アプリのコードを大学の画面に手入力します。")}</small>
+        </button>
       </div>
+      {registrationStatus && <p role="status">{typeof registrationStatus === "string"
+        ? diagnostic(registrationStatus, "MFA登録の完了状態を確認できませんでした。")
+        : t(registrationStatus.key)}</p>}
     </> : confirm ? <>
-      <p>{t("QRコードを読み取り、個人IDの一致を確認しました。")}</p>
-      <dl><dt>{t("発行元")}</dt><dd>Osaka University</dd><dt>{t("認証コード")}</dt><dd>{t("6桁・30秒ごとに更新")}</dd><dt>{t("保存先")}</dt><dd>{t("このPCのみ")}</dd></dl>
-      <p>{t("登録すると、このPCに秘密鍵を保存し、自動ログインに使います。")}<br />{t("ぽけはんの設定はそのまま使えます。")}</p>
-      <p className="transfer-warning">{t("共有PCには登録しないでください。")}</p>
+      <p>{t("自動認証用のキーをこのPCに保存します。共有PCでは保存しないでください。")}</p>
     </> : <>
       <p>{t("ぽけはんに表示したQRコードを枠に合わせてください。")}</p>
       {step === "scan" ? <Camera onRead={read} onError={() => fail(t("読み取りが停止しました。カメラの接続とアクセス許可を確認して再試行してください。"))} />
         : step === "checking" ? <p role="status">{t("個人IDを確認中…")}</p> : <p role="alert">{error}</p>}
+      <ol className="transfer-instructions">
+        <li>{t("ぽけはんで「MFA」→「MFAの設定」を開きます。")}</li>
+        <li>{t("「ほかのアプリに登録」→「別の端末に登録」でQRコードを表示します。")}</li>
+      </ol>
+      <small>{t("画像はこのPC内で処理し、保存も送信もしません。")}</small>
     </>}
-    {!confirm && <p>{t("ぽけはんで「MFA」→「MFAの設定」を開きます。")}<br />{t("「ほかのアプリに登録」→「別の端末に登録」でQRコードを表示します。")}</p>}
-    {!intro && !confirm && <small>{t("画像はこのPC内で処理し、保存も送信もしません。")}</small>}
-    <footer>
-      <button className="secondary-action" disabled={saving} onClick={back}>{intro ? t("あとで設定する") : confirm ? t("キャンセル") : t("戻る")}</button>
+    {!intro && <footer>
+      <button className="secondary-action" disabled={saving} onClick={back}>{confirm ? t("キャンセル") : t("戻る")}</button>
       {confirm && <button className="primary-action" disabled={saving} onClick={save}>{saving ? t("保存中…") : t("このPCに保存して有効にする")}</button>}
-      {step === "error" && <button className="primary-action" onClick={() => setStep("scan")}>{t("もう一度読み取る")}</button>}
-    </footer>
-  </section>;
+      {step === "error" && <button className="secondary-action" disabled={saving} onClick={() => setStep("scan")}>{t("もう一度読み取る")}</button>}
+    </footer>}
+  </section>
+  {wizard.dialog}
+  </>;
 }

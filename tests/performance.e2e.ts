@@ -253,6 +253,7 @@ for (const fallback of [false, true]) {
     }, { image, fallback });
     await seed(page);
     await nav(page, "設定").click();
+    await page.getByRole("button", { name: "新しく登録する" }).click();
     await page.getByRole("button", { name: "ぽけはんのQRコードを読み取る" }).click();
     await expect(page.getByRole("alert")).toContainText("対応していないQRコード");
     const stats = await page.evaluate(() => (window as any).qrStats);
@@ -261,3 +262,22 @@ for (const fallback of [false, true]) {
     else expect(stats.pixels).toBe(0);
   });
 }
+
+test("cached dashboard starts without layout shifts", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Layout Instability API");
+  await page.addInitScript(() => {
+    (window as any).startupCLS = 0;
+    new PerformanceObserver(list => {
+      for (const entry of list.getEntries() as any[]) {
+        if (!entry.hadRecentInput) (window as any).startupCLS += entry.value;
+      }
+    }).observe({ type: "layout-shift", buffered: true });
+  });
+  await seed(page);
+  await expect(nav(page, "ホーム")).toBeVisible();
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  expect(await page.evaluate(() => (window as any).startupCLS)).toBe(0);
+});

@@ -14,7 +14,7 @@
 | データ説明 | CLE授業の連絡事項は本文も保存すること、CLEメッセージ・KOAN掲示本文とは別であることを日英のプライバシー説明へ追加 |
 | 誤コミット防止 | `.env.*` を除外し、テンプレート用の `.env.example` 等は許可。生成物の既存除外を維持 |
 
-第三者素材の出典・ライセンスは [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)、
+第三者素材の出典・ライセンスは [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)、
 具体的な同期挙動は [1.5.0時点の同期仕様](https://github.com/haze-355/KOAN-Plus/blob/v1.5.0/docs/sync-policy.md) を参照。
 
 ## 確認結果

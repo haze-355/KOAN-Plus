@@ -83,3 +83,49 @@ it("prepares only trusted origins once per hint lifetime without fetching pages"
     vi.useRealTimers();
   }
 });
+
+it("bounds ordinary and shared login requests and releases a hung login", async () => {
+  vi.useFakeTimers();
+  try {
+    const sendMessage = vi.fn().mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal("chrome", { runtime: { sendMessage } });
+    const check = expect(checkLoginStatus()).rejects.toMatchObject({ kind: "network" });
+    const login = ensureCleLogin();
+    const expired = expect(login).rejects.toMatchObject({ kind: "network" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await check;
+    await vi.advanceTimersByTimeAsync(109_999);
+    expect(ensureCleLogin()).toBe(login);
+    await vi.advanceTimersByTimeAsync(1);
+    await expired;
+    sendMessage.mockResolvedValue({ ok: true });
+    await ensureCleLogin();
+    expect(sendMessage).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("clears the worker cooldown when connected and classifies disconnected waits", async () => {
+  const { clearDashboardRefresh } = await import("./auth");
+  const { universityWait } = await import("./request-error");
+  vi.stubGlobal("chrome", undefined);
+  await clearDashboardRefresh();
+  const sendMessage = vi.fn().mockResolvedValueOnce({ ok: true }).mockRejectedValue(new Error("fixture"));
+  vi.stubGlobal("chrome", { runtime: { sendMessage } });
+  await clearDashboardRefresh();
+  expect(sendMessage).toHaveBeenCalledWith({ type: "auth-clear-dashboard-refresh" });
+  await expect(universityWait("koan")).rejects.toMatchObject({ kind: "network" });
+});
+
+it("reauthenticates a KOAN read only once and never retries submission failures", async () => {
+  const { retryKoanRead } = await import("./auth");
+  const sendMessage = vi.fn().mockResolvedValue({ ok: true, tabId: 9 });
+  vi.stubGlobal("chrome", { runtime: { sendMessage } });
+  const read = vi.fn().mockRejectedValue({ kind: "authentication" });
+  await expect(retryKoanRead(read, read, { requireTab: true })).rejects.toMatchObject({ kind: "authentication" });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenLastCalledWith({ ok: true, tabId: 9 });
+  read.mockRejectedValue({ kind: "submission" });
+  await expect(retryKoanRead(read, read)).rejects.toMatchObject({ kind: "submission" });
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+});

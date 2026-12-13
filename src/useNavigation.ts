@@ -3,7 +3,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 const panes = [
   "#main-content", ".home-schedule", ".daily-schedule", ".home-content",
   ".weekly-grid-pane", ".weekly-side", ".outside-courses", ".desktop-course-detail",
-  ".course-scroll-panel", ".task-courses", ".task-list-scroll", ".notice-genres",
+  ".course-scroll-panel", ".materials-list", ".task-courses", ".task-list-scroll", ".notice-genres",
   ".notice-list-section", ".grade-group-list", ".grade-group-detail", ".grades-secondary-panel",
   ".settings-page",
 ].join(",");

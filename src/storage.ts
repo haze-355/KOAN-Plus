@@ -1,7 +1,8 @@
+import { clearSyncState, MANUAL_REFRESH_TTL_MS, SYNC_STATE_KEY } from "./sync";
 import type { FirstSeen } from "./task-list";
 import { compactCleCache, restoreCleAnnouncements } from "./cle-cache";
 import type { CleData } from "./cle";
-import { hydrateGradeGroups, serializeGradeData } from "./grades";
+import { hydrateGradeGroups, serializeGradeData } from "./grade-cache";
 import type { GradeData } from "./koan";
 
 // The class-change date parser changed to trust KOAN's table headers. Do not
@@ -34,9 +35,15 @@ const KOAN_COORDINATION_KEYS = [
   "koan-plus-snapshot-attempt-v1",
   "koan-plus-snapshot-completed-v2",
   "koan-plus-snapshot-failure-v1",
+] as const;
+
+const NOTICE_COORDINATION_KEYS = [
   "koan-plus-notice-resolve-lease-v1",
   "koan-plus-notice-resolve-failure-v1",
   "koan-plus-notice-url-cache-v1",
+] as const;
+
+const GRADES_COORDINATION_KEYS = [
   "koan-plus-grades-lease-v1",
   "koan-plus-grades-attempt-v1",
 ] as const;
@@ -58,6 +65,7 @@ const NOTICE_RESOLVE_ATTEMPT_PREFIXES = [
   "koan-plus-notice-resolve-attempt-",
 ] as const;
 
+// Retain the legacy key only for cache cleanup.
 const MATERIAL_HISTORY_KEY = "koan-plus-material-starts-v1";
 const CACHE_KEYS = [
   KOAN_CACHE_KEY,
@@ -76,8 +84,10 @@ const CLEARABLE_KEYS = new Set<string>([
   ...CACHE_KEYS,
   MATERIAL_HISTORY_KEY,
   ...KOAN_COORDINATION_KEYS,
+  ...NOTICE_COORDINATION_KEYS,
+  ...GRADES_COORDINATION_KEYS,
   ...CLE_COORDINATION_KEYS,
-  "koan-plus-sync-state-v1",
+  SYNC_STATE_KEY,
 ]);
 
 export const TERMS_VERSION = "2026-06-06";
@@ -209,8 +219,10 @@ function getStorage(): Storage | null {
   }
 }
 
+const utf8Encoder = typeof TextEncoder === "undefined" ? null : new TextEncoder();
+
 function utf8Bytes(value: string) {
-  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(value).byteLength;
+  if (utf8Encoder) return utf8Encoder.encode(value).byteLength;
   let bytes = 0;
   for (let index = 0; index < value.length; index += 1) {
     const unit = value.charCodeAt(index);
@@ -419,18 +431,28 @@ export function clearCacheGroups(groups: readonly CacheGroup[]): StorageClearRes
   if (!storage) return { ok: false, removed: [], failed: [
     recordDiagnostic("localStorage", "unavailable", "localStorage is unavailable"),
   ] };
-  return removeKeys(storage, selectedCacheKeys(groups));
-}
-
-export function materialStarts() {
-  const value = readJson<unknown>(MATERIAL_HISTORY_KEY);
-  return new Set<string>(Array.isArray(value) ? value.filter(item => typeof item === "string") : []);
-}
-
-export function recordMaterialStarts(keys: string[]) {
-  const starts = materialStarts();
-  for (const key of keys) starts.add(key);
-  return writeJson(MATERIAL_HISTORY_KEY, [...starts].slice(-2000));
+  const keys = selectedCacheKeys(groups);
+  if (groups.includes("koan")) {
+    for (const key of KOAN_COORDINATION_KEYS) {
+      if (key === "koan-plus-light-refresh-attempt-v1") {
+        // Preserve expired attempt history, which cannot block a refresh.
+        try {
+          const timestamp = Number(storage.getItem(key));
+          if (timestamp > 0 && timestamp <= Date.now() - MANUAL_REFRESH_TTL_MS) continue;
+        } catch { /* Still attempt removal. */ }
+      }
+      keys.push(key);
+    }
+  }
+  if (groups.includes("cle")) keys.push(...CLE_COORDINATION_KEYS);
+  if (groups.includes("grades")) keys.push(...GRADES_COORDINATION_KEYS);
+  const result = removeKeys(storage, keys);
+  try { clearSyncState(storage, groups); }
+  catch (error) {
+    result.ok = false;
+    result.failed.push(recordDiagnostic(SYNC_STATE_KEY, "remove", error));
+  }
+  return result;
 }
 
 /**

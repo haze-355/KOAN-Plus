@@ -6,7 +6,7 @@ are needed. All dependencies are resolved from the included `package-lock.json`.
 
 This is the recorded build recipe for the Firefox candidate at tag `v1.6.0`.
 Use that matching source archive to reproduce the candidate. For development on
-the current branch, see [package.json](./package.json) for toolchain requirements.
+the current branch, see [package.json](../../package.json) for toolchain requirements.
 
 ## Environment
 
@@ -60,7 +60,7 @@ npx playwright install chromium firefox
 npm run test:all
 ```
 
-`test:all` runs the unit tests and both browser UI suites. See [CI](./.github/workflows/ci.yml)
+`test:all` runs the unit tests and both browser UI suites. See [CI](../../.github/workflows/ci.yml)
 for the current checkout's verification commands.
 
 Tests use synthetic academic data and browser API substitutes. They do not
@@ -68,6 +68,6 @@ contact university services or contain usable credentials. Browser downloads
 and npm dependency installation require internet access. These tests do not
 replace real university authentication or Firefox distribution review.
 
-The runtime data flows and permissions are described in [PRIVACY.md](./PRIVACY.md).
+The runtime data flows and permissions are described in [PRIVACY.md](../../PRIVACY.md).
 Recorded verification scope and limitations are in
-[docs/firefox-verification.md](./docs/firefox-verification.md).
+[docs/firefox-verification.md](../firefox-verification.md).

@@ -276,7 +276,7 @@ describe("fetchAllResults", () => {
 });
 
 describe("fetchMessages", () => {
-  it("recovers once from a self-loop using the received page size", async () => {
+  it("recovers from a self-loop using read-only summary requests and the received page size", async () => {
     vi.stubGlobal("window", globalThis);
     const offsets: number[] = [];
     const requests: string[] = [];
@@ -1945,6 +1945,7 @@ describe("CLE status lookup", () => {
   function stubGrades(options: {
     courseId: string;
     ids: string[];
+    messageGate?: Promise<void>;
     outline?: ReturnType<typeof cleResponse> | ((url: URL) => ReturnType<typeof cleResponse>);
     student?: ReturnType<typeof cleResponse>;
     calendar?: ReturnType<typeof cleResponse>;
@@ -1956,6 +1957,9 @@ describe("CLE status lookup", () => {
     const paths: string[] = [];
     mockCleRequests((url) => {
       paths.push(url.pathname);
+      if (options.messageGate && url.pathname.endsWith("/messages/summary")) {
+        return options.messageGate.then(() => cleList([]));
+      }
       if (url.pathname.endsWith("/contents/ROOT/children")) {
         expect(url.searchParams.get("@view")).toBe("Summary");
         expect(url.searchParams.get("recursive")).toBe("true");
@@ -2444,6 +2448,41 @@ describe("CLE status lookup", () => {
     expect(paths.filter((path) => path.endsWith("/attempts"))).toHaveLength(4);
   });
 
+  it("reads release windows while messages are pending", async () => {
+    stubLocalStorage();
+    let release!: () => void;
+    const messageGate = new Promise<void>(resolve => { release = resolve; });
+    const row = unopened("fixture");
+    const { paths, run } = stubGrades({
+      courseId: "parallel-release", ids: ["fixture"], messageGate,
+      student: cleList([{ ...row, column: { ...row.column, dueDate: new Date(Date.now() + 86400000).toISOString() } }]),
+    });
+    const pending = run();
+    try {
+      await vi.waitFor(() => {
+        expect(paths.some(path => path.endsWith("/messages/summary"))).toBe(true);
+        expect(paths.some(path => path.endsWith("/contents/ROOT/children"))).toBe(true);
+      });
+    } finally {
+      release();
+      await pending;
+    }
+  });
+
+  it("reuses stored crawl metadata without reading storage when all lists are fresh", async () => {
+    stubLocalStorage();
+    const reads = vi.spyOn(localStorage, "getItem");
+    const now = new Date().toISOString();
+    const partial = { version: 1 as const, nextUrl: "next", headUrl: "first", head: "", boundaryUrl: "", boundary: "",
+      rows: [], visited: [], signatures: [], stable: true, complete: false };
+    const previous = { ...EMPTY_CLE_DATA, listCrawls: { fixture: partial }, listCrawlHistory: { fixture: [partial] }, coursesUpdatedAt: now,
+      tasksUpdatedAt: now, taskStatusesUpdatedAt: now, messagesUpdatedAt: now, announcementsUpdatedAt: now };
+    const result = await refreshCle(previous);
+    expect(reads).not.toHaveBeenCalledWith(CLE_CACHE_KEY);
+    expect(result.listCrawls).toEqual(previous.listCrawls);
+    expect(result.listCrawlHistory).toEqual(previous.listCrawlHistory);
+  });
+
   it("joins root and nested release windows in one course read and reuses them across refreshes", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
@@ -2557,7 +2596,8 @@ describe("CLE status lookup", () => {
     vi.setSystemTime(Date.now() + 60_000);
     const cooling = await run(second, false);
     expect(broken(cooling)).toEqual(broken(second));
-    expect(paths.filter((path) => path.endsWith("/broken/attempts"))).toHaveLength(2);
+    expect(paths.filter((path) => path.endsWith("/broken/users/me"))).toHaveLength(2);
+    expect(paths.filter((path) => path.endsWith("/broken/attempts"))).toHaveLength(0);
 
     fixed = true;
     const recovered = await run(cooling);
@@ -3280,4 +3320,95 @@ describe("CLE announcement cache representation", () => {
       expect(loadCleCache()?.announcements).toEqual([older]);
     },
   );
+});
+
+describe("CLE refresh recovery", () => {
+  it.each([{ tabUnresponsive: true }, { kind: "network" }, undefined])("uses a direct read after a lost tab (%j)", async failure => {
+    vi.useFakeTimers();
+    const send = mockCleRequests((_, message) => message.tabId == null ? cleList([]) : failure);
+    const pending = fetchAllResults("https://www.cle.osaka-u.ac.jp/learn/api/v1/example", 9);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual([]);
+    expect(send.mock.calls.map(([message]) => message.tabId)).toEqual([9, undefined]);
+  });
+
+  it("releases the CLE lease on pagehide and does not record a login failure as a service outage", async () => {
+    const values = stubLocalStorage();
+    const target = new EventTarget();
+    vi.stubGlobal("window", target);
+    let resolve!: (value: unknown) => void;
+    const gate = new Promise(done => { resolve = done; });
+    mockCleRequests(() => gate);
+    const pending = refreshCle(EMPTY_CLE_DATA);
+    const lease = "koan-plus-cle-refresh-lease-v1";
+    expect(values.has(lease)).toBe(true);
+    target.dispatchEvent(new Event("pagehide"));
+    expect(values.has(lease)).toBe(false);
+    values.set(lease, "successor");
+    resolve(cleResponse({}, 401));
+    await expect(pending).rejects.toMatchObject({ kind: "authentication" });
+    expect(values.get(lease)).toBe("successor");
+    expect(values.has("koan-plus-cle-refresh-failure-v1")).toBe(false);
+  });
+
+  it("bypasses every service and list failure window after reauthentication", async () => {
+    const values = stubLocalStorage();
+    for (const key of ["refresh", "courses", "tasks", "messages"]) {
+      values.set("koan-plus-cle-" + key + "-failure-v1", JSON.stringify({ count: 1, nextRetryAt: Date.now() + 90_000 }));
+    }
+    const send = mockCleRequests(() => cleList([]));
+    await refreshCle(EMPTY_CLE_DATA, undefined, undefined, false, { bypassBackoff: true });
+    expect(send.mock.calls.map(([message]) => new URL(message.request.url).pathname)).toEqual(expect.arrayContaining([
+      expect.stringMatching(/users\/me\/courses$/), expect.stringMatching(/calendars\/items$/), expect.stringMatching(/messages\/summary$/),
+    ]));
+  });
+
+  it.each([[200, "force"], [200, "manual"], [200, "login"], [403, "login"], [404, "login"]] as const)(
+    "confirms announcement status %i on %s refresh", async (status, mode) => {
+      const old = { id: "expired", courseId: "a", courseName: "合成科目", title: "合成", body: "", created: new Date(0).toISOString() };
+      const previous = { ...EMPTY_CLE_DATA, announcements: [old], announcementCourses: {
+        a: { updatedAt: null, announcements: [old], failureCount: 1, nextRetryAt: Date.now() + 90_000 },
+      } };
+      const send = mockCleRequests(url => {
+        if (url.pathname.endsWith("/users/me/courses")) return cleList(["a", "b"].map(courseId => ({
+          courseId, course: { name: "合成科目", availability: { available: courseId === "a" ? "Yes" : "No" } },
+        })));
+        if (url.pathname.endsWith("/messages/summary")) return cleList(["a", "b"].map(courseId => ({ courseId, numUnreadMessages: 1 })));
+        if (url.pathname.endsWith("/announcements") && status !== 200) return cleResponse({}, status);
+        return cleList([]);
+      });
+      const result = await refreshCle(previous, undefined, undefined, mode === "force", {
+        bypassBackoff: mode === "login", refreshRecent: mode === "manual",
+      });
+      expect(send.mock.calls.filter(([message]) => message.request.url.includes("/announcements")).map(([m]) => m.request.url))
+        .toEqual([expect.stringContaining("/courses/a/announcements")]);
+      expect(result.announcementsPendingCount).toBe(0);
+      expect(result.announcementCourses?.a).toMatchObject({ updatedAt: expect.any(String), failureCount: 0, nextRetryAt: 0 });
+      if (status === 200) expect(result.announcements).toEqual([]);
+    });
+
+  it.each(["cle-visible-files", "cle-head-batch", "cle-document-files"])("propagates auth loss in %s", async type => {
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async (message: CleRead) => {
+      if (message.type === "cle-fetch") return cleList([{
+        id: "doc", title: "fixture", parentId: "root", hasChildren: false, contentHandler: { id: "resource/x-bb-document" },
+        body: { fileName: "xid-42_1", downloadUrl: "/bbcswebdav/xid-42_1" },
+      }]);
+      if (message.type !== type) return { ok: true, files: [], heads: [] };
+      return type === "cle-head-batch" ? { ok: true, heads: [{ ok: false, status: 401 }] } : { ok: false, kind: "authentication" };
+    } } });
+    await expect(fetchCourseMaterials("fixture-" + type, 7)).rejects.toMatchObject({ kind: "authentication", status: 401 });
+  });
+
+  it.each(["folder", "file", "document"])("stops nested %s reads at the shared deadline", async handler => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    saveCleCache({ ...EMPTY_CLE_DATA, ownerHash: "fixture-owner" });
+    const send = mockCleRequests(() => {
+      vi.setSystemTime(Date.now() + 120_001);
+      return cleList([{ id: "item", title: "fixture", parentId: "root", hasChildren: handler === "folder",
+        contentHandler: { id: "resource/x-bb-" + handler } }]);
+    });
+    const result = await fetchCourseMaterials("deadline-" + handler);
+    expect(result.complete).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
 });

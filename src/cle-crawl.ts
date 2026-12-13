@@ -1,3 +1,4 @@
+import { isAuthenticationError } from "./request-error";
 import { stripOwnerFields } from "./storage";
 
 type Row = Record<string, unknown>;
@@ -126,8 +127,12 @@ export async function crawlCleList(url: string, options: {
       }
       if (!stable) state = { ...state, ownerHash: owner || undefined, nextUrl: start, head: "", boundary: "", boundaryUrl: "", rows: [], visited: [], signatures: [], stable: true };
     }
-    const identity = (row: Row) => row.id ? `${row.courseId || ""}:${row.id}` : row.courseId && row.contentId
-      ? `${row.courseId}:${row.contentId}` : row.courseId ? String(row.courseId) : JSON.stringify(row);
+    const identity = (row: Row) => {
+      if (row.id) return `${row.courseId || ""}:${row.id}`;
+      if (!row.courseId) return JSON.stringify(row);
+      if (row.contentId) return `${row.courseId}:${row.contentId}`;
+      return row.childCourseId ? `${row.courseId}:${row.childCourseId}` : String(row.courseId);
+    };
     const known = new Set(state.rows.map(identity));
     const visited = new Set(state.visited);
     const signatures = new Set(state.signatures);
@@ -165,10 +170,15 @@ export async function crawlCleList(url: string, options: {
     if (!state.stable) throw new CleCrawlError(`${options.label}の並びが不安定なため、削除を保留します。`, state.rows, "unstable");
     return state.rows;
   } catch (error) {
+    if (isAuthenticationError(error)) throw error;
     state.complete = false;
     state.reason = error instanceof CleCrawlError ? error.reason : error instanceof Error && error.name === "CleDeadlineError" ? "budget" : "error";
     state.state = state.reason === "budget" ? "partial" : "failed";
-    persist();
+    try { persist(); } catch (saveError) {
+      if (error instanceof CleCrawlError && saveError instanceof Error && error.reason !== "storage") {
+        error.message += " " + saveError.message;
+      }
+    }
     if (error instanceof CleCrawlError) throw error;
     // Authentication and transport classification belongs to the caller.
     throw Object.assign(error instanceof Error ? error : new Error(`${options.label}を取得できませんでした。`), { results: state.rows });

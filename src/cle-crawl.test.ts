@@ -146,3 +146,21 @@ describe("durable CLE list pages", () => {
     expect(f.saved()?.rows).toEqual([{ id: "one" }]);
   });
 });
+
+it("recognizes distinct child memberships of a shared parent", async () => {
+  const results = ["first", "second"].map(childCourseId => ({ courseId: "parent", childCourseId }));
+  expect(await crawlCleList(url(1), {
+    fetch: async () => ({ results, paging: { nextPage: null } }), normalize: value => value, save: () => true,
+    maxPages: 2, check: () => {}, label: "合成一覧",
+  })).toEqual(results);
+});
+
+it.each([401, 429, 0])("preserves the original error despite unavailable storage (%i)", async status => {
+  const failure = Object.assign(new Error("fixture"), { status, retryAfterMs: 5000, name: status ? "Error" : "CleDeadlineError" });
+  let saves = 0;
+  await expect(crawlCleList(url(1), {
+    fetch: async () => { throw failure; }, normalize: value => value,
+    save: () => { saves++; return false; }, maxPages: 2, check: () => {}, label: "合成一覧",
+  })).rejects.toBe(failure);
+  expect(saves).toBe(status === 401 ? 0 : 1);
+});

@@ -14,7 +14,7 @@ import {
   ONBOARDING_KEY,
   THEME_KEY,
   clearAllStoredData,
-  clearCacheStorage, clearCacheGroups, recordMaterialStarts, materialStarts,
+  clearCacheStorage, clearCacheGroups,
   clearStorageDiagnostics,
   exportCacheJson,
   getStorageDiagnostics,
@@ -312,7 +312,8 @@ it("clears only selected resources and preserves active request limits", () => {
   const attempt = "koan-plus-light-refresh-attempt-v1";
   const fake = stubLocalStorage({ [KOAN_CACHE_KEY]: "{}", [GRADES_CACHE_KEY]: "{}",
     [CLE_CACHE_KEY]: "{}", [CLE_MATERIALS_CACHE_KEY]: "{}", [CLE_OWNER_HASH_KEY]: '"owner"', [attempt]: "42" });
-  recordMaterialStarts(["fixture"]);
+  const historyKey = "koan-plus-material-starts-v1";
+  fake.values.set(historyKey, JSON.stringify(["fixture"]));
   expect(clearCacheGroups(["koan", "cle"]).ok).toBe(true);
   expect(fake.values.has(KOAN_CACHE_KEY)).toBe(false);
   expect(fake.values.has(CLE_CACHE_KEY)).toBe(false);
@@ -320,7 +321,32 @@ it("clears only selected resources and preserves active request limits", () => {
   expect(fake.values.has(GRADES_CACHE_KEY)).toBe(true);
   expect(fake.values.has(CLE_MATERIALS_CACHE_KEY)).toBe(true);
   expect(loadCleOwnerHash()).toBe("owner");
-  expect(materialStarts().has("fixture")).toBe(true);
+  expect(fake.values.has(historyKey)).toBe(true);
   clearCacheGroups(["materials"]);
-  expect(materialStarts().size).toBe(0);
+  expect(fake.values.has(historyKey)).toBe(false);
+});
+
+it("clears coordination and source failures only for the selected cache groups", () => {
+  const state = "koan-plus-sync-state-v1";
+  const attempt = { retryAt: Date.now() + 60_000, failures: 1 };
+  const source = { count: 2, failedAt: Date.now() };
+  const koan = ["light-refresh-attempt-v1", "light-refresh-lease-v1", "light-refresh-failure-v1",
+    "snapshot-attempt-v1", "snapshot-lease-v1", "snapshot-failure-v1", "snapshot-completed-v2"];
+  const cle = ["refresh-attempt", "refresh-lease", "refresh-failure", "courses-failure", "tasks-failure", "messages-failure"]
+    .map(key => "cle-" + key + "-v1");
+  const grades = ["grades-attempt-v1", "grades-lease-v1"];
+  const { values } = stubLocalStorage({
+    [state]: JSON.stringify({ dashboard: attempt, reference: attempt, grades: attempt, dashboardSources: { koan: source, cle: source } }),
+    ...Object.fromEntries([...koan, ...cle, ...grades].map(key => ["koan-plus-" + key, String(Date.now())])),
+  });
+  const remaining = () => [...values.keys()].filter(key => key !== state).map(key => key.slice("koan-plus-".length));
+  expect(clearCacheGroups(["koan"]).ok).toBe(true);
+  expect(remaining()).toEqual([...cle, ...grades]);
+  expect(JSON.parse(values.get(state)!)).toEqual({ grades: attempt, dashboardSources: { cle: source } });
+  clearCacheGroups(["grades"]);
+  expect(remaining()).toEqual(cle);
+  expect(JSON.parse(values.get(state)!)).toEqual({ dashboardSources: { cle: source } });
+  clearCacheGroups(["cle"]);
+  expect(remaining()).toEqual([]);
+  expect(JSON.parse(values.get(state)!)).toEqual({ dashboardSources: {} });
 });

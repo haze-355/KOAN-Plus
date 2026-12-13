@@ -318,6 +318,10 @@ it("preserves CLE readiness decisions with a courseId-only projection", async ()
             contentType === "application/json" ? shape : "structure";
           expect(baseline).toBe(expected);
           expect(outcome).toBe(baseline);
+          const direct = harness({ fetch: async () => new Response(body, {
+            status, headers: { "Content-Type": contentType, "Retry-After": retryAfter },
+          }) });
+          expect(await direct.context.probeCleDirect().catch(error => error.kind)).toBe(expected);
           expect(executeScript).toHaveBeenCalledOnce();
           const url = new URL(executeScript.mock.calls[0][0].args[0]);
           expect([...url.searchParams]).toEqual([["offset", "0"], ["limit", "1"], ["fields", "courseId"]]);
@@ -327,4 +331,76 @@ it("preserves CLE readiness decisions with a courseId-only projection", async ()
     }
   }
   expect(cases).toBe(140);
+});
+
+describe("direct CLE transport", () => {
+  const request = (chrome, message) => new Promise(resolve => chrome.runtime.onMessage.fire(message, sender, resolve));
+  const ready = () => Response.json({ results: [] });
+
+  it("shares only concurrent probes and checks login without opening a tab", async () => {
+    const fetch = vi.fn(ready);
+    const { context, chrome } = harness({ fetch });
+    expect(await Promise.all([context.probeCleDirect(), context.probeCleDirect()])).toEqual([true, true]);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0][1]).toMatchObject({ credentials: "include", redirect: "follow" });
+    expect(await context.ensureCleLogin(sender)).toEqual({ ok: true, loginStarted: false });
+    expect(await request(chrome, { type: "auth-check-login", koan: false })).toEqual({
+      ok: true, koanLoggedIn: false, cleLoggedIn: true,
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it("aborts the direct request after five seconds and permits a fresh probe", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(ready).mockImplementationOnce((_url, { signal }) =>
+      new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("timeout")))));
+    const { context } = harness({ fetch });
+    const result = context.probeCleDirect().catch(error => error.kind);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toBe("network");
+    expect(await context.probeCleDirect()).toBe(true);
+  });
+
+  it("honors direct probe backoff and treats login HTML and missing mocks as unverified", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce({})
+      .mockResolvedValueOnce(new Response('<input type="password">'))
+      .mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "60" } }));
+    const { context } = harness({ fetch });
+    for (let i = 0; i < 3; i++) expect(await context.probeCleDirect()).toBe(false);
+    for (let i = 0; i < 2; i++) await expect(context.probeCleDirect()).rejects.toMatchObject({ kind: "limited" });
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("reads directly without a pin or after tab loss and rejects foreign redirects", async () => {
+    const fetch = vi.fn(ready);
+    const { chrome, tabs } = harness({ fetch });
+    const message = { type: "cle-fetch", request: { url: cleUrl } };
+    for (const tabId of [undefined, 7]) {
+      expect(await request(chrome, { ...message, tabId })).toMatchObject({ ok: true, response: { text: '{"results":[]}' } });
+    }
+    tabs.set(9, { id: 9, url: cleUrl });
+    fetch.mockReturnValueOnce(Object.defineProperty(ready(), "url", { value: "https://fixture.invalid/" }));
+    expect(await request(chrome, message)).toMatchObject({ ok: false });
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it("retries 416 without Range and stops the six workers on a rate limit", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 416 }))
+      .mockResolvedValueOnce(new Response(null, { headers: { "content-type": "application/pdf" } }))
+      .mockImplementation(() => new Response(null, { status: 503, headers: { "retry-after": "60" } }));
+    const { chrome } = harness({ fetch });
+    const type = "cle-head-batch";
+    expect(await request(chrome, { type, urls: [cleUrl] })).toMatchObject({
+      ok: true, heads: [{ ok: true, contentType: "application/pdf" }],
+    });
+    expect(fetch.mock.calls[0][1].headers.Range).toBe("bytes=0-0");
+    expect(fetch.mock.calls[1][1].headers).toBeUndefined();
+    await request(chrome, { type, urls: Array.from({ length: 20 }, (_, i) => cleUrl + "/" + i) });
+    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
 });

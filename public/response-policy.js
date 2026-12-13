@@ -32,6 +32,7 @@
         : status === 503 ? "maintenance" : status >= 400 ? "network" : wait > Date.now() ? "limited" : null;
     return kind ? failure(kind, status, wait) : null;
   }
+  const koanExpired = /セッション.{0,24}(?:切れ|終了|タイムアウト|無効)|再ログインしてください|再度ログインしてください|session (?:has )?(?:expired|timed out)/i;
   function pageFailure(html, url = "") {
     // Preserve authentication redirects even when their body is JSON.
     if (/^\s*[\[{]/.test(html) && (!url || /^https:\/\/(?:www\.cle|koan)\.osaka-u\.ac\.jp\//.test(url))) return null;
@@ -39,16 +40,18 @@
     try { authOrigin = ["https://ou-idp.auth.osaka-u.ac.jp", "https://auth-mfa.auth.osaka-u.ac.jp"].includes(new URL(url).origin); } catch { /* Missing response URLs provide no authentication evidence. */ }
     if (!/^\s*</.test(html)) return authOrigin ? failure("authentication") : null;
     const inert = html.replace(/<!--[\s\S]*?-->|<(script|style|template)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
-    const text = inert.replace(/<[^>]*>/g, " ").normalize("NFKC").replace(/\s+/g, " ").trim();
     const usable = /\bid\s*=\s*["'](?:portal-body|keijiReferForm|keijiDeleteGakuseiForm)["']/i.test(inert);
+    if (usable) return null;
+    const text = inert.replace(/<[^>]*>/g, " ").normalize("NFKC").replace(/\s+/g, " ").trim();
     const heading = [...inert.matchAll(/<(?:title|h1|h2)\b[^>]*>([\s\S]*?)<\/(?:title|h1|h2)>/gi)].map(match => match[1].replace(/<[^>]*>/g, " ")).join(" ");
-    const standalone = !usable && (text.length < 1200 ? text : heading);
+    const standalone = text.length < 1200 ? text : heading;
     if (standalone && /メンテナンス中|メンテナンスのため|システム保守|service\s*unavailable|maintenance/i.test(standalone)) return failure("maintenance");
     if (standalone && /アクセス(?:が|を)?拒否|アクセス権(?:限)?がありません|閲覧権限がありません|access\s*denied|forbidden/i.test(standalone)) return failure("permission");
     const loginInput = /<input\b[^>]*(?:\b(?:id|name)\s*=\s*["'](?:USER_PASSWORD|OTP_CODE|totp-verification-input|secondaryAuthToken|password)["']|\btype\s*=\s*["']password["'])/i.test(inert);
-    if (!usable && (authOrigin || loginInput) && /(?:ID|パスワード).*(?:正しくありません|間違って|一致しません|誤り|違います)|認証(?:に失敗|が拒否)|MFA認証エラー|認証コード.*(?:正しくありません|無効)|invalid\s*(?:credentials|password)|アカウント.*ロック|account\s*(?:is\s*)?locked/i.test(text)) return failure("credentials");
+    if ((authOrigin || loginInput) && /(?:ID|パスワード).{0,40}(?:正しくありません|間違って|一致しません|誤り|違います)|認証(?:に失敗|が拒否)|MFA認証エラー|認証コード.{0,40}(?:正しくありません|無効)|invalid\s*(?:credentials|password)|アカウント.{0,40}ロック|account\s*(?:is\s*)?locked/i.test(text)) return failure("credentials");
+    if (standalone && /^https:\/\/koan\.osaka-u\.ac\.jp\//.test(url) && koanExpired.test(standalone)) return failure("authentication");
     const saml = /\bid\s*=\s*["']loginsaml["']/i.test(inert);
-    return !usable && (loginInput || saml || authOrigin) ? failure("authentication") : null;
+    return (loginInput || saml || authOrigin) ? failure("authentication") : null;
   }
   function serialize(error) {
     const value = failure(error?.kind, error?.status, error?.retryAt);
@@ -225,5 +228,5 @@
       }),
     };
   }
-  globalThis.KoanPlusResponsePolicy = { failure, retryAt, httpFailure, pageFailure, serialize, createRequestState };
+  globalThis.KoanPlusResponsePolicy = { failure, retryAt, httpFailure, pageFailure, serialize, createRequestState, koanExpired };
 })();

@@ -1,4 +1,4 @@
-import { requestFailure, responseFailure, type FailureResponse } from "./request-error";
+import { isAuthenticationError, requestFailure, responseFailure, type FailureResponse } from "./request-error";
 
 export type AuthSettings = {
   configured: boolean;
@@ -81,13 +81,25 @@ function requireRuntimeResponse<T>(response: T | null | undefined): T {
   return response;
 }
 
-async function sendAuthMessage(message: unknown): Promise<AuthResponse> {
+const longAuthMessages = new Set([
+  "auth-ensure-koan", "auth-ensure-cle", "auth-refresh-cle", "auth-open-url", "auth-mfa-reconnect",
+]);
+
+async function sendAuthMessage(message: { type: string; [key: string]: unknown }): Promise<AuthResponse> {
   if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
     throw new Error("自動ログイン設定はブラウザ拡張機能から開いてください。");
   }
   let result;
-  try { result = await chrome.runtime.sendMessage(message) as AuthResponse | null | undefined; }
-  catch { throw requestFailure("network"); }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    result = await Promise.race([
+      chrome.runtime.sendMessage(message) as Promise<AuthResponse | null | undefined>,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(requestFailure("network")), longAuthMessages.has(message.type) ? 130_000 : 20_000);
+      }),
+    ]);
+  } catch { throw requestFailure("network"); }
+  finally { clearTimeout(timer); }
   const response = requireRuntimeResponse(result);
   if (!response.ok) throw response.kind ? responseFailure(response) : new Error(response.error || "自動ログイン設定の更新に失敗しました。");
   return response;
@@ -133,6 +145,18 @@ export function ensureKoanLogin(options?: { requireTab?: boolean; includePortalH
     requireTab: Boolean(options?.requireTab),
     ...(options?.includePortalHtml === false ? { includePortalHtml: false } : {}),
   });
+}
+
+export async function retryKoanRead<T>(
+  read: () => Promise<T>,
+  retry: (login: Awaited<ReturnType<typeof ensureKoanLogin>>) => Promise<T>,
+  options?: Parameters<typeof ensureKoanLogin>[0],
+) {
+  try { return await read(); }
+  catch (error) {
+    if (!isAuthenticationError(error)) throw error;
+    return retry(await ensureKoanLogin(options));
+  }
 }
 
 let pendingCleLogin: Promise<AuthResponse> | undefined;
@@ -186,6 +210,11 @@ export function openAuthenticatedUrl(url: string) {
 export async function claimStartupRefresh() {
   const response = await sendAuthMessage({ type: "auth-claim-startup-refresh" });
   return Boolean(response.shouldRefresh);
+}
+
+export async function clearDashboardRefresh() {
+  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+  await sendAuthMessage({ type: "auth-clear-dashboard-refresh" });
 }
 
 export async function claimDashboardRefresh() {
