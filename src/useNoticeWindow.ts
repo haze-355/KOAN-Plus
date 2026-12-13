@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 export const noticeRowMinHeight = 66;
 const overscan = 8;
+const recenterDistance = noticeRowMinHeight * overscan / 2;
 
 function rowAt(offsets: Float64Array, y: number) {
   let low = 0, high = offsets.length - 1;
@@ -50,7 +51,10 @@ export function useNoticeWindow(items: readonly unknown[]) {
     const update = () => {
       const top = pane.scrollTop, height = pane.clientHeight;
       atEnd.current = top > 0 && pane.scrollHeight - top - height <= 1;
-      setViewport(old => old.top === top && old.height === height ? old : { top, height });
+      setViewport(old => {
+        if (old.height === height && Math.abs(old.top - top) < recenterDistance) return old;
+        return { top, height };
+      });
     };
     const focus = () => {
       const active = document.activeElement;

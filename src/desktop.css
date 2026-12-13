@@ -740,6 +740,7 @@
   color: var(--text-strong);
   text-decoration: none;
 }
+.task-row, .desktop-notice-row { transition: none; }
 .task-row:focus-visible { outline-offset: -2px; }
 .task-row .row-subject small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .task-row:is([data-group="overdue"], [data-group="done"]) { color: var(--text-muted); }

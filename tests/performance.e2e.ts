@@ -96,6 +96,29 @@ test("5000 notices keep native focus, scroll extent and history with bounded DOM
   await expect(rows).toHaveCount(1);
 });
 
+test("short scrolls reuse the mounted notice rows and longer scrolls keep the viewport covered", async ({ page }) => {
+  await seed(page, 5000);
+  await nav(page, "掲示").click();
+  const pane = page.locator("#notice-results");
+  const rows = page.locator(".desktop-notice-row");
+  await expect(rows.first()).toContainText("0000");
+  const initial = await rows.count();
+  await pane.evaluate(async (el, height) => {
+    for (let i = 1; i <= 3; i++) {
+      el.scrollTop = i * height;
+      await new Promise(requestAnimationFrame);
+    }
+    await new Promise(requestAnimationFrame);
+  }, noticeRowMinHeight);
+  expect(await rows.count()).toBe(initial);
+  await pane.evaluate((el, height) => { el.scrollTop = 100 * height; }, noticeRowMinHeight);
+  await expect(page.locator('[data-notice-index="100"]')).toBeInViewport();
+  await expect.poll(() => pane.evaluate(el => {
+    const bounds = el.getBoundingClientRect();
+    return !!document.elementFromPoint(bounds.left + 20, bounds.bottom - 8)?.closest("[data-notice-index]");
+  })).toBe(true);
+});
+
 test("switching between home and the board only parses links for visible rows", async ({ page }) => {
   await page.addInitScript(() => {
     const metrics = { parsed: 0 };

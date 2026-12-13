@@ -143,6 +143,60 @@ async function timeOut(h, service) {
 }
 
 describe("pending authentication tab reuse", () => {
+  it.each(["koan", "cle"])("waits for %s submission confirmation before starting the other login", async first => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.authGeneration = async () => "synthetic-generation";
+    const second = first === "koan" ? "cle" : "koan";
+    const a = h.login(first);
+    await vi.advanceTimersByTimeAsync(0);
+    await vm.runInContext('requestState.reserve("synthetic-generation", 1, "otp", "synthetic-token")', h.context);
+    const b = h.login(second).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.create).toHaveBeenCalledTimes(1);
+    h.finish(first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await a).toMatchObject({ ok: true });
+    expect(h.create).toHaveBeenCalledTimes(2);
+    h.finish(second);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await b).toMatchObject({ ok: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the KOAN tab until its redirect confirms the pending submission", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.authGeneration = async () => "synthetic-generation";
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    await vm.runInContext('requestState.reserve("synthetic-generation", 1, "otp", "synthetic-token")', h.context);
+    h.fetch.mockResolvedValueOnce({
+      ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>',
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.remove).not.toHaveBeenCalled();
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await login).toMatchObject({ ok: true });
+    expect(await vm.runInContext("requestState.pending()", h.context)).toBeNull();
+    expect(h.remove).toHaveBeenCalledOnce();
+  });
+
+  it("does not open a second login after an unconfirmed submission times out", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.authGeneration = async () => "synthetic-generation";
+    const cle = h.login("cle").catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    await vm.runInContext('requestState.reserve("synthetic-generation", 1, "otp", "synthetic-token")', h.context);
+    const koan = h.login("koan").catch(error => error);
+    await vi.advanceTimersByTimeAsync(duration("cle"));
+    expect((await cle).message).toContain("完了しませんでした");
+    expect(await koan).toMatchObject({ kind: "submission" });
+    expect(h.create).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["koan", "cle"])("%s keeps the OTP form through repeated polling timeouts and completes in the same tab", async service => {
     vi.useFakeTimers();
     const h = harness();

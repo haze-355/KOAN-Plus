@@ -1360,6 +1360,17 @@ async function waitForLoginProbe(tabId, origin, probe, milliseconds, timeoutMess
   }
 }
 
+// Both services share one credential submission reservation. Capture the peer
+// before yielding so two simultaneous logins cannot wait on each other.
+async function prepareServiceLogin(peer) {
+  // A failed peer may still leave a reservation. Always check it after waiting.
+  if (peer) await peer.catch(() => {});
+  const record = await readAuthRecord();
+  if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
+  await checkAuthenticationOutcome(record);
+  return record;
+}
+
 async function ensureKoanLogin(sender, requireTab = false) {
   await requestState.check("koan");
   const initialProbe = await probeKoanLogin();
@@ -1384,15 +1395,17 @@ async function ensureKoanLogin(sender, requireTab = false) {
   koanLoginTask = (async () => {
     let tab;
     try {
-      const record = await readAuthRecord();
-      if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
-      await checkAuthenticationOutcome(record);
+      const record = await prepareServiceLogin(cleLoginTask);
       const opened = await openLoginTab(KOAN_PORTAL_URL, record, sender);
       const manual = opened.manual;
       tab = opened.tab;
       const ready = await waitForLoginProbe(tab.id, KOAN_ORIGIN, async () => {
         const probe = await probeKoanLogin();
-        return probe.ok ? probe : null;
+        if (!probe.ok) return null;
+        // The session cookie can arrive before the IdP tab commits its redirect.
+        // Keep the tab alive until the matching submission has been confirmed.
+        if ((await requestState.pending())?.tabId === tab.id) return null;
+        return probe;
       }, 90_000, manual
         ? "認証が完了していません。開いた認証画面でログインしてください。"
         : "KOANの自動ログインが完了しませんでした。開いた認証画面を確認してから、もう一度更新してください。");
@@ -1566,9 +1579,7 @@ async function ensureCleLogin(sender, force = false) {
   if (cleLoginTask) return cleLoginTask;
   cleLoginTask = (async () => {
     try {
-      const record = await readAuthRecord();
-      if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
-      await checkAuthenticationOutcome(record);
+      const record = await prepareServiceLogin(koanLoginTask);
       const opened = await openLoginTab(CLE_HOME_URL, record, sender, true, tab);
       tab = opened.tab;
       await waitForLoginProbe(tab.id, CLE_ORIGIN, () => cleApiReady(tab.id), 45_000, opened.manual
