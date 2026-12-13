@@ -1036,7 +1036,11 @@ test("tasks and notices align their sidebars, filters, list headers and rows", a
     await page.setViewportSize({ width, height: 820 });
     const tasks = await layout("課題");
     expect(tasks).toMatchObject({ sidebar: Math.min(300, width / 4), heading: 58, all: 49, header: 40, aligned: true });
-    expect(await layout("掲示")).toEqual(tasks);
+    // Inline badges can add a fractional CSS pixel to the text line box.
+    const { height: taskHeight, ...taskLayout } = tasks;
+    const { height: noticeHeight, ...noticeLayout } = await layout("掲示");
+    expect(noticeLayout).toEqual(taskLayout);
+    expect(noticeHeight).toBeCloseTo(taskHeight, 0);
   }
 });
 
