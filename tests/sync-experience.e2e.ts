@@ -422,8 +422,12 @@ test("simultaneous tabs share the grade result instead of fetching it twice", as
 test("manual refresh becomes available when the rolling brake expires", async ({ page }) => {
   await page.clock.install();
   await setup(page, { auto: false, gradesAge: 120_000 });
+  // Seed before the first render reads refresh availability. Same-tab storage writes do not fire a storage event.
+  await page.addInitScript((key) => {
+    const manualRuns = Array(10).fill(Date.now() - 270_000);
+    localStorage.setItem(key, JSON.stringify({ grades: { retryAt: 0, failures: 0, manualRuns } }));
+  }, SYNC_STATE_KEY);
   await page.goto("/");
-  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ grades: { retryAt: 0, failures: 0, manualRuns: Array(10).fill(Date.now() - 270_000) } })), SYNC_STATE_KEY);
   await page.getByRole("button", { name: "成績", exact: true }).click();
   const refresh = page.getByRole("button", { name: "更新", exact: true });
   await expect(refresh).toBeDisabled();
