@@ -479,7 +479,9 @@ test("material download controls name the item and batch count", async ({ page }
   await page.goto("/");
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await page.getByRole("button", { name: /資料授業/ }).first().click();
-  await page.getByRole("tab", { name: "資料 20", exact: true }).click();
+  const materialsTab = page.getByRole("tab", { name: "資料 新着 1", exact: true });
+  await expect(materialsTab.locator("small")).toHaveText("1");
+  await materialsTab.click();
 
   await expect(page.getByRole("button", { name: "講義資料をダウンロード", exact: true })).toBeVisible();
   const batch = page.getByRole("button", { name: "20件の資料をすべてダウンロード", exact: true });
@@ -488,7 +490,7 @@ test("material download controls name the item and batch count", async ({ page }
   const files = page.locator(".course-materials");
   const toolbar = files.locator(".materials-toolbar");
   await expect(toolbar).not.toContainText(/件|取得日時|容量不明/);
-  await expect(files.getByText("NEW", { exact: true })).toHaveCount(1);
+  await expect(files.getByText("新着", { exact: true })).toHaveCount(1);
   const controls = toolbar.locator(":scope > *");
   await expect(controls).toHaveCount(3);
   expect(await controls.evaluateAll(items => new Set(items.map(item => item.getBoundingClientRect().top)).size)).toBe(1);
@@ -503,12 +505,12 @@ test("material download controls name the item and batch count", async ({ page }
   await files.locator(".materials-list").evaluate(el => { el.scrollTop = el.scrollHeight; });
   expect((await toolbar.boundingBox())!.y).toBe(top);
   expect(await files.locator(".materials-list").evaluate(el => el.scrollTop)).toBeGreaterThan(0);
-  const first = files.locator(".material-info").first();
+  const first = files.locator(".material-info").filter({ hasText: "講義資料" });
   await expect(first.locator("strong")).toHaveText("講義資料");
   await expect(first.locator("strong")).toHaveAttribute("title", "lecture.pdf");
   await expect(first).not.toContainText("lecture.pdf");
   await expect(first.locator("small")).toHaveText(/PDF · .+ · 1 KB/);
-  const duplicate = files.locator(".material-info").nth(1);
+  const duplicate = files.locator(".material-info").first();
   await expect(duplicate.locator("strong")).toContainText("exercise-1");
   await expect(duplicate.locator("span")).toHaveCount(0);
   await expect(duplicate.locator("small")).toContainText("PDF · ");
@@ -601,10 +603,14 @@ test("unknown assignment evidence stays unfinished and legacy grades remain visi
   await page.getByRole("button", { name: "授業", exact: true }).click();
   await page.getByRole("button", { name: /基礎神経科学/ }).first().click();
   const detail = page.locator(".desktop-course-detail");
+  await expect(detail.getByRole("tab", { name: /^連絡/ })).toHaveAttribute("aria-selected", "true");
+  await detail.getByRole("tab", { name: "課題 0" }).click();
+  await detail.locator(".past-tasks summary").click();
   const unknown = detail.getByRole("link", { name: /確認が必要な合成課題/ });
   await expect(unknown).toBeVisible();
   await expect(unknown.locator(".task-submission")).toHaveText("状態不明");
-  await expect(unknown.locator(".task-due")).toContainText("期限超過");
+  await expect(unknown.locator(".task-due")).not.toContainText("期限超過");
+  await detail.locator(".task-archive summary").click();
   await expect(detail.getByRole("link", { name: /保存済みの合成成績/ })).toContainText("18/20");
 });
 
@@ -641,17 +647,22 @@ test("course tabs keep timetable and changes visible, merge communications, and 
   expect(rows[1].left).toBe(rows[0].left);
   expect(rows[1].top).toBeGreaterThan(rows[0].top);
   const detail = page.locator(".desktop-course-detail");
-  await expect(detail.getByRole("tab", { name: "課題 2" })).toHaveAttribute("aria-selected", "true");
+  await expect(detail.getByRole("tab", { name: "課題 1" })).toHaveAttribute("aria-selected", "true");
   await expect(detail.getByRole("link", { name: /取り組むレポート/ })).toBeVisible();
+  await expect(detail.locator(".task-archive")).not.toHaveAttribute("open");
+  await detail.locator(".task-archive summary").click();
   await expect(detail.getByRole("link", { name: /完了したレポート/ })).toBeVisible();
-  await detail.getByRole("tab", { name: "課題 2" }).focus();
+  await detail.getByRole("tab", { name: "課題 1" }).focus();
   await page.keyboard.press("ArrowRight");
-  await expect(detail.getByRole("tab", { name: "連絡 3" })).toBeFocused();
+  const unreadTab = detail.getByRole("tab", { name: "連絡 未読 3" });
+  await expect(unreadTab).toBeFocused();
+  await expect(unreadTab.locator("small")).toHaveText("3");
+  await expect(detail.locator(".desktop-course-links a").first().locator("svg.external-link-icon")).toBeVisible();
   await expect(detail.getByText("基礎神経科学 KOAN掲示", { exact: true })).toBeVisible();
   await expect(detail.getByText("CLEからの授業連絡", { exact: true })).toBeVisible();
   await expect(detail.locator(".course-current-changes")).toContainText("休講");
   await expect(detail.locator(".course-current-changes")).not.toContainText("補講");
-  await expect(detail.getByRole("link", { name: /^CLE ↗/ })).toBeVisible();
+  await expect(detail.getByRole("link", { name: /^CLE\s*（新しいタブで開きます）/ })).toBeVisible();
   const secondCourse = page.getByRole("button", { name: "統計学" });
   await secondCourse.click();
   await expect(detail.getByRole("heading", { name: "統計学", exact: true })).toBeFocused();
@@ -933,7 +944,7 @@ test("academic links and known notices navigate without waiting for auth probes"
     await popup.close();
   };
   await page.getByRole("button", { name: "設定", exact: true }).click();
-  await open(() => page.getByRole("link", { name: /^CLE ↗/ }).click(), "https://www.cle.osaka-u.ac.jp/ultra/messages");
+  await open(() => page.getByRole("link", { name: /^CLE\s*（新しいタブで開きます）/ }).click(), "https://www.cle.osaka-u.ac.jp/ultra/messages");
   await page.getByRole("button", { name: "ホーム", exact: true }).click();
   await open(() => page.getByRole("region", { name: "連絡", exact: true }).getByRole("button", { name: /基礎神経科学 KOAN掲示/ }).click(), value.koan.notices[0].href);
   await page.getByRole("button", { name: "掲示", exact: true }).click();
@@ -1228,7 +1239,7 @@ test("both switch labels wait for storage and retain the saved value on failure"
   }
 });
 
-test("stale assignments stay distinguishable from fresh messages and notices show the manual cooldown", async ({ page }) => {
+test("stale assignments stay distinguishable from fresh messages and notices allow immediate manual updates", async ({ page }) => {
   const value = fixture();
   value.cle.tasksUpdatedAt = new Date(Date.now() - 60 * 60_000).toISOString();
   await seed(page, value);
@@ -1241,7 +1252,8 @@ test("stale assignments stay distinguishable from fresh messages and notices sho
   await expect(row("CLEメッセージ")).not.toContainText("要更新");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "掲示", exact: true }).click();
-  await expect(page.locator(".update-group > button")).toContainText("更新可能時刻");
+  await expect(page.locator(".update-group > button")).toBeEnabled();
+  await expect(page.locator(".update-group > button")).toHaveAccessibleName("更新");
 });
 
 test("selective cache removal keeps the timetable and the current settings view", async ({ page }) => {

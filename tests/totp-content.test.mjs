@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const source = readFileSync("public/auth-content.js", "utf8");
 const envelope = (values = {}) => ({ ok: true, code: "123456", attemptId: "first", validFrom: 34_000, validUntil: 56_000, autoSubmit: true, ...values });
 async function settle() { for (let i = 0; i < 80; i++) await Promise.resolve(); }
-function content({ readyState, onMessage, request = async () => envelope(), check, inputEvent, registration = false, protocol = "chrome-extension:" } = {}) {
+function content({ prompt = "認証コード", readyState, onMessage, request = async () => envelope(), check, inputEvent, registration = false, protocol = "chrome-extension:" } = {}) {
   const timers = [], listeners = {}, stored = new Map();
   class Element {
     click = vi.fn();
@@ -35,7 +35,7 @@ function content({ readyState, onMessage, request = async () => envelope(), chec
     setTimeout: (fn, delay) => { timers.push({ fn, delay }); } }; window.top = window;
   const context = vm.createContext({ URL, Date, crypto: webcrypto, Uint32Array, window, Event: class {}, HTMLElement: Element, HTMLInputElement: Input,
     location, sessionStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-    document: { readyState, title: "synthetic", body: { textContent: "認証コード", innerText: registration ? `手動入力コード：${"A".repeat(16)}` : "認証コード" },
+    document: { readyState, title: "synthetic", body: { textContent: prompt, innerText: registration ? `手動入力コード：${"A".repeat(16)}` : "認証コード" },
       getElementById: key => key === "koan-plus-mfa-banner" ? button : key === "registerButton" ? register : !registration && key === "OTP_CODE" ? input : null,
       querySelector: key => key.includes('name="viewId"') ? view : registration && key.includes('name="totpCode"') ? input : key.includes(".Btn1Def") ? button : null,
       querySelectorAll: () => [button], contains: () => true },
@@ -48,6 +48,13 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(40_0
 afterEach(() => vi.useRealTimers());
 
 describe("content-side TOTP timing", () => {
+  it("recognizes the named OTP field even before its prompt appears", async () => {
+    const f = content({ prompt: "" });
+    await settle();
+    expect(f.input.value).toBe("123456");
+    expect(f.button.click).toHaveBeenCalledOnce();
+  });
+
   it("checks the attempt before input and immediately before clicking", async () => {
     const f = content(); await settle();
     expect(f.input.value).toBe("123456"); expect(f.button.click).toHaveBeenCalledOnce();

@@ -96,6 +96,12 @@ async function run(h: ReturnType<typeof fixture>, previous = h.previous, read = 
   if ("error" in result) throw result.error;
   return result.value;
 }
+async function interruptAfterTwelve(h: ReturnType<typeof fixture>) {
+  h.latency = 15_000;
+  const result = await run(h);
+  h.latency = 0;
+  return result;
+}
 async function resume(h: ReturnType<typeof fixture>, read = refreshSnapshot) {
   await vi.advanceTimersByTimeAsync(10 * 60_000 + 1);
   h.requests.length = 0;
@@ -156,7 +162,7 @@ describe("bulletin page checkpoints", () => {
 
   it("resumes a capped genre after module reconstruction without replaying its saved middle pages", async () => {
     const h = fixture(pages(14));
-    const first = await run(h);
+    const first = await interruptAfterTwelve(h);
     expect(first).toMatchObject({ snapshotComplete: false, snapshotState: "partial" });
     expect(h.requests).toHaveLength(13);
     expect(loadCache<KoanData>()!.snapshotGenres![genre].cursor?.nextPage).toBe(13);
@@ -174,7 +180,7 @@ describe("bulletin page checkpoints", () => {
 
   it("restarts from the already-read head after an insertion without increasing the requests of a fresh scan", async () => {
     const h = fixture(pages(14), oldCache([item("obsolete")]));
-    await run(h);
+    await interruptAfterTwelve(h);
     expect(loadCache<KoanData>()!.notices.some(value => value.title.endsWith("obsolete"))).toBe(true);
     h.rows.unshift(["new-head"]);
     const result = await resume(h);
@@ -187,7 +193,7 @@ describe("bulletin page checkpoints", () => {
 
   it("reuses a shifted boundary when restarting the pass and confirms deletions only at the stable end", async () => {
     const h = fixture(pages(14), oldCache([item("obsolete")]));
-    await run(h);
+    await interruptAfterTwelve(h);
     h.rows.splice(5, 0, ["inserted-middle"]);
     h.writes.length = 0;
     const result = await resume(h);
@@ -278,7 +284,7 @@ describe("bulletin page checkpoints", () => {
   it("keeps partial cache rows even above the ordinary retention limit", async () => {
     const old = Array.from({ length: 5000 }, (_, index) => item("saved-" + index));
     const h = fixture(pages(14), oldCache(old));
-    const result = await run(h);
+    const result = await interruptAfterTwelve(h);
     expect(result.snapshotState).toBe("partial");
     expect(result.notices).toHaveLength(5012);
     expect(loadCache<KoanData>()!.notices).toHaveLength(5012);
@@ -305,7 +311,7 @@ describe("bulletin page checkpoints", () => {
 
   it("charges opaque-link bridging to the same budget instead of adding validation requests", async () => {
     const h = fixture(pages(14)); h.opaque = true;
-    await run(h);
+    await interruptAfterTwelve(h);
     const result = await resume(h);
     expect(result.snapshotComplete).toBe(true);
     expect(h.requests.map(value => value.page)).toEqual([0, ...Array.from({ length: 14 }, (_, index) => index + 1)]);
@@ -325,7 +331,7 @@ describe("bulletin page checkpoints", () => {
 
   it("keeps session keys out of fallback identities and resumes after a synthetic flow changes", async () => {
     const h = fixture(pages(14)); h.fallback = true;
-    const first = await run(h);
+    const first = await interruptAfterTwelve(h);
     expect(JSON.stringify(first.snapshotGenres![genre].cursor)).not.toMatch(/flowExecution|synthetic-first/);
     h.flow = "synthetic-second";
     const result = await resume(h);
@@ -354,12 +360,12 @@ describe("bulletin page checkpoints", () => {
     expect(result.notices).toHaveLength(2);
   });
 
-  it("does not expand the old twelve-new-page budget when legacy completion metadata is absent", async () => {
-    const h = fixture(pages(14), oldCache(pages(14).flat().map(id => item(id))));
+  it("completes fourteen new pages when legacy completion metadata is absent", async () => {
+    const h = fixture(pages(14));
     delete h.previous.snapshotComplete;
     const result = await run(h);
-    expect(h.requests.filter(value => value.genre === genre)).toHaveLength(12);
-    expect(result.snapshotGenres![genre]).toMatchObject({ state: "partial", cursor: { nextPage: 13 } });
+    expect(h.requests.filter(value => value.genre === genre)).toHaveLength(14);
+    expect(result.snapshotGenres![genre]).toMatchObject({ state: "ready", count: 14 });
   });
 
   it("does not infer an empty list from a notice title containing an empty-result phrase", async () => {
@@ -387,7 +393,7 @@ it("preserves a concurrent light update when the first board request fails", asy
 it("stops bridging immediately if an opaque continuation shrinks during verification", async () => {
   const h = fixture(pages(14));
   h.opaque = true;
-  await run(h);
+  await interruptAfterTwelve(h);
   h.rows = [["synthetic-1"], ["replacement"]];
   const result = await resume(h);
   expect(h.requests.map(request => request.page)).toEqual([0, 1, 2]);

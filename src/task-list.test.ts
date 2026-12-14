@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { CleTask } from "./cle";
-import { prepareTaskList, filterTaskList, homeTasks, type TaskStatusFilter, updateFirstSeen, isNewUndated, selectTasks, taskStatus } from "./task-list";
+import { prepareTaskList, filterTaskList, homeTasks, isNewGrade, type TaskStatusFilter, updateFirstSeen, isNewUndated, selectTasks, taskStatus } from "./task-list";
 
 function taskList(tasks: CleTask[], options: Parameters<typeof prepareTaskList>[1] & {
   status: TaskStatusFilter; courseId: string | null;
@@ -26,7 +26,7 @@ it("keeps due dates and submission evidence independent", () => {
   expect(taskStatus(tasks[3])).toBe("状態不明");
   expect(taskStatus(entry("照会済み", "期限切れ", dated(18), dated(19)))).toBe("未着手");
   const list = taskList(tasks, { now, status: "all", courseId: null, query: "", seen: {} }, String);
-  expect(list.sections.map(section => section.rows)).toEqual([[tasks[5], tasks[4]], [tasks[3]], [tasks[0], tasks[1]]]);
+  expect(list.sections.map(section => section.rows)).toEqual([[tasks[5], tasks[4]], [tasks[0], tasks[1]]]);
   expect(list.summary.next).toBe(Date.parse(dated(19)));
   expect(list.summary.recent).toBe(Date.parse(dated(18)));
 });
@@ -57,7 +57,7 @@ it("orders courses by next deadline, overdue, undated and completed, retaining z
   const rows = tasks.map((task, i) => ({ ...task, courseId: String(i), courseName: "FEDCBA"[i] }));
   const options = { now, courseId: "2", status: "all" as const, query: "", seen: {} };
   const list = taskList(rows, options, String);
-  expect(list.courses.map(item => item.name)).toEqual(["A", "B", "C", "E", "F", "D"]);
+  expect(list.courses.map(item => item.name)).toEqual(["A", "B", "E", "F", "C", "D"]);
   expect(list.sections).toEqual([]);
   expect(list.results).toEqual([]);
   expect(taskList(rows, { ...options, status: "done" }, String).sections).toEqual([{ group: null, rows: [rows[2]] }]);
@@ -71,15 +71,15 @@ it("combines course and status while counting all search matches in each scope",
   const rows = [...tasks, ...other];
   const options = { now, courseId: "course", query: "", seen: { "other:期限なし": now } };
   const list = taskList(rows, { ...options, status: "all" }, String);
-  expect(list.allSummary).toMatchObject({ count: 10, fresh: 1 });
+  expect(list.allSummary).toMatchObject({ count: 8, fresh: 1 });
   expect(list.summary).toBe(list.course);
-  expect(list.summary).toMatchObject({ count: 5, fresh: 0 });
-  expect(list.sections.map(section => section.group)).toEqual(["upcoming", "overdue", "undated"]);
-  expect(list.results).toEqual([tasks[5], tasks[4], tasks[3], tasks[0], tasks[1]]);
+  expect(list.summary).toMatchObject({ count: 4, fresh: 0 });
+  expect(list.sections.map(section => section.group)).toEqual(["upcoming", "undated"]);
+  expect(list.results).toEqual([tasks[5], tasks[4], tasks[0], tasks[1]]);
   for (const status of ["upcoming", "overdue", "undated", "done"] as const) {
     const filtered = taskList(rows, { ...options, status }, String);
     expect(filtered.sections).toEqual([{ group: null, rows: list.summary.groups[status] }]);
-    expect(filtered.summary.count).toBe(5);
+    expect(filtered.summary.count).toBe(4);
   }
   const search = taskList(rows, { ...options, query: "演習", status: "upcoming" }, String);
   expect(search.allSummary.count).toBe(4);
@@ -92,7 +92,7 @@ it("baselines existing tasks, expires new undated work and prunes removed keys",
   expect(isNewUndated(tasks[0], initial, now)).toBe(false);
   const added = { ...tasks[0], courseId: "another" };
   const seen = updateFirstSeen([added], initial, now);
-  expect(seen).toEqual({ "another:期限なし": now });
+  expect(seen).toEqual({ "another:期限なし": now, "@grades": 1 });
   const week = 7 * 86400000;
   expect(isNewUndated(added, updateFirstSeen([added], seen, now + week), now + week)).toBe(true);
   expect(isNewUndated(added, seen, now + week + 1)).toBe(false);
@@ -152,11 +152,46 @@ it("keeps the home preview stable across ties, closed tasks and unseen rows beyo
   const closed = { ...tasks[5], release: { checkedAt: dated(17), end: now } };
   const rows = [closed, ...Array.from({ length: 50 }, (_, i) => entry(String(i), "未着手", null)), ...tasks.slice(0, 5)];
   const seen = { "course:49": now };
-  const sorted = selectTasks(rows.filter(task => task !== tasks[2] && task !== closed), { now, seen });
+  const sorted = selectTasks(rows.filter(task => task !== tasks[2] && task !== tasks[3] && task !== closed), { now, seen });
   for (const limit of [0, 1, 3, 6, 100]) {
     expect(homeTasks(rows, now, seen, limit)).toEqual({
-      pendingTasks: [...sorted, closed].slice(0, limit), undated: 52, fresh: 1,
+      pendingTasks: sorted.slice(0, limit), undated: 52, fresh: 1, count: 53, blocked: 1, overdue: 0, uncertain: 1,
     });
   }
   expect(homeTasks(rows, now - 1, seen, 1).pendingTasks).toEqual([closed]);
+});
+
+it("keeps expired unknowns searchable without counting them as pending", () => {
+  const past = entry("過去", "状態不明", dated(18));
+  const old = entry("過去の未着手", "未着手", new Date(now - 31 * 86400000).toISOString());
+  const draft = entry("下書き", "一時保存", dated(18));
+  const rows = [past, draft, old];
+  expect(homeTasks(rows, now, {}, 6).pendingTasks).toEqual([draft]);
+  const options = { now, courseId: null, query: "過去", seen: {} };
+  const list = taskList(rows, { ...options, status: "overdue" }, String);
+  expect(list.results).toEqual([past, old]);
+  expect(list.summary.count).toBe(0);
+  expect(list.courses[0].count).toBe(0);
+});
+
+it("flags a newly observed grade for one week without marking imported grades as new", () => {
+  const graded = { ...tasks[2], status: "採点済み" as const };
+  expect(isNewGrade(graded, updateFirstSeen([graded], null, now), now)).toBe(false);
+  const baseline = updateFirstSeen([tasks[2]], null, now);
+  const next = updateFirstSeen([graded], baseline, now);
+  expect(isNewGrade(graded, next, now)).toBe(true);
+  expect(isNewGrade(graded, updateFirstSeen([graded], next, now + 1), now + 7 * 86400000 + 1)).toBe(false);
+});
+
+it("keeps closed, restricted and scheduled tasks accessible outside pending totals", () => {
+  const rows = [
+    ...[{ start: now + 1 }, { end: now }, { restricted: true }].map((release, index) =>
+      ({ ...tasks[5], id: String(index), release: { ...release, checkedAt: dated(17) } })),
+    tasks[4], tasks[5],
+  ];
+  const options = { now, courseId: null, query: "", seen: {} };
+  const list = taskList(rows, { ...options, status: "blocked" }, String);
+  expect(list.results).toEqual(rows.slice(0, 3));
+  expect(list.summary).toMatchObject({ count: 2, uncertain: 1 });
+  expect(homeTasks(rows, now, {}, 1)).toMatchObject({ pendingTasks: [tasks[5]], count: 2, blocked: 3, uncertain: 1 });
 });

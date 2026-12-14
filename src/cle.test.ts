@@ -13,7 +13,7 @@ import {
   MATERIALS_CACHE_MAX_COURSES,
   persistMaterialCache,
   retainMaterialCache,
-  refreshCle,
+  refreshCle, refreshCourseTaskStatuses,
   createCleCourseResolver,
   resolveActiveCleCourses,
   registeredCleIds,
@@ -692,9 +692,9 @@ describe("fetchMessages", () => {
 
     expect(result.complete).toBe(false);
     expect(result.warning).toContain("上限");
-    expect(result.messages).toHaveLength(8);
-    expect(new URL(result.nextPage || "").searchParams.get("offset")).toBe("800");
-    expect(sendMessage).toHaveBeenCalledTimes(8);
+    expect(result.messages).toHaveLength(100);
+    expect(new URL(result.nextPage || "").searchParams.get("offset")).toBe("10000");
+    expect(sendMessage).toHaveBeenCalledTimes(100);
   });
 
   it("persists the verified recovery source when the budget ends", async () => {
@@ -705,9 +705,9 @@ describe("fetchMessages", () => {
         sendMessage: vi.fn(async (message: any) => {
           const offset = Number(new URL(message.request.url).searchParams.get("offset"));
           offsets.push(offset);
-          const nextPage = offset < 7
+          const nextPage = offset < 99
             ? `/learn/api/v1/messages/summary?offset=${offset + 1}&limit=100`
-            : "/learn/api/v1/messages/summary?offset=7&limit=100";
+            : "/learn/api/v1/messages/summary?offset=99&limit=100";
           return {
             ok: true,
             response: {
@@ -729,10 +729,10 @@ describe("fetchMessages", () => {
 
     const result = await fetchMessages();
 
-    expect(offsets).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(offsets).toEqual(Array.from({ length: 100 }, (_, i) => i));
     expect(result.complete).toBe(false);
     expect(result.reason).toBe("budget");
-    expect(new URL(result.nextPage || "").searchParams.get("offset")).toBe("7");
+    expect(new URL(result.nextPage || "").searchParams.get("offset")).toBe("99");
     expect(result.warning).toContain("上限");
   });
 
@@ -802,16 +802,15 @@ describe("fetchMessages", () => {
     const first = await fetchMessages();
     const second = await fetchMessages(undefined, first.messages, undefined, first.nextPage);
 
-    expect(offsets.slice(0, 8)).toEqual([0, 100, 200, 300, 400, 500, 600, 700]);
-    expect(offsets.slice(8)).toEqual([800, 900, 1000, 1100, 1200, 1300, 1400, 1500]);
+    expect(offsets).toEqual(Array.from({ length: 200 }, (_, i) => i * 100));
     expect(second.messages.map((message) => message.courseId)).not.toContain("new-head");
     expect(second.messages.map((message) => message.courseId)).toContain("course-800");
-    expect(new URL(second.nextPage || "").searchParams.get("offset")).toBe("1600");
+    expect(new URL(second.nextPage || "").searchParams.get("offset")).toBe("20000");
     expect(second.complete).toBe(false);
     expect(second.pendingCount).toBe(1);
   });
 
-  it("keeps the previous middle pages when a resumed scan finishes", async () => {
+  it("finishes all nine message pages in one refresh", async () => {
     vi.stubGlobal("window", globalThis);
     vi.stubGlobal("chrome", {
       runtime: {
@@ -831,13 +830,11 @@ describe("fetchMessages", () => {
       },
     });
 
-    const first = await fetchMessages();
-    expect(first.complete).toBe(false);
-    const second = await fetchMessages(undefined, first.messages, undefined, first.nextPage);
-    const ids = second.messages.map((message) => message.courseId);
+    const result = await fetchMessages();
+    const ids = result.messages.map((message) => message.courseId);
 
-    expect(second.complete).toBe(true);
-    expect(second.nextPage).toBeNull();
+    expect(result.complete).toBe(true);
+    expect(result.nextPage).toBeNull();
     expect(ids).toEqual([
       "course-0",
       "course-100",
@@ -849,7 +846,7 @@ describe("fetchMessages", () => {
       "course-700",
       "course-800",
     ]);
-    expect(second.messages.find((message) => message.courseId === "course-0")?.unreadCount).toBe(1);
+    expect(result.messages.find((message) => message.courseId === "course-0")?.unreadCount).toBe(1);
   });
 
   it("resets the cursor after a complete scan", async () => {
@@ -931,7 +928,7 @@ describe("fetchMessages", () => {
 
     expect(result.messagesComplete).toBe(false);
     expect(result.messagesPendingCount).toBe(1);
-    expect(result.messagesNextPage).toContain("offset=800");
+    expect(result.messagesNextPage).toContain("offset=10000");
     expect(result.warnings?.some((warning) => warning.includes("次回は続き"))).toBe(true);
     expect(values.get("koan-plus-cle-messages-failure-v1")).toBeUndefined();
   });
@@ -1055,7 +1052,7 @@ describe("fetchMessages", () => {
 
     expect(result.messagesComplete).toBe(false);
     expect(result.messagesPendingCount).toBe(1);
-    expect(result.messagesNextPage).toContain("offset=800");
+    expect(result.messagesNextPage).toContain("offset=10000");
     expect(result.warnings?.some((warning) => warning.includes("次回は続き"))).toBe(true);
   });
 
@@ -1355,6 +1352,18 @@ describe("fetchMessages", () => {
 });
 
 describe("isCleCacheFresh", () => {
+  it("waits for the earliest announcement retry even without a successful timestamp", () => {
+    vi.useFakeTimers();
+    const now = new Date().toISOString();
+    const data = { ...EMPTY_CLE_DATA, coursesUpdatedAt: now, tasksUpdatedAt: now,
+      messagesUpdatedAt: now, taskStatusesUpdatedAt: now, announcementsPendingCount: 1,
+      announcementCourses: { synthetic: { announcements: [], updatedAt: null, failureCount: 1, nextRetryAt: Date.now() + 90_000 } } };
+    expect(isCleCacheFresh(data)).toBe(true);
+    expect(isCleCacheFresh({ ...data, announcementsPendingCount: 2 })).toBe(false);
+    vi.advanceTimersByTime(90_000);
+    expect(isCleCacheFresh(data)).toBe(false);
+  });
+
   it("keeps a cache stale while announcement or task-status batches remain", () => {
     const now = new Date().toISOString();
     const base = {
@@ -1613,6 +1622,7 @@ describe("resolveActiveCleCourses", () => {
     for (const courses of [[child, parent], [parent, child]]) {
       expect(createCleCourseResolver(courses)(active, "detail")).toBe(parent);
       expect(resolveActiveCleCourses(courses, [active])).toEqual([parent]);
+      expect(resolveActiveCleCourses(courses, [{ ...active, title: "【取消】合成科目" }])).toEqual([]);
       expect([...registeredCleIds(courses, [active])]).toEqual(["parent"]);
     }
   });
@@ -1774,7 +1784,18 @@ describe("selectTaskStatusTargets", () => {
     ...overrides,
   });
 
-  it("rotates forced refreshes instead of checking the same first 12 tasks", () => {
+  it("keeps the six-hour submitted TTL outside current registrations and the date window", () => {
+    const now = Date.now();
+    const old = { status: "提出済み" as const, dueAt: new Date(now - 31 * 86400000).toISOString(),
+      statusUpdatedAt: new Date(now - 6 * 3600000 + 1).toISOString() };
+    const options = { now, manual: true, force: false, activeCourseIds: new Set(["active"]) };
+    const tasks = [task(1, old), task(2, { ...old, courseId: "active" }),
+      task(3, { ...old, dueAt: new Date(now).toISOString() }), task(4, { ...old, dueAt: null })];
+    expect(selectTaskStatusTargets(tasks, options).targets.map(t => t.id).sort()).toEqual(["task-02", "task-03"]);
+    expect(selectTaskStatusTargets(tasks, { ...options, now: now + 1 }).targets).toHaveLength(4);
+  });
+
+  it("checks every eligible task on forced refresh", () => {
     const tasks = Array.from({ length: 15 }, (_, index) => task(index));
     const first = selectTaskStatusTargets(tasks, {
       force: true,
@@ -1787,24 +1808,11 @@ describe("selectTaskStatusTargets", () => {
       now: Date.UTC(2026, 6, 28),
     });
 
-    expect(first.targets).toHaveLength(12);
-    expect(second.targets.map((item) => item.id)).toEqual([
-      "task-12",
-      "task-13",
-      "task-14",
-      "task-00",
-      "task-01",
-      "task-02",
-      "task-03",
-      "task-04",
-      "task-05",
-      "task-06",
-      "task-07",
-      "task-08",
-    ]);
+    expect(first.targets).toHaveLength(15);
+    expect(second.targets).toEqual(first.targets);
   });
 
-  it("limits normal refreshes to six stale tasks", () => {
+  it("selects all stale tasks on normal refresh", () => {
     const selection = selectTaskStatusTargets(
       Array.from({ length: 10 }, (_, index) => task(index)),
       {
@@ -1813,7 +1821,7 @@ describe("selectTaskStatusTargets", () => {
       },
     );
 
-    expect(selection.targets).toHaveLength(6);
+    expect(selection.targets).toHaveLength(10);
   });
 
   it("rechecks graded scores after seven days but not before", () => {
@@ -2103,6 +2111,130 @@ describe("CLE status lookup", () => {
       studentRow(`individual-${index}`, { displayGrade: null, submissionStatus: { status: "DRAFT" } }));
   }
 
+  it("checks all historical assignments for enrolled courses and reuses them on open", async () => {
+    const dueDate = new Date(Date.now() - 60 * 86400000).toISOString();
+    const { paths, run } = stubGradebookCourses(2, () =>
+      [studentRow("graded"), unopened("missed"), ...individualRows(19)].map(row =>
+        ({ ...row, column: { ...row.column, dueDate } })));
+    const result = await run();
+    expect(result.tasks.find(task => task.id === "graded")).toMatchObject({ status: "採点済み", score: 0 });
+    expect(result.tasks.find(task => task.id === "missed")?.status).toBe("期限切れ");
+    expect(result.tasks.filter(task => task.status === "一時保存")).toHaveLength(38);
+    const getTab = vi.fn(async () => 1);
+    expect(await refreshCourseTaskStatuses(result,
+      { code: "640000", title: "架空科目 0", year: "2026" }, getTab, new AbortController().signal)).toBeUndefined();
+    expect(getTab).not.toHaveBeenCalled();
+    expect(new Set(paths().filter(path => path.endsWith("/attempts"))).size).toBe(38);
+  });
+
+  it("stops on account changes and when the task tab closes", async () => {
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(1).map(row => ({
+      ...row, column: { ...row.column, dueDate: new Date(Date.now() - 60 * 86400000).toISOString() },
+    })));
+    const data = await run();
+    data.tasks[0].status = "状態不明";
+    delete data.tasks[0].statusUpdatedAt;
+    const registration = { code: "640000", title: "架空科目 0", year: "2026" };
+    const controller = new AbortController();
+    const requests = paths().length;
+    await expect(refreshCourseTaskStatuses(data, registration, async () => {
+      controller.abort();
+      return 1;
+    }, controller.signal)).rejects.toThrow();
+    expect(paths()).toHaveLength(requests);
+    const switched = mockCleRequests(() => cleList([{ userId: "other-owner" }]));
+    await expect(refreshCourseTaskStatuses(data, registration, async () => 1, new AbortController().signal))
+      .rejects.toThrow("利用者");
+    expect(switched).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares the CLE lease and applies the dashboard brake to explicit course retries", async () => {
+    const storage = stubLocalStorage();
+    const { run } = stubGradebookCourses(1, () => individualRows(1));
+    const data = await run();
+    data.tasks[0].status = "状態不明";
+    delete data.tasks[0].statusUpdatedAt;
+    const registration = { code: "640000", title: "架空科目 0", year: "2026" };
+    const open = (getTab: () => Promise<number>, manual = false) =>
+      refreshCourseTaskStatuses(data, registration, getTab, new AbortController().signal, manual);
+    await expect(open(async () => {
+      await expect(refreshCle(data)).rejects.toThrow("別の画面");
+      throw new Error("synthetic offline");
+    })).rejects.toThrow("synthetic offline");
+    expect(storage.has("koan-plus-cle-refresh-lease-v1")).toBe(false);
+    const key = "koan-plus-sync-state-v1";
+    expect(storage.has(key)).toBe(false);
+    storage.set(key, JSON.stringify({ dashboard: { manualRuns: Array(9).fill(Date.now()) } }));
+    const getTab = vi.fn(async () => { throw new Error("synthetic offline"); });
+    await expect(open(getTab, true)).rejects.toThrow("synthetic offline");
+    expect(await open(getTab, true)).toBeUndefined();
+    expect(getTab).toHaveBeenCalledOnce();
+    expect(storage.has("koan-plus-cle-refresh-lease-v1")).toBe(false);
+  });
+
+  it("respects the retry window for inaccessible history", async () => {
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(1).map(row => ({
+      ...row, column: { ...row.column, dueDate: new Date(Date.now() - 60 * 86400000).toISOString() },
+    })), () => cleResponse({}, 403));
+    const open = (data: CleData) => refreshCourseTaskStatuses(data,
+      { code: "640000", title: "架空科目 0", year: "2026" }, async () => 1, new AbortController().signal);
+    const data = await run();
+    expect(data.tasks[0]).toMatchObject({ status: "状態不明", statusReadIssue: "permission" });
+    expect(await open(data)).toBeUndefined();
+    expect(paths().filter(path => path.endsWith("/attempts"))).toHaveLength(1);
+    const retry = await refreshCourseTaskStatuses(data,
+      { code: "640000", title: "架空科目 0", year: "2026" }, async () => 1, new AbortController().signal, true);
+    expect(retry?.failed).toBe(true);
+    expect(paths().filter(path => path.endsWith("/attempts"))).toHaveLength(2);
+  });
+
+  it("checks status and release bounds outside the window only for confirmed registrations", async () => {
+    stubLocalStorage();
+    const { memberships, paths, run } = stubGradebookCourses(15, index => {
+      const row = unopened("outside");
+      const dueDate = new Date(Date.now() + (index % 2 ? 45 : -60) * 86400000).toISOString();
+      return [{ ...row, column: { ...row.column, dueDate } }];
+    });
+    // A past course with the same timetable code must not expand the date window.
+    memberships[14].course.courseId = "2025-01-640014-TEST";
+    const first = await run();
+    expect(paths().filter(path => path.endsWith("/contents/ROOT/children"))).toHaveLength(14);
+    const confirmed = first.tasks.filter(task => task.courseId !== memberships[14].courseId);
+    expect(confirmed).toHaveLength(14);
+    expect(confirmed.every(task => task.statusUpdatedAt && task.release?.checkedAt)).toBe(true);
+    expect(paths().some(path => path.includes("/gradebook-course-14/"))).toBe(false);
+    expect(first.taskStatusActiveCourseIds?.slice().sort()).toEqual(confirmed.map(task => task.courseId).sort());
+    const pending = { ...first, taskStatusPendingCount: 1, tasks: [{ ...confirmed[0],
+      statusUpdatedAt: undefined, statusNextRetryAt: Date.now() + 60_000, release: undefined }] };
+    expect(isCleCacheFresh(pending)).toBe(true);
+    expect(isCleCacheFresh({ ...pending, tasks: [{ ...pending.tasks[0], statusNextRetryAt: 0 }] })).toBe(false);
+    const past = { ...confirmed[0], courseId: memberships[14].courseId, statusUpdatedAt: undefined, release: undefined };
+    const cached = await run({ ...first, tasks: [...first.tasks, past] });
+    expect(cached.tasks.find(task => task.courseId === past.courseId)).toEqual(past);
+    expect(paths().some(path => path.includes("/gradebook-course-14/"))).toBe(false);
+  });
+
+  it("does not schedule further attempts after a server limit", async () => {
+    stubLocalStorage();
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(36), () => cleResponse({}, 429));
+    const data = await run();
+    const count = paths().filter(path => path.endsWith("/attempts")).length;
+    expect(count).toBeGreaterThan(0);
+    expect(count).toBeLessThanOrEqual(8);
+    expect(data.taskStatusPendingCount).toBe(36);
+  });
+
+  it("does not displace current work with historical checks", async () => {
+    stubLocalStorage();
+    const dueDate = new Date(Date.now() - 60 * 86400000).toISOString();
+    const { paths, run } = stubGradebookCourses(1, () => individualRows(13).map((row, i) =>
+      i ? row : { ...row, column: { ...row.column, dueDate } }));
+    const result = await run();
+    expect(result.tasks.find(task => task.id === "individual-0")?.status).toBe("一時保存");
+    expect(paths().filter(path => path.endsWith("/attempts"))).toHaveLength(13);
+    expect(result.taskStatusPendingCount).toBe(0);
+  });
+
   it("finishes the five remaining attempts on first load without repeating the first six", async () => {
     stubLocalStorage();
     const { paths, run } = stubGradebookCourses(1, () => individualRows(11));
@@ -2116,23 +2248,23 @@ describe("CLE status lookup", () => {
     expect(isCleCacheFresh(result)).toBe(true);
   });
 
-  it("does not extend the first batch when a submission could not be verified", async () => {
+  it("continues independent checks after an ambiguous submission", async () => {
     stubLocalStorage();
     let calls = 0;
     const { run } = stubGradebookCourses(1, () => individualRows(11), () =>
       ++calls === 1 ? cleResponse({}) : cleList([{ status: "InProgress" }]));
     const result = await run();
-    expect(calls).toBe(6);
-    expect(result.taskStatusPendingCount).toBe(6);
+    expect(calls).toBe(11);
+    expect(result.taskStatusPendingCount).toBe(1);
     expect(result.warnings).toContain("課題状態: 1件の取得に失敗しました");
   });
 
-  it("resumes only the unverified assignments after a bounded first load", async () => {
+  it("verifies all seventeen assignments once and reuses the fresh results", async () => {
     const storage = stubLocalStorage();
     const { paths, run } = stubGradebookCourses(1, () => individualRows(17));
     const first = await run();
-    expect(first.taskStatusPendingCount).toBe(5);
-    expect(isCleCacheFresh(first)).toBe(false);
+    expect(first.taskStatusPendingCount).toBe(0);
+    expect(isCleCacheFresh(first)).toBe(true);
     storage.delete("koan-plus-cle-refresh-attempt-v1");
     const next = await run(first);
     expect(next).toMatchObject({ taskStatusPendingCount: 0, warnings: [] });
@@ -2145,7 +2277,8 @@ describe("CLE status lookup", () => {
     const storage = stubLocalStorage();
     const { memberships, paths, run } = stubGradebookCourses(1, () => individualRows(13));
     const first = await run();
-    expect(first.taskStatusPendingCount).toBe(1);
+    first.taskStatusPendingCount = 1;
+    delete first.tasks[0].statusUpdatedAt;
     memberships[0].userId = "synthetic-other-account";
     storage.delete("koan-plus-cle-refresh-attempt-v1");
     const start = paths().length;
@@ -2156,7 +2289,8 @@ describe("CLE status lookup", () => {
     expect(next.warnings?.join()).toContain("利用者");
   });
 
-  it.each([[6, false], [12, true]] as const)("caps individual attempts at %i when force is %s", async (limit, force) => {
+  it.each([false, true])("checks all individual attempts when force is %s", async force => {
+    const limit = 15;
     stubLocalStorage();
     const { paths, run } = stubGradebookCourses(3, (courseIndex) => [
       studentRow(`graded-${courseIndex}`),
@@ -2185,28 +2319,28 @@ describe("CLE status lookup", () => {
     expect(firstAttempts).toHaveLength(limit);
 
     if (force) {
-      expect(result.taskStatusCursor).toBe(12);
+      expect(result.taskStatusCursor).toBe(0);
       const next = await run(result, true);
       const nextAttempts = attemptPaths(paths().slice(firstReads.length));
-      expect(nextAttempts).toHaveLength(12);
+      expect(nextAttempts).toHaveLength(15);
       expect(new Set([...firstAttempts, ...nextAttempts]).size).toBe(15);
-      expect(next.taskStatusCursor).toBe(9);
+      expect(next.taskStatusCursor).toBe(0);
     }
   });
 
-  it("fetches announcements for at most 12 courses and resumes the remaining courses", async () => {
+  it("fetches all fourteen course announcements and reuses their cache", async () => {
     stubLocalStorage();
     const { paths, run } = stubGradebookCourses(14, () => []);
     const first = await run();
     const firstReads = paths();
     const announcementPaths = (reads: string[]) => reads.filter((path) => path.endsWith("/announcements"));
-    expect(first.announcementsPendingCount).toBe(2);
-    expect(announcementPaths(firstReads)).toHaveLength(12);
+    expect(first.announcementsPendingCount).toBe(0);
+    expect(announcementPaths(firstReads)).toHaveLength(14);
 
     const next = await run(first, true);
     expect(next.announcementsPendingCount).toBe(0);
     const remaining = announcementPaths(paths().slice(firstReads.length));
-    expect(remaining).toHaveLength(2);
+    expect(remaining).toHaveLength(0);
     expect(new Set([...announcementPaths(firstReads), ...remaining]).size).toBe(14);
   });
 

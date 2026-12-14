@@ -217,14 +217,6 @@ export async function clearDashboardRefresh() {
   await sendAuthMessage({ type: "auth-clear-dashboard-refresh" });
 }
 
-export async function claimDashboardRefresh() {
-  const response = await sendAuthMessage({ type: "auth-claim-dashboard-refresh" });
-  return {
-    allowed: response.allowed !== false,
-    retryAfterMs: Math.max(0, response.retryAfterMs || 0),
-  };
-}
-
 export type MfaSecrets = {
   configured: boolean;
   totpSecret?: string;
@@ -276,11 +268,15 @@ export async function checkLoginStatus(options?: {
   };
 }
 
-export async function checkTransferAccount(account: string) {
-  const response = await sendAuthMessage({ type: "auth-check-transfer", account });
+export async function checkTransferAccount(account: string, replace = false) {
+  const response = await sendAuthMessage({ type: "auth-check-transfer", account, replace });
   if (!("matches" in response) || response.matches !== true) throw new Error("個人IDを確認できませんでした。");
+  if (replace) {
+    if (!("replaceGeneration" in response) || typeof response.replaceGeneration !== "string") throw new Error("保存情報が変更されました。再確認してください。");
+    return response.replaceGeneration;
+  }
 }
 
-export function importTransfer(account: string, secret: string) {
-  return sendAuthMessage({ type: "auth-import-transfer", account, secret, consent: true });
+export function importTransfer(account: string, secret: string, replaceGeneration?: string) {
+  return sendAuthMessage({ type: "auth-import-transfer", account, secret, consent: true, replaceGeneration });
 }

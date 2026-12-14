@@ -14,9 +14,10 @@ test("ぽけはんのQRを端末内で読み、確認後だけ保存する", asy
     const state = (window as any).cameraTest = { writes: 0, stopped: 0, starts: 0 };
     Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: {
       sendMessage: async (message: any) => {
-        if (message.type === "auth-check-transfer") return { ok: true, matches: message.account === "demo" };
+        if (message.type === "auth-check-transfer") return { ok: true, matches: message.account === "demo", replaceGeneration: message.replace ? "checked" : undefined };
         if (message.type === "auth-import-transfer") {
           if (!message.consent || message.secret !== secret || message.account !== "demo") return { ok: false };
+          if (state.writes && message.replaceGeneration !== "checked") return { ok: false };
           state.writes++;
         }
         if (message.type === "auth-get-secrets") return { ok: true, configured: !!state.writes, totpSecret: state.writes ? secret : "" };
@@ -74,7 +75,12 @@ test("ぽけはんのQRを端末内で読み、確認後だけ保存する", asy
   await page.screenshot({ path: info.outputPath("registered.png") });
   await button("再設定").click();
   await expect(button("登録情報を削除")).toBeVisible();
-  await page.keyboard.press("Escape");
+  await button("ぽけはんのQRコードを読み取る").click();
+  await expect(page.getByText(/以前の一時解除コードを削除/)).toBeVisible();
+  expect(await counts()).toMatchObject({ writes: 1 });
+  await save.click();
+  await expect(button("再設定")).toBeVisible();
+  expect(await counts()).toMatchObject({ writes: 2, stopped: 3 });
   await page.getByRole("tab", { name: "データ管理" }).click();
   await expect(button("キャッシュを削除")).toBeVisible();
   await page.screenshot({ path: info.outputPath("data.png") });

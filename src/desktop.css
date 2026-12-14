@@ -558,7 +558,7 @@
 }
 .communication-item { grid-template-columns: minmax(0, 1fr) auto 20px; }
 .home-content > section:not(.desktop-course-detail) .desktop-list-row,
-.home-content .undated-link {
+.home-content .task-shortcut {
   padding-inline: clamp(18px, 2.65vw, 40px);
 }
 .row-subject { min-width: 0; overflow-wrap: anywhere; }
@@ -566,7 +566,14 @@
 .row-subject > small { display: block; color: var(--text-muted); margin-top: 4px; font-size: var(--fs-label); }
 .row-subject em { color: var(--accent); font-style: normal; font-size: var(--fs-label); font-weight: 700; margin-inline-end: 8px; }
 .daily-row em { display: inline-block; margin-inline: 8px 0; }
-.destination-icon { justify-self: end; color: var(--text-muted); margin-inline-start: 6px; }
+.destination-icon { display: inline-flex; align-items: center; justify-self: end; color: var(--text-muted); }
+.external-link-icon { flex: none; vertical-align: middle; }
+:is(.official-links, .desktop-course-links) a .external-link-icon {
+  margin-inline-start: 5px;
+  width: 14px;
+  height: 14px;
+}
+:is(a, button):is(:hover, :focus-visible) .external-link-icon { color: var(--genre-text); }
 .task-due { font-variant-numeric: tabular-nums; }
 .task-due-attention { color: var(--accent); }
 .task-due small { display: block; font-size: var(--fs-label); margin-top: 2px; }
@@ -777,6 +784,19 @@
   line-height: inherit;
   font-variant-numeric: tabular-nums;
 }
+.desktop-course-detail .pane-tabs small[data-count] {
+  min-width: 20px;
+  padding-inline: 5px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.desktop-course-detail .pane-tabs small[data-highlight] {
+  background: var(--genre-text);
+  color: var(--bg-elevated);
+}
 .course-scroll-panel {
   flex: 1 0 85px;
   animation: content-reveal 120ms var(--motion-ease);
@@ -820,7 +840,7 @@
 }
 .desktop-search input::placeholder { color: var(--text-muted); }
 .desktop-search button { min-width: 36px; background: transparent; color: var(--text); border: 0; cursor: pointer; padding: 4px; }
-.undated-link { min-height: 40px; padding: 8px var(--page-gutter); color: var(--text-strong); font-weight: 600; }
+.task-shortcut { min-height: 40px; padding: 8px var(--page-gutter); color: var(--text-strong); font-weight: 600; }
 /* Keep both dividers aligned even when a title or filter wraps. */
 .group-panes {
   display: grid;
@@ -1037,7 +1057,7 @@
   border-bottom: 1px solid var(--border);
 }
 .task-sidebar h2 { display: flex; align-items: center; padding-block: 12px; }
-.grade-group-button {
+:is(.grade-group-button, .latest-semester) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
@@ -1046,7 +1066,7 @@
   padding: 9px var(--pane-gutter);
   border-bottom: 1px solid var(--border);
 }
-.grade-group-button > :last-child,
+:is(.grade-group-button, .latest-semester) > :last-child,
 .grade-group-credits { color: var(--text-muted); font-size: var(--fs-label); }
 .grade-group-credits b { color: var(--text-strong); font-size: var(--fs-subheading); }
 .grade-detail-pane {
@@ -1128,8 +1148,8 @@
   .desktop-notice-row .notice-period { grid-column: 2; grid-row: 1; }
   .desktop-grades .grade-metrics strong { font-size: var(--fs-subheading); }
   .group-panes { grid-template-columns: minmax(130px, 30%) minmax(0, 1fr); }
-  .grade-group-button { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-  .grade-group-button > :last-child { display: none; }
+  :is(.grade-group-button, .latest-semester) { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  :is(.grade-group-button, .latest-semester) > :last-child { display: none; }
 }
 
 @media (min-width: 811px) and (max-width: 960px) {
@@ -1193,3 +1213,62 @@
 .desktop-notice-row, .task-row, .communication-item, .material-row {
   contain: layout style;
 }
+
+.past-tasks > summary {
+  padding: 16px 24px;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.course-task-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 24px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.task-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 9px var(--pane-gutter);
+  font-size: var(--fs-label);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+.course-scroll-panel .task-section h3 { min-height: 34px; }
+.course-scroll-panel .task-section .desktop-list-row { min-height: 64px; }
+.task-archive { border-bottom: 1px solid var(--border); }
+.task-archive > summary {
+  padding: 15px var(--pane-gutter);
+  color: var(--text);
+  cursor: pointer;
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+.task-archive > summary:hover { background: var(--pane-tint); }
+.task-archive > summary:focus-visible { outline-offset: -3px; }
+.task-row[data-group="upcoming"] .task-due[data-tomorrow],
+.task-due[data-tomorrow] { color: var(--brand-strong); font-weight: 600; }
+.next-actions .overdue-link, .weekly-course-button .slot-change,
+.weekly-changes b { color: var(--accent-strong); font-weight: 700; }
+.weekly-grid [role="columnheader"][aria-current="date"] {
+  display: flex;
+  justify-content: center;
+  gap: 5px;
+  color: var(--brand-strong);
+  background: var(--bg-brand);
+  box-shadow: inset 0 -2px var(--brand-strong);
+}
+.weekly-changes { max-height: 45%; }
+.weekly-changes:only-child { max-height: 100%; }
+.weekly-changes .outside-course { width: 100%; text-align: left; }
+.latest-semester { color: var(--brand-strong); }
+
+:root[data-theme="dark"] .task-due[data-tomorrow] { color: var(--genre-text); }

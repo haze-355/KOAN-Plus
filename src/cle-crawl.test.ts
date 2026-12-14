@@ -35,6 +35,13 @@ function fixture(rows = [["one"], ["two"], ["three"], ["four"], ["five"], ["six"
 }
 
 describe("durable CLE list pages", () => {
+  it("finishes a long list within the 100-page safety limit", async () => {
+    const f = fixture(Array.from({ length: 100 }, (_, i) => [String(i)]));
+    await expect(f.run(100)).resolves.toHaveLength(100);
+    expect(f.requests).toHaveLength(100);
+    expect(f.saved()?.complete).toBe(true);
+  });
+
   it("coalesces page writes and upgrades legacy row signatures while checking the boundary", async () => {
     const f = fixture();
     await expect(f.run()).rejects.toThrow("上限");

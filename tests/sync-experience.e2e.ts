@@ -5,9 +5,9 @@ import { SYNC_STATE_KEY } from "../src/sync";
 
 // Only synthetic records and responses. No university session is used.
 async function setup(page: Page, options: {
-  auto?: boolean; gradesAge?: number; noticesAge?: number; recentAge?: number; hidden?: boolean;
+  koanWait?: number; auto?: boolean; gradesAge?: number; noticesAge?: number; recentAge?: number; hidden?: boolean;
   failGrades?: boolean; emptyGrades?: boolean; holdGrades?: boolean; mfaEnabled?: boolean;
-  holdKoanAuth?: boolean; holdCleAuth?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
+  holdKoanAuth?: boolean; holdCleAuth?: boolean; unconfirmedLogin?: boolean; koanAuthError?: string; cleAuthError?: string; cleMessagesAge?: number;
   cleMessageWarning?: boolean; cleMessageRecovery?: boolean; cleTerminalLoop?: boolean;
   announcementCourse?: boolean; sampleGradeCourse?: boolean; coldDashboard?: boolean; holdCalendar?: boolean; materialDuringSync?: boolean;
 } = {}) {
@@ -62,7 +62,21 @@ async function setup(page: Page, options: {
     const table = (headers: string[], row: string[] = []) => `<table><thead><tr>${headers.map((header) => `<th>${header}</th>`).join("")}</tr></thead><tbody>${row.length ? `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>` : ""}</tbody></table>`;
     const creditRow = options.sampleGradeCourse ? ["", "架空の区分", "合成小区分", "合成科目", "", "", "2", "2026", "秋", "A", "合"] : [];
     const gradeResult = table(["時間割コード", "開講科目名", "教員氏名", "評語", "合否"]) + table(["科目詳細区分", "科目小区分", "科目名", "単位数", "合否"], creditRow) + "<table><tr><th>修得単位数</th><td>48</td></tr></table>";
-    Object.defineProperty(window, "chrome", { configurable: true, value: { runtime: { sendMessage: async (message: any) => {
+    const listeners = new Set<Function>();
+    const waitKey = "koan-plus-server-waits-v1";
+    let waits = { koan: options.koanWait ? Date.now() + options.koanWait : 0, cle: 0 };
+    state.setServerWaits = (value: typeof waits) => {
+      waits = value;
+      for (const listener of listeners) listener({ [waitKey]: { newValue: waits } }, "local");
+    };
+    const storage = {
+      local: { get: async (key: string) => key === waitKey ? { [key]: waits } : {} },
+      onChanged: {
+        addListener: (listener: Function) => listeners.add(listener),
+        removeListener: (listener: Function) => listeners.delete(listener),
+      },
+    };
+    Object.defineProperty(window, "chrome", { configurable: true, value: { storage, runtime: { sendMessage: async (message: any) => {
       state.syncCalls.push(message.type);
       state.syncMessages.push(message);
       if (message.type === "auth-settings") return { ok: true, configured: true, enabled: state.autoSyncEnabled, mfaEnabled: options.mfaEnabled ?? true, autoSubmit: true, idHint: "fixture" };
@@ -72,13 +86,14 @@ async function setup(page: Page, options: {
         ...(state.loginReady && message.requireKoanTab ? { koanTabId: 9 } : {}),
         ...state.verifiedDashboardLogin,
       };
-      if (message.type === "auth-claim-dashboard-refresh") return { ok: true, allowed: true };
       if (message.type === "auth-ensure-koan") {
+        if (options.unconfirmedLogin && !state.confirmed) return { ok: false, kind: "submission" };
         if (options.holdKoanAuth) await new Promise((resolve) => { state.releaseKoanAuth = resolve; });
         if (options.koanAuthError) return { ok: false, error: options.koanAuthError };
         return { ok: true, tabId: 1, portalHtml: '<div id="portal-body"></div>', portalUrl: "https://koan.osaka-u.ac.jp/campusweb/campusportal.do?page=main" };
       }
       if (message.type === "auth-ensure-cle") {
+        if (options.unconfirmedLogin && !state.confirmed) return { ok: false, kind: "submission" };
         if (options.holdCleAuth) await new Promise(resolve => { state.releaseCleAuth = resolve; });
         if (options.cleAuthError) return { ok: false, error: options.cleAuthError };
         return { ok: true, tabId: 2 };
@@ -250,15 +265,13 @@ test("dashboard reuses manual auth results and loads compacted CLE announcements
   await expect(page.getByText("合成CLE連絡", { exact: true })).toBeVisible();
 });
 
-test("fresh reloads and repeated clicks use cache without authentication or upstream requests", async ({ page }) => {
+test("fresh results allow manual checks and reloads use cache without authentication or upstream requests", async ({ page }) => {
   const requests = await setup(page);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
-  for (let i = 0; i < 3; i++) await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
+  await expect(page.getByRole("button", { name: "更新", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "成績", exact: true }).click();
-  await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
+  await expect(page.getByRole("button", { name: "更新", exact: true })).toBeEnabled();
   await page.reload();
   await expect(page.getByRole("heading", { name: "ホーム", exact: true })).toBeVisible();
   expect(await calls(page, "auth-ensure-koan")).toBe(0);
@@ -267,7 +280,7 @@ test("fresh reloads and repeated clicks use cache without authentication or upst
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
-test("manual refresh only fetches expired recent categories, then reuses its result", async ({ page }) => {
+test("manual refresh checks recent KOAN and CLE data twice without a cooldown", async ({ page }) => {
   const requests = await setup(page, { recentAge: 120_000 });
   await page.goto("/");
   await page.getByRole("button", { name: "更新", exact: true }).click();
@@ -275,10 +288,18 @@ test("manual refresh only fetches expired recent categories, then reuses its res
   await expect(page.getByRole("button", { name: "更新", exact: true })).toBeEnabled();
   expect(requests.some((url) => url.includes("KJW0001100"))).toBe(true);
   expect(requests.some((url) => url.includes("KHW0001100"))).toBe(true);
-  expect(await calls(page, "auth-ensure-cle")).toBe(0);
-  await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText("前回の確認結果を表示中")).toBeVisible();
-  expect(requests.length).toBe(2);
+  expect(await calls(page, "auth-ensure-cle")).toBe(1);
+  const refresh = page.locator(".update-group > button");
+  await expect(refresh).toHaveText("更新");
+  await refresh.click();
+  await expect.poll(() => requests.length).toBe(4);
+  await expect(refresh).toBeEnabled();
+  expect(await calls(page, "auth-ensure-cle")).toBe(2);
+  const urls = await page.evaluate(() => (window as any).syncMessages.filter((m: any) =>
+    m.type === "cle-fetch").map((m: any) => new URL(m.request.url).pathname));
+  for (const path of ["/messages/summary", "/calendars/items"]) {
+    expect(urls.filter((url: string) => url.endsWith(path))).toHaveLength(2);
+  }
 });
 
 test("grades and bulletin snapshots sync automatically without opening their pages", async ({ page }) => {
@@ -306,6 +327,7 @@ test("hidden and offline pages wait until visible and connected", async ({ page,
   await expect(syncDetails.locator("summary")).toContainText("オフライン · 保存済みを表示");
   await expect(page.locator(".offline-banner")).toHaveCount(0);
   await syncDetails.locator("summary").click();
+  await expect(page.locator(".update-group > button")).toBeDisabled();
   await expect(syncDetails.locator(".sync-offline-note")).toBeVisible();
   await expect(syncDetails.locator(".sync-offline-note")).toContainText("接続後");
   await page.keyboard.press("Escape");
@@ -332,6 +354,7 @@ test("cached content keeps a sync warning in the consolidated header only", asyn
   await details.locator("summary").click();
   await expect(details.locator(".source-status")).toHaveCount(4);
   await expect(details.locator(".source-status-partial")).toBeVisible();
+  await expect(details.locator(".source-status-partial button")).toBeEnabled();
   await expect(details.locator(".source-status-partial .source-status-message")).toHaveCount(1);
   await expect(details.locator(".source-status-partial .source-status-message")).toContainText("メッセージ");
   await expect(page.locator("main").getByText(/一部未取得|取得済み分だけ/, { exact: false })).toHaveCount(0);
@@ -339,19 +362,13 @@ test("cached content keeps a sync warning in the consolidated header only", asyn
   await page.screenshot({ path: "/tmp/koan-header-desktop.png", fullPage: false });
 });
 
-test("message recovery continues automatically across page budgets without failure backoff", async ({ page }) => {
+test("message recovery reads all seventeen pages in one pass", async ({ page }) => {
   await page.clock.install();
   await setup(page, { cleMessageRecovery: true });
   await page.goto("/");
   const cache = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "{}"), CLE_CACHE_KEY);
   const failures = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "{}").dashboard?.failures, SYNC_STATE_KEY);
 
-  await expect.poll(async () => (await cache()).messagesNextPage).toContain("offset=7");
-  await expect.poll(failures).toBe(0);
-  await page.clock.fastForward(60_001);
-  await expect.poll(async () => (await cache()).messagesNextPage).toContain("offset=14");
-  await expect.poll(failures).toBe(0);
-  await page.clock.fastForward(60_001);
   await expect.poll(async () => (await cache()).messagesComplete).toBe(true);
   const result = await cache();
   expect(result.messagesNextPage).toBeNull();
@@ -393,28 +410,31 @@ test("simultaneous tabs share the grade result instead of fetching it twice", as
   await setup(second, { gradesAge: 7 * 3600_000 });
   await second.goto("/");
   await second.getByRole("button", { name: "成績", exact: true }).click();
-  await second.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(second.getByText("別の更新中 · 完了後に自動確認")).toBeVisible();
+  await expect(second.locator(".update-group > button")).toHaveText("更新中…");
   expect(await calls(second, "koan-fetch")).toBe(0);
   await page.evaluate(() => { (window as any).holdGrades = false; (window as any).releaseGrades(); });
   await expect(second.getByText("48", { exact: true })).toBeVisible();
-  await second.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(second.getByText("前回の確認結果を表示中")).toBeVisible();
+  await expect(second.locator(".update-group > button")).toBeEnabled();
   expect(await calls(page, "koan-fetch")).toBe(4);
   expect(await calls(second, "koan-fetch")).toBe(0);
 });
 
-test("queued manual refresh resumes automatically after the retry guard", async ({ page }) => {
+test("manual refresh becomes available when the rolling brake expires", async ({ page }) => {
   await page.clock.install();
   await setup(page, { auto: false, gradesAge: 120_000 });
   await page.goto("/");
-  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ grades: { retryAt: Date.now() + 30_000, failures: 0 } })), SYNC_STATE_KEY);
+  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ grades: { retryAt: 0, failures: 0, manualRuns: Array(10).fill(Date.now() - 270_000) } })), SYNC_STATE_KEY);
   await page.getByRole("button", { name: "成績", exact: true }).click();
-  await page.getByRole("button", { name: "更新", exact: true }).click();
-  await expect(page.getByText("保存済みを表示中 · 自動で再試行")).toBeVisible();
+  const refresh = page.getByRole("button", { name: "更新", exact: true });
+  await expect(refresh).toBeDisabled();
+  await expect(refresh).toContainText("更新可能時刻");
+  await expect(page.getByText("保存済みを表示中 · 自動で再試行")).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(await calls(page, "auth-ensure-koan")).toBe(0);
-  await page.clock.fastForward(60_000);
+  await page.clock.fastForward(31_000);
+  await expect(refresh).toBeEnabled();
+  expect(await calls(page, "auth-ensure-koan")).toBe(0);
+  await refresh.click();
   await expect.poll(() => gradesCredits(page)).toBe(48);
 });
 
@@ -436,16 +456,52 @@ test("first-load placeholders allow navigation and preserve background progress"
 });
 
 
-test("manual login confirmation does not consume the dashboard request claim", async ({ page }) => {
+test("a blocked KOAN retry does not prevent CLE updates", async ({ page }) => {
+  await setup(page, { auto: false, coldDashboard: true, koanWait: 60_000 });
+  await page.goto("/");
+  const details = page.locator(".sync-details");
+  await details.locator("summary").click();
+  const action = (source: string) => details.locator(".source-status")
+    .filter({ has: page.getByText(source, { exact: true }) }).getByRole("button");
+  await expect(action("KOAN")).toBeDisabled();
+  await expect(action("CLE")).toBeEnabled();
+  await expect(details.getByText(/KOAN · 更新可能時刻/)).toBeVisible();
+  await details.locator("summary").click();
+  const refresh = page.locator(".update-group > button");
+  await expect(refresh).toBeEnabled();
+  await refresh.click();
+  await expect.poll(() => calls(page, "cle-fetch")).toBeGreaterThan(0);
+  expect(await calls(page, "auth-ensure-koan")).toBe(0);
+});
+
+test("both services under Retry-After disable manual updates until the first deadline", async ({ page }) => {
+  await page.clock.install();
+  const requests = await setup(page, { recentAge: 120_000 });
+  await page.goto("/");
+  await page.evaluate(() => (window as any).setServerWaits({ koan: Date.now() + 8_000, cle: Date.now() + 30_000 }));
+  const refresh = page.locator(".update-group > button");
+  await expect(refresh).toContainText("更新可能時刻");
+  await expect(refresh).toBeDisabled();
+  await expect(page.locator(".sync-details summary")).not.toContainText("自動で再試行");
+  expect(requests).toHaveLength(0);
+  await page.clock.fastForward(8_100);
+  await expect(refresh).toBeEnabled();
+  await refresh.click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(await calls(page, "cle-fetch")).toBe(0);
+});
+
+test("manual login confirmation counts as one dashboard run", async ({ page }) => {
   const requests = await setup(page, { auto: false, recentAge: 120_000 });
   await page.goto("/");
   await page.evaluate(() => { (window as any).loginReady = false; });
   await page.getByRole("button", { name: "更新", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
-  expect(await calls(page, "auth-claim-dashboard-refresh")).toBe(0);
+  await expect.poll(async () => (await dashboardSyncState(page)).dashboard.manualRuns).toHaveLength(0);
   await page.getByRole("button", { name: "ログイン画面を開く", exact: true }).click();
   await expect.poll(() => requests.length).toBe(2);
-  expect(await calls(page, "auth-claim-dashboard-refresh")).toBe(1);
+  expect(await calls(page, "auth-claim-dashboard-refresh")).toBe(0);
+  expect((await dashboardSyncState(page)).dashboard.manualRuns).toHaveLength(1);
 });
 
 for (const failure of [
@@ -481,7 +537,7 @@ test("dashboard actions stay busy after KOAN fails until CLE finishes", async ({
   });
   await page.route(new URL(PORTAL_URL).origin + "/**", route => route.fulfill({ status: 503, body: "fixture unavailable" }));
   await page.goto("/");
-  const update = page.getByRole("button", { name: "更新", exact: true });
+  const update = page.locator(".update-group > button");
   await expect.poll(() => page.evaluate(() => typeof (window as any).releaseCleAuth)).toBe("function");
   const schedule = page.getByRole("button", { name: "時間割を再取得", exact: true });
   await expect(schedule).toBeVisible();
@@ -524,7 +580,7 @@ test("CLE starts after successful KOAN authentication even when the KOAN data fe
     await route.fulfill({ status: 503, body: "fixture data unavailable" });
   });
   await page.goto("/");
-  const update = page.getByRole("button", { name: "更新", exact: true });
+  const update = page.locator(".update-group > button");
   try {
     await update.click();
     await expect.poll(() => koanRequests).toBeGreaterThan(0);
@@ -618,6 +674,11 @@ test("partial bulletin sync resumes without refetching completed genres", async 
   await expect.poll(() => page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).snapshotComplete, KOAN_CACHE_KEY)).toBe(true);
   expect(requests).toHaveLength(2);
   expect(requests[1]).toContain(`fixtureGenre=${GENRES.length - 1}`);
+  const refresh = page.locator(".update-group > button");
+  await expect(refresh).toHaveText("更新");
+  await refresh.click();
+  await expect.poll(() => requests.length).toBeGreaterThan(2);
+  await expect(refresh).toBeEnabled();
   await expect(page.getByText("保存済みの合成掲示", { exact: true })).toBeVisible();
 });
 
@@ -824,4 +885,59 @@ test("opening materials during a live CLE refresh uses its verified tab", async 
     message.request?.url.includes("/fixture/contents?"))?.tabId);
   expect(tab).toBe(2);
   await page.evaluate(() => (window as any).releaseCalendar());
+});
+
+test("unconfirmed sign-in offers official recovery without resubmitting", async ({ page }) => {
+  await page.clock.install();
+  await setup(page, { unconfirmedLogin: true, recentAge: 120_000, cleMessagesAge: 120_000 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "更新", exact: true }).click();
+  const details = page.locator(".sync-details");
+  await expect(details.locator("summary")).toContainText("ログイン結果を確認してください");
+  await details.locator("summary").click();
+  const links = details.getByRole("link", { name: "ログイン画面を開く" });
+  await expect(links).toHaveCount(2);
+  await expect(links.nth(0)).toHaveAttribute("href", PORTAL_URL);
+  await expect(links.nth(1)).toHaveAttribute("href", "https://www.cle.osaka-u.ac.jp/ultra");
+  expect(await calls(page, "auth-ensure-koan")).toBe(1);
+  expect(await calls(page, "auth-ensure-cle")).toBe(1);
+  const checks = details.getByRole("button", { name: "ログインを確認", exact: true });
+  await expect(checks).toHaveCount(2);
+  await expect(page.locator(".update-group > button")).toBeEnabled();
+  await page.evaluate(() => { (window as any).loginReady = false; });
+  await checks.first().click();
+  await expect(details.getByText(/公式画面でログインを完了/)).toBeVisible();
+  expect(await calls(page, "auth-ensure-koan")).toBe(1);
+  await page.evaluate(() => { (window as any).confirmed = true; (window as any).loginReady = true; });
+  await checks.first().click();
+  await expect(links).toHaveCount(1);
+  await expect.poll(() => calls(page, "auth-ensure-koan")).toBe(2);
+  await checks.click();
+  await expect(links).toHaveCount(0);
+
+  await expect.poll(() => calls(page, "auth-ensure-koan")).toBe(2);
+  await expect.poll(() => calls(page, "auth-ensure-cle")).toBe(2);
+});
+
+test("returning from the official KOAN link verifies all KOAN rows without resubmission", async ({ page }) => {
+  await page.clock.install();
+  await setup(page, { unconfirmedLogin: true, recentAge: 120_000, gradesAge: 7 * 3600_000, noticesAge: 7 * 3600_000 });
+  await page.goto("/");
+  const details = page.locator(".sync-details");
+  await details.locator("summary").click();
+  const links = details.getByRole("link", { name: "ログイン画面を開く" });
+  await expect(links).toHaveCount(2);
+  await links.first().evaluate(link => {
+    link.addEventListener("click", e => e.preventDefault(), { once: true });
+    link.click();
+    Object.defineProperty(document, "hasFocus", { value: () => true, configurable: true });
+    (window as any).confirmed = true;
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => calls(page, "auth-ensure-koan")).toBe(4);
+  await expect(links).toHaveCount(0);
+  expect(await calls(page, "auth-check-login")).toBe(1);
+
+  await expect.poll(() => gradesCredits(page)).toBe(48);
 });

@@ -60,6 +60,20 @@ describe("durable TOTP windows", () => {
     expect(new Set([registered.code, cle.code, koan.code]).size).toBe(3);
   });
 
+  it("continues MFA in another tab only after the password tab is gone", async () => {
+    const tabs = [idp(1), idp(2)].map(({ tab, url }) => ({ ...tab, url }));
+    const h = harness({ tabs });
+    const generation = await h.context.authGeneration(h.context.fixtureRecord);
+    await state(h).reserve(generation, 1, "password", "fixture");
+    await expect(h.context.authResponse(message, idp(2))).rejects.toMatchObject({ kind: "submission" });
+    tabs.shift();
+    const next = await h.context.authResponse(message, idp(2));
+    expect(next.code).toMatch(/^\d{6}$/);
+    expect(await state(h).pending()).toMatchObject({ field: "otp", tabId: 2 });
+    tabs.shift();
+    await expect(h.context.authResponse(message, idp(3))).rejects.toMatchObject({ kind: "submission" });
+  });
+
   it("serializes simultaneous tabs and keeps an unknown send locked after restart", async () => {
     const saved = {}, h = harness({ saved });
     const results = await Promise.allSettled([h.context.authResponse(message, idp(1)), h.context.authResponse(message, idp(2))]);

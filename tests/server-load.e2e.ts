@@ -158,8 +158,8 @@ test("bulletin checkpoints survive a reload and resume with fewer requests than 
       const url = new URL(String(raw));
       if (url.origin !== "https://koan.osaka-u.ac.jp") throw new Error("unexpected synthetic origin");
       const index = Number(url.searchParams.get("page") || 0);
-      // Advance the synthetic clock past the checkpoint interval on page one.
-      if (index === 1) now += 2500;
+      // Hit the three-minute deadline after page 12 on the first pass only.
+      if (index && !previous.snapshotGenres) now += 15_000;
       requests.push(index);
       const root = koan.GENRES.map((name: string, genre: number) => '<a href="' + origin + 'synthetic-crawl?genre=' + genre + '&page=1">' + name + '</a>').join("");
       const text = !index ? root : '<table><tr><th>ジャンル</th><th>表題</th><th>重要度</th><th>掲示期間</th></tr><tr><td>授業</td><td><a href="' + origin + 'synthetic-notice?keijitype=fixture&genrecd=synthetic&seqNo=' + index + '">合成掲示</a></td><td></td><td>合成期間</td></tr></table>' +

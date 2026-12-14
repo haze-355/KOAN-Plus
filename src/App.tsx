@@ -29,6 +29,7 @@ import {
 } from "react";
 import {
   BOARD_URL,
+  PORTAL_URL,
   COURSES_REFRESH_TTL_MS,
   GENRES,
   NOTICE_SNAPSHOT_VERSION, SURVEYS_URL,
@@ -76,8 +77,8 @@ import {
   getCachedCourseMaterials,
   isMaterialCacheFresh,
   isCleCacheFresh,
-  getCleRetryAt, CLE_COURSES_TTL_MS, CLE_TASKS_TTL_MS, CLE_MESSAGES_TTL_MS, CLE_TASK_STATUSES_TTL_MS, CLE_ANNOUNCEMENTS_TTL_MS,
-  refreshCle
+  getCleRetryAt, getCourseTaskRetryAt, CLE_COURSES_TTL_MS, CLE_TASKS_TTL_MS, CLE_MESSAGES_TTL_MS, CLE_TASK_STATUSES_TTL_MS, CLE_ANNOUNCEMENTS_TTL_MS,
+  refreshCle, refreshCourseTaskStatuses
 } from "./cle";
 import {
   clearCacheGroups, type CacheGroup, recordStorageDiagnostic,
@@ -95,29 +96,29 @@ import {
   type StorageWriteResult
 } from "./storage";
 import {
-  type AuthSettings, claimDashboardRefresh, ensureCleLogin,
+  type AuthSettings, ensureCleLogin,
   ensureKoanLogin, clearDashboardRefresh, retryKoanRead,
   releaseGradeTabs, prepareAcademicConnection, loadAuthSettings,
   refreshCleLogin, checkLoginStatus
 } from "./auth";
 import ThemeToggleControl, { saveTheme, useTheme } from "./ThemeToggle";
 import { activityDateLabel } from "./activity";
-import { isUniversityImportant, upcomingChanges } from "./dashboard";
+import { changeTimestamp, isUniversityImportant, upcomingChanges } from "./dashboard";
 import { needsMessageRecoveryUpgrade } from "./cle";
 import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
 import { communicationItems, courseNoticeTargets, homeCommunicationFeed, isPersonalContact, noticeCategory, type CommunicationItem } from "./communications";
 import {
-  prepareTaskList, filterTaskList, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, selectTasks, taskDeadline, taskStatus,
+  prepareTaskList, filterTaskList, isPastTask, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, summarize, isNewGrade, selectTasks, taskDeadline, taskStatus,
   type FirstSeen, type TaskStatusFilter,
 } from "./task-list";
 import { matchesSearch, normalizeSearchText, searchTerms } from "./search";
 import {
-  coordinateSync, readSyncState, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
-  MANUAL_REFRESH_TTL_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, withStorageLock, type SyncTarget,
+  coordinateSync, minimumSyncAt, readSyncState, finishSyncAttempt, GRADES_REFRESH_TTL_MS, isSyncFresh,
+  RETRY_BASE_MS, startSyncAttempt, SYNC_STATE_KEY, syncRetryAt, withStorageLock, type SyncTarget,
 } from "./sync";
 import { useAutoSync } from "./useAutoSync";
-import { AuthenticatedLink, NewTabNotice, Disclosure, FetchAction, EmptyState, FilterGroup, PaneTabs, NavigationContext } from "./PageControls";
+import { AuthenticatedLink, ExternalLinkIcon, NewTabNotice, Disclosure, FetchAction, EmptyState, FilterGroup, PaneTabs, NavigationContext } from "./PageControls";
 import { Modal, ModalIcon } from "./Modal";
 import type { gradeTabs } from "./GradesPage";
 
@@ -273,12 +274,24 @@ function latestTimestamp(...values: Array<string | null | undefined>) {
   return latest;
 }
 
-type SyncKind = "normal" | "partial" | "error";
+type SyncKind = "normal" | "partial" | "error" | "verified";
+type LoginResult = "verified" | "signedOut" | "unknown";
+const verifiedMessage = "ログインを確認しました。更新できる時刻に自動で再開します。";
+const signedOutMessage = "ログインを確認できません。公式画面でログインを完了してください。";
+const checkFailedMessage = "ログイン状態を確認できませんでした。もう一度確認してください。";
 
 function useSyncStatus() {
-  const [state, setState] = useState<{ text: string; kind: SyncKind }>({ text: "", kind: "normal" });
-  const report = useCallback((text: string, kind: SyncKind = "normal") => setState({ text, kind }), []);
-  return [state.text, report, state.kind] as const;
+  const [state, setState] = useState<{ text: string; kind: SyncKind; needsLogin?: boolean }>({ text: "", kind: "normal" });
+  const report = useCallback((text: string, kind: SyncKind = "normal", error?: unknown) => {
+    setState({ text, kind, needsLogin: (error as { kind?: string } | null)?.kind === "submission" });
+  }, []);
+  const resolveLogin = useCallback((result: LoginResult) => {
+    // A cache update or a newer sync may have superseded the failed request.
+    setState(previous => !previous.needsLogin ? previous : result === "verified"
+      ? { text: verifiedMessage, kind: "verified" }
+      : { ...previous, text: result === "signedOut" ? signedOutMessage : checkFailedMessage });
+  }, []);
+  return [state.text, report, state.kind, state.needsLogin, resolveLogin] as const;
 }
 
 const isExpired = (value: string | null, ttl: number) => {
@@ -393,7 +406,40 @@ type DashboardSource = keyof DashboardSources;
 type DashboardFailure = { count: number; failedAt: number };
 type DashboardFailures = Partial<Record<DashboardSource, DashboardFailure>>;
 type DashboardResult = Partial<Record<DashboardSource, boolean>>;
-const RECENT_SYNC_RESULT = "前回の確認結果を表示中";
+const SERVER_WAITS_KEY = "koan-plus-server-waits-v1";
+
+function useServerWaits() {
+  const [waits, setWaits] = useState({ koan: 0, cle: 0, ready: false });
+  useEffect(() => {
+    const storage = typeof chrome !== "undefined" ? chrome.storage : undefined;
+    if (!storage?.local) {
+      setWaits({ koan: 0, cle: 0, ready: true });
+      return;
+    }
+    let ignoreInitial = false;
+    const apply = (value: unknown) => {
+      const record = isRecord(value) ? value : {};
+      const deadline = (time: unknown) => typeof time === "number" && Number.isFinite(time) && time > 0 ? time : 0;
+      setWaits({ koan: deadline(record.koan), cle: deadline(record.cle), ready: true });
+    };
+    const changed = (changes: Record<string, { newValue?: unknown }>, area: string) => {
+      if (area !== "local" || !(SERVER_WAITS_KEY in changes)) return;
+      ignoreInitial = true;
+      apply(changes[SERVER_WAITS_KEY].newValue);
+    };
+    storage.onChanged?.addListener(changed);
+    void storage.local.get(SERVER_WAITS_KEY).then(values => {
+      if (!ignoreInitial) apply(values[SERVER_WAITS_KEY]);
+    }).catch(() => {
+      if (!ignoreInitial) apply(null); // The worker still enforces server waits.
+    });
+    return () => {
+      ignoreInitial = true;
+      storage.onChanged?.removeListener(changed);
+    };
+  }, []);
+  return waits;
+}
 const DASHBOARD_SOURCES = ["koan", "cle"] as const;
 const ONBOARDING_LOGIN_FAILED = "自動ログインできませんでした。設定でログイン情報を確認してください。";
 const CLE_WAITING_FOR_KOAN = "KOANログイン完了後に更新します";
@@ -478,10 +524,10 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   cleDataRef.current = storedCleData;
   const [cleLoading, setCleLoading] = useState(false);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
-  const [snapshotStatus, setSnapshotStatus, snapshotKind] = useSyncStatus();
-  const [koanLiveStatus, setStatus, koanKind] = useSyncStatus();
+  const [snapshotStatus, setSnapshotStatus, snapshotKind, snapshotNeedsLogin, resolveSnapshotLogin] = useSyncStatus();
+  const [koanLiveStatus, setStatus, koanKind, koanNeedsLogin, resolveKoanLogin] = useSyncStatus();
   const status = koanLiveStatus || data.warnings?.join(" / ") || "";
-  const [cleLiveStatus, setCleStatus, cleKind] = useSyncStatus();
+  const [cleLiveStatus, setCleStatus, cleKind, cleNeedsLogin, resolveCleLogin] = useSyncStatus();
   const cachedCleStatus = useMemo(() => cleCacheIssue(cleData), [cleData]);
   const cleStatus = cleKind === "normal" && !cleLoading && cachedCleStatus ? cachedCleStatus : cleLiveStatus;
   const [progress, setProgress] = useState("");
@@ -562,6 +608,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const gradesData = useMemo(() => storedGradesData?.ownerHash && data.ownerHash && storedGradesData.ownerHash !== data.ownerHash ? null : storedGradesData, [storedGradesData, data.ownerHash]);
   const gradesDataRef = useRef(storedGradesData);
   gradesDataRef.current = storedGradesData;
+  const serverWaits = useServerWaits();
   const requestedSyncs = useRef(new Set<SyncTarget>());
   const [syncFeedback, setSyncFeedback] = useState<Partial<Record<SyncTarget, Message | "">>>({});
   // Each queued source stays pending until the scheduler starts it or decides to skip it.
@@ -572,10 +619,13 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const [activeSyncs, setActiveSyncs] = useState<SyncTarget[]>([]);
   const [syncChromeActive, setSyncChromeActive] = useState(false);
   const [gradesLoading, setGradesLoading] = useState(false);
-  const [gradesStatus, setGradesStatus, gradesKind] = useSyncStatus();
+  const [gradesStatus, setGradesStatus, gradesKind, gradesNeedsLogin, resolveGradesLogin] = useSyncStatus();
   const updateLock = useRef(false);
   const dashboardFailureFallback = useRef<DashboardFailures | null>(null);
   const authCheckLock = useRef(false);
+  const verifyLock = useRef(false);
+  const returnFromLogin = useRef<DashboardSource | null>(null);
+  const [verifying, setVerifying] = useState<DashboardSource | null>(null);
   const snapshotLock = useRef(false);
   const gradesLock = useRef(false);
   const [authChecking, setAuthChecking] = useState(false);
@@ -713,7 +763,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     } catch (error) {
       setStatus(initialLogin.current === "failed"
         ? ONBOARDING_LOGIN_FAILED
-        : error instanceof Error ? error.message : String(error), "error");
+        : error instanceof Error ? error.message : String(error), "error", error);
       return null;
     } finally {
       active = false;
@@ -768,7 +818,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         next = await refresh(auth.tabId);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (/別の画面|1分後|待機中|再試行できます/.test(message)) throw error;
+        if (/別の画面|待機中|再試行できます/.test(message)) throw error;
         if (!isAuthenticationError(error)) throw error;
         setCleStatus("セッションを再認証しています");
         syncingCleTab.current = undefined;
@@ -797,7 +847,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         (next.messagesPendingCount || 0) < (cleData.messagesPendingCount || 0) ||
         Boolean(next.messagesNextPage && next.messagesNextPage !== cleData.messagesNextPage);
     } catch (error) {
-      setCleStatus(error instanceof Error ? error.message : String(error), "error");
+      setCleStatus(error instanceof Error ? error.message : String(error), "error", error);
       return false;
     } finally {
       syncingCleTab.current = undefined;
@@ -951,13 +1001,6 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     if (updateLock.current) return;
     updateLock.current = true;
     try {
-      const claim = await claimDashboardRefresh();
-      if (!claim.allowed) {
-        requestedSyncs.current.add("dashboard");
-        setSyncFeedback((previous) => ({ ...previous, dashboard: "保存済みを表示中 · 自動で再試行" }));
-        return;
-      }
-
       const cachedKoan = visibleKoanData(dataRef.current);
       const koanAuth = !sources.koan ? undefined
         : loginStatus?.koanLoggedIn ? Promise.resolve(loginStatus) : ensureKoanLogin();
@@ -1054,7 +1097,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     return executeUpdate(refreshRecent, sources, !prepared.mfaEnabled, prepared.loginStatus);
   }, [executeUpdate, prepareAuthenticatedAction]);
 
-  const syncSnapshot = useCallback(async () => {
+  const syncSnapshot = useCallback(async (manual: boolean) => {
     if (snapshotLock.current) return;
     snapshotLock.current = true;
     setSnapshotLoading(true);
@@ -1066,7 +1109,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         const next = { ...dataRef.current, ...checkpoint };
         dataRef.current = next;
         setData(next);
-      }, bypassBackoff);
+      }, manual || bypassBackoff);
       const snapshot = await retryKoanRead(refresh, () => refresh(true), { includePortalHtml: false });
       const { next, writeFailure } = await commitKoanCache(current => ({ ...current, ...snapshot }));
       setSnapshotStatus(
@@ -1080,7 +1123,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       );
       return visibleKoanData(next).snapshotComplete !== false;
     } catch (error) {
-      setSnapshotStatus(error instanceof Error ? error.message : String(error), "error");
+      setSnapshotStatus(error instanceof Error ? error.message : String(error), "error", error);
       return false;
     } finally {
       setProgress("");
@@ -1090,8 +1133,6 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   }, [commitKoanCache]);
 
   const executeGradesUpdate = useCallback(async (verifiedTabId?: number) => {
-    if (gradesLock.current) return;
-    gradesLock.current = true;
     setGradesLoading(true);
     setGradesStatus("ログイン状態を確認しています");
     try {
@@ -1102,7 +1143,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       setGradesStatus("更新しています");
       const next = await retryKoanRead(() => refreshGrades(setGradesStatus, tabId), login => {
         if (!login.tabId) throw new Error("成績取得に使用するKOANタブを準備できませんでした。");
-        return refreshGrades(setGradesStatus, login.tabId, true);
+        return refreshGrades(setGradesStatus, login.tabId);
       }, { requireTab: true, includePortalHtml: false });
       const writeFailure = recordCacheWrite(GRADES_CACHE_KEY, saveGradesCache(next));
       gradesDataRef.current = next;
@@ -1110,36 +1151,43 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       setGradesStatus(writeFailure || "更新しました", writeFailure ? "error" : "normal");
       return true;
     } catch (error) {
-      setGradesStatus(error instanceof Error ? error.message : String(error), "error");
+      setGradesStatus(error instanceof Error ? error.message : String(error), "error", error);
       return false;
-    } finally {
-      await releaseGradeTabs().catch(() => {});
-      setGradesLoading(false);
-      gradesLock.current = false;
     }
   }, [recordCacheWrite]);
 
-  const updateGrades = useCallback(async () => {
-    if (authCheckLock.current || gradesLock.current) {
+  const updateGrades = useCallback(async (loginApproved: boolean) => {
+    if ((!loginApproved && authCheckLock.current) || gradesLock.current) {
       requestedSyncs.current.add("grades");
       return;
     }
-    authCheckLock.current = true;
-    setAuthChecking(true);
-    setGradesStatus("ログイン状態を確認しています");
+    // A dashboard shares one borrower ID. Reserve it before preparation can
+    // acquire a tab and keep it until the release has finished.
+    gradesLock.current = true;
     let prepared;
     try {
-      prepared = await prepareAuthenticatedAction("grades");
-      if (!prepared) return;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setGradesStatus(`ログイン状態を確認できませんでした: ${message}`, "error");
-      return false;
+      if (!loginApproved) {
+        authCheckLock.current = true;
+        setAuthChecking(true);
+        setGradesStatus("ログイン状態を確認しています");
+        try {
+          prepared = await prepareAuthenticatedAction("grades");
+          if (!prepared) return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          setGradesStatus(`ログイン状態を確認できませんでした: ${message}`, "error");
+          return false;
+        } finally {
+          authCheckLock.current = false;
+          setAuthChecking(false);
+        }
+      }
+      return await executeGradesUpdate(prepared?.loginStatus?.koanTabId);
     } finally {
-      authCheckLock.current = false;
-      setAuthChecking(false);
+      if (loginApproved || prepared) await releaseGradeTabs().catch(() => {});
+      setGradesLoading(false);
+      gradesLock.current = false;
     }
-    return executeGradesUpdate(prepared.loginStatus?.koanTabId);
   }, [executeGradesUpdate, prepareAuthenticatedAction]);
 
   // Reuse the raw fingerprint used to hydrate each resource. Invalid writes
@@ -1179,6 +1227,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
 
   useLayoutEffect(() => {
     if (view === "grades") adoptSharedCache(GRADES_CACHE_KEY);
+    if (view === "reference" && !updateLock.current && !snapshotLock.current) adoptSharedCache(KOAN_CACHE_KEY);
   }, [view, adoptSharedCache]);
 
   useEffect(() => {
@@ -1193,11 +1242,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     return () => window.removeEventListener("storage", onStorage);
   }, [adoptSharedCache]);
 
-  const syncIsDue = useCallback((target: SyncTarget, manual: boolean) => {
-    if (target === "dashboard") return !isKoanCacheFresh(dataRef.current, manual) || !isCleCacheFresh(cleDataRef.current, manual);
+  const syncIsDue = useCallback((target: SyncTarget) => {
+    if (target === "dashboard") return !isKoanCacheFresh(dataRef.current) || !isCleCacheFresh(cleDataRef.current);
     const current = visibleKoanData(dataRef.current);
     if (target === "grades") return Boolean(current.ownerHash && gradesDataRef.current?.ownerHash && current.ownerHash !== gradesDataRef.current.ownerHash) ||
-      !isSyncFresh(gradesDataRef.current?.updatedAt, manual ? MANUAL_REFRESH_TTL_MS : GRADES_REFRESH_TTL_MS);
+      !isSyncFresh(gradesDataRef.current?.updatedAt, GRADES_REFRESH_TTL_MS);
     return current.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
       current.snapshotComplete === false || !isSyncFresh(current.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
   }, []);
@@ -1222,29 +1271,26 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     } catch { /* Keep enforcing backoff in the current tab if storage is unavailable. */ }
   }, []);
 
-  const dashboardRetryTimes = useCallback((manual: boolean, explicitRetry: boolean, loginApproved: boolean, retryAt: number, state: ReturnType<typeof readSyncState>) => {
+  const dashboardRetryTimes = useCallback((manual: boolean, state: ReturnType<typeof readSyncState>) => {
     const failures = dashboardFailureFallback.current ?? readDashboardFailures(state ?? null);
-    const sharedCooldown = explicitRetry ? retryAt : syncRetryAt("dashboard", true, state);
+    const brake = Math.max(syncRetryAt("dashboard", true, state), manual ? 0 : minimumSyncAt("dashboard", state));
     const sourceRetryAt = (source: DashboardSource, resourceRetryAt: number) => {
       const failure = failures?.[source];
-      const ownRetryAt = !loginApproved && failure
-        ? failure.failedAt + MANUAL_REFRESH_TTL_MS * (explicitRetry ? 1 : 2 ** Math.min(failure.count, 6))
-        : 0;
-      const recoveryUpgrade = source === "cle" && !failure && needsMessageRecoveryUpgrade(cleDataRef.current);
-      // Keep the full scheduler floor for failing sources and old records
-      // without source attribution. A healthy peer keeps the shared cooldown.
-      const sharedRetryAt = loginApproved || recoveryUpgrade ? 0
-        : failure || !failures ? retryAt : sharedCooldown;
-      return Math.max(resourceRetryAt, ownRetryAt, sharedRetryAt);
+      const backoff = manual ? 0 : failure
+        ? failure.failedAt + RETRY_BASE_MS * 2 ** Math.min(failure.count, 6)
+        : failures || (source === "cle" && needsMessageRecoveryUpgrade(cleDataRef.current))
+          ? 0 : syncRetryAt("dashboard", false, state);
+      return Math.max(resourceRetryAt, serverWaits[source], backoff, brake);
     };
     return {
-      koan: isKoanCacheFresh(dataRef.current, manual) ? Infinity : sourceRetryAt("koan", getLightRetryAt()),
-      cle: isCleCacheFresh(cleDataRef.current, manual) ? Infinity : sourceRetryAt("cle", getCleRetryAt()),
+      koan: !manual && isKoanCacheFresh(dataRef.current) ? Infinity : sourceRetryAt("koan", getLightRetryAt(manual)),
+      cle: !manual && isCleCacheFresh(cleDataRef.current) ? Infinity : sourceRetryAt("cle", getCleRetryAt(manual)),
     };
-  }, []);
+  }, [serverWaits]);
 
-  const requestSync = useCallback(async (target: SyncTarget, manual = false, loginApproved = false, scheduled = false) => {
-    if (manual) requestedSyncs.current.add(target);
+  const requestSync = useCallback(async (target: SyncTarget, requested = false, loginApproved = false, scheduled = false, recovered?: DashboardSources) => {
+    const manual = requested && !scheduled;
+    if (requested) requestedSyncs.current.add(target);
     const feedback = (message: Message | "") => setSyncFeedback((previous) => ({ ...previous, [target]: message }));
     if (navigator.onLine === false) {
       if (manual) feedback("保存済みを表示中 · 接続後に自動更新");
@@ -1254,30 +1300,29 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     const acquired = await coordinateSync(async () => {
       if (target === "dashboard") adoptSharedCache(KOAN_CACHE_KEY, CLE_CACHE_KEY);
       else adoptSharedCache(target === "grades" ? GRADES_CACHE_KEY : KOAN_CACHE_KEY);
-      if (!syncIsDue(target, manual)) {
+      if (!manual && !syncIsDue(target)) {
         requestedSyncs.current.delete(target);
-        if (manual) feedback(RECENT_SYNC_RESULT);
+        feedback("");
         return;
       }
       const now = Date.now();
-      const explicitRetry = manual && !scheduled;
       const state = readSyncState();
-      const retryAt = syncRetryAt(target, explicitRetry, state);
+      const retryAt = syncRetryAt(target, manual, state);
       let sources: DashboardSources | null = null;
       let blocked: boolean;
       if (target === "dashboard") {
-        const readyAt = dashboardRetryTimes(manual, explicitRetry, loginApproved, retryAt, state);
+        const readyAt = dashboardRetryTimes(manual, state);
         sources = {
-          koan: readyAt.koan <= now,
-          cle: readyAt.cle <= now,
+          koan: readyAt.koan <= now && (recovered?.koan ?? true),
+          cle: readyAt.cle <= now && (recovered?.cle ?? true),
         };
         blocked = !sources.koan && !sources.cle;
       } else {
-        const resourceRetryAt = target === "grades" ? getGradesRetryAt() : getSnapshotAvailability().blockedUntil;
-        blocked = Math.max(resourceRetryAt, retryAt) > now && !loginApproved;
+        const resourceRetryAt = target === "grades" ? getGradesRetryAt() : getSnapshotAvailability(manual).blockedUntil;
+        blocked = Math.max(resourceRetryAt, retryAt, serverWaits.koan) > now;
       }
       if (blocked) {
-        if (manual) feedback("保存済みを表示中 · 自動で再試行");
+        if (!scheduled) refreshSnapshotAvailability();
         return;
       }
       if (authCheckLock.current && !loginApproved && target !== "reference") {
@@ -1286,7 +1331,8 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       }
       requestedSyncs.current.delete(target);
       feedback("");
-      await withStorageLock(SYNC_STATE_KEY, () => startSyncAttempt(target));
+      const cancelStart = await withStorageLock(SYNC_STATE_KEY, () => startSyncAttempt(target, manual));
+      if (cancelStart === false) return;
       attemptStarted = true;
       finishInitialCheck(target);
       setActiveSyncs((active) => [...active, target]);
@@ -1294,10 +1340,13 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       try {
         const result = sources
           ? await (loginApproved ? executeUpdate(manual, sources, true) : runUpdate(manual, sources))
-          : target === "reference" ? await syncSnapshot()
-          : await (loginApproved ? executeGradesUpdate() : updateGrades());
+          : target === "reference" ? await syncSnapshot(manual)
+          : await updateGrades(loginApproved);
         // A denied lease or a login prompt did not attempt a resource fetch.
-        if (result === undefined) return;
+        if (result === undefined) {
+          if (cancelStart) await withStorageLock(SYNC_STATE_KEY, cancelStart);
+          return;
+        }
         const failed = typeof result === "object" ? result.koan === false || result.cle === false : !result;
         await withStorageLock(SYNC_STATE_KEY, () => {
           if (typeof result === "object") {
@@ -1307,10 +1356,11 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             finishSyncAttempt(target, result);
           }
         });
-        if (manual && (failed || syncIsDue(target, target === "dashboard"))) {
+        if (requested && (failed || syncIsDue(target))) {
           requestedSyncs.current.add(target);
         }
       } finally {
+        refreshSnapshotAvailability();
         setActiveSyncs((active) => active.filter((sync) => sync !== target));
       }
     }, target).catch(async (error: unknown) => {
@@ -1320,18 +1370,18 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       else if (target === "reference") setSnapshotStatus(message, "error");
       else setStatus(message, "error");
       // Authentication or extension messaging may fail before a resource starts.
-      if (manual) requestedSyncs.current.add(target);
+      if (requested) requestedSyncs.current.add(target);
       if (!attemptStarted) await withStorageLock(SYNC_STATE_KEY, () => finishSyncAttempt(target, false));
       return true;
     });
     if (!acquired && manual) feedback("別の更新中 · 完了後に自動確認");
-  }, [finishInitialCheck, dashboardRetryTimes, adoptSharedCache, executeGradesUpdate, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
+  }, [serverWaits, refreshSnapshotAvailability, finishInitialCheck, dashboardRetryTimes, adoptSharedCache, executeUpdate, recordDashboardResult, runUpdate, syncIsDue, syncSnapshot, updateGrades]);
 
   const update = useCallback(() => void requestSync("dashboard", true), [requestSync]);
 
   const currentSyncTarget: SyncTarget = view === "reference" ? "reference" : view === "grades" ? "grades" : "dashboard";
   useAutoSync(async () => {
-    if (showManualLoginModal || authCheckLock.current) return;
+    if (!serverWaits.ready || showManualLoginModal || authCheckLock.current || verifyLock.current) return;
     const targets = [...new Set<SyncTarget>([...requestedSyncs.current, currentSyncTarget, "dashboard", "grades", "reference"])];
     for (const target of targets) {
       if (initialLogin.current === "failed") {
@@ -1339,15 +1389,15 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         break;
       }
       if (document.visibilityState === "hidden" || navigator.onLine === false) break;
-      const manual = requestedSyncs.current.has(target);
-      if (!manual && !autoSyncEnabled.current) continue;
+      const requested = requestedSyncs.current.has(target);
+      if (!requested && !autoSyncEnabled.current) continue;
       try {
-        if (manual || syncIsDue(target, false)) await requestSync(target, manual, false, true);
+        if (requested || syncIsDue(target)) await requestSync(target, requested, false, true);
       } finally {
         finishInitialCheck(target);
       }
     }
-  }, `${currentSyncTarget}:${Boolean(authSettings?.configured && authSettings.enabled)}`);
+  }, `${currentSyncTarget}:${serverWaits.ready}:${Boolean(authSettings?.configured && authSettings.enabled)}`);
 
   const awaitingCheck = (target: SyncTarget) => !isOffline && !showManualLoginModal &&
     initialChecks.includes(target) && (authSettings === undefined || autoSyncEnabled.current);
@@ -1356,7 +1406,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     data.snapshotVersion !== NOTICE_SNAPSHOT_VERSION ||
     isExpired(data.snapshotUpdatedAt, SNAPSHOT_TTL_MS);
   const snapshotAvailability = useMemo(
-    () => view === "reference" ? getSnapshotAvailability() : null,
+    () => getSnapshotAvailability(true),
     [view, freshnessClock, snapshotLoading, data.snapshotUpdatedAt],
   );
   const snapshotNow = Math.max(freshnessClock, Date.now());
@@ -1376,7 +1426,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     };
     const onStorage = (event: StorageEvent) => {
       if (document.visibilityState !== "hidden" &&
-        /^koan-plus-(?:snapshot-|notice-resolve-lease-|sync-state-|grades-|light-refresh-|cle-refresh-)/.test(event.key ?? "")) refreshSnapshotAvailability();
+        /^koan-plus-(?:snapshot-|notice-resolve-lease-|sync-state-|grades-|light-refresh-|cle-(?:refresh|courses|tasks)-)/.test(event.key ?? "")) refreshSnapshotAvailability();
     };
     resetTimer();
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1387,17 +1437,8 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       window.clearInterval(interval);
     };
   }, [view, snapshotBlocked, refreshSnapshotAvailability]);
-  const snapshotWaitMinutes = Math.max(
-    1,
-    Math.ceil((snapshotBlockedUntil - snapshotNow) / (60 * 1000)),
-  );
-  const snapshotBlockedStatus = snapshotAvailability?.reason === "syncing"
-    ? t("別の画面で掲示を同期中です")
-    : snapshotAvailability?.reason === "resolving"
-      ? t("掲示を検索中です")
-      : snapshotAvailability?.reason === "completed"
-        ? msg.updated(fmtTime(data.snapshotUpdatedAt))
-        : msg.retryMinutes(snapshotWaitMinutes);
+  const snapshotBlockedStatus = snapshotAvailability.reason === "syncing"
+    ? t("別の画面で掲示を同期中です") : t("掲示を検索中です");
   const markNoticeRead = useCallback(async (openedNotice: Notice) => {
     const openedKey = noticeKey(openedNotice);
     if (!openedNotice.unread && !dataRef.current.notices.some((notice) => notice.unread && noticeKey(notice) === openedKey)) return;
@@ -1442,24 +1483,22 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     (snapshotKind === "partial" || data.snapshotComplete === false);
   const snapshotPartialStatus = snapshotKind === "partial" ? snapshotStatus : "掲示を一部取得できませんでした";
 
-  // The same cache-first action is available on every screen. Fresh data never
-  // triggers authentication, and deferred work remains visible without an error.
   const refreshCurrent = useCallback(() => requestSync(currentSyncTarget, true), [requestSync, currentSyncTarget]);
-  const dashboardBusy = loading || cleLoading || authChecking || activeSyncs.includes("dashboard");
-  const referenceBusy = snapshotLoading || activeSyncs.includes("reference");
-  const gradesBusy = gradesLoading || authChecking || activeSyncs.includes("grades");
+  const dashboardLease = useMemo(() => Math.max(getLightRetryAt(true), getCleRetryAt(true)), [freshnessClock, loading, cleLoading]);
+  const dashboardBusy = dashboardLease > snapshotNow || loading || cleLoading || authChecking || activeSyncs.includes("dashboard");
+  const referenceBusy = snapshotBlocked || snapshotLoading || activeSyncs.includes("reference");
+  const gradesLease = useMemo(() => getGradesRetryAt(), [freshnessClock, gradesLoading]);
+  const gradesBusy = gradesLease > snapshotNow || gradesLoading || authChecking || activeSyncs.includes("grades");
   const topbarState = view === "reference" ? {
     action: refreshCurrent,
     busy: referenceBusy,
     label: referenceBusy ? t("更新中…") : t("更新"),
     status: referenceBusy
-      ? (progress || "掲示を同期しています")
+      ? (snapshotBlocked && !snapshotLoading ? snapshotBlockedStatus : progress || "掲示を同期しています")
       : snapshotError
-      ? snapshotStatus
-        : snapshotBlocked
-          ? snapshotBlockedStatus
-          : snapshotPartial
-            ? snapshotPartialStatus
+        ? snapshotStatus
+        : snapshotPartial
+          ? snapshotPartialStatus
           : msg.updated(fmtTime(data.snapshotUpdatedAt), snapshotExpired),
   } : view === "grades" ? {
     action: refreshCurrent,
@@ -1484,23 +1523,95 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
           ? mergeStatuses(hasKoanPartial ? status : "", hasClePartial ? cleStatus : "")
         : msg.updated(updatedRange || t("未取得")),
   };
-  const refreshAt = useMemo(() => {
-    if (topbarState.busy || isOffline) return 0;
+  const availability = useMemo(() => {
     const state = readSyncState();
-    const retryAt = syncRetryAt(currentSyncTarget, true, state);
-    let availableAt: number;
-    if (currentSyncTarget === "dashboard") {
-      const times = dashboardRetryTimes(true, true, false, retryAt, state);
-      availableAt = Math.min(times.koan, times.cle);
-    } else if (currentSyncTarget === "reference") {
-      const expires = syncIsDue("reference", true) ? 0 : Date.parse(data.snapshotUpdatedAt!) + SNAPSHOT_TTL_MS;
-      availableAt = Math.max(expires, snapshotBlockedUntil, retryAt);
-    } else {
-      availableAt = syncIsDue("grades", true) ? Math.max(getGradesRetryAt(), retryAt) : Infinity;
+    const dashboard = dashboardRetryTimes(true, state);
+    return {
+      ...dashboard,
+      courseTasks: Math.max(getCourseTaskRetryAt(true), dashboard.cle),
+      dashboard: Math.min(dashboard.koan, dashboard.cle),
+      reference: Math.max(serverWaits.koan, snapshotBlockedUntil, syncRetryAt("reference", true, state)),
+      grades: Math.max(serverWaits.koan, gradesLease, syncRetryAt("grades", true, state)),
+    };
+  }, [freshnessClock, snapshotBlockedUntil, gradesLease, serverWaits, dashboardBusy, referenceBusy, gradesBusy, dashboardRetryTimes]);
+  const refreshAt = topbarState.busy || isOffline ? 0 : availability[currentSyncTarget];
+  const blocked = (source: keyof typeof availability) => isOffline || availability[source] > snapshotNow;
+  const koanBlocked = blocked("koan");
+  const cleBlocked = blocked("cle");
+  // Recheck local eligibility at the deadline even between scheduler ticks.
+  useEffect(() => {
+    const now = Date.now();
+    const next = Math.min(...Object.values(availability).filter(time => time > freshnessClock));
+    if (!Number.isFinite(next) || next - now > 2_147_483_647) return;
+    const timer = window.setTimeout(refreshSnapshotAvailability, Math.max(0, next - now));
+    return () => window.clearTimeout(timer);
+  }, [availability, freshnessClock, refreshSnapshotAvailability]);
+  const verifyLogin = useCallback(async (service: DashboardSource) => {
+    if (verifyLock.current || navigator.onLine === false) return;
+    verifyLock.current = true;
+    setVerifying(service);
+    let result: LoginResult = "unknown";
+    try {
+      const session = await checkLoginStatus({
+        koan: service === "koan", cle: service === "cle", includePortalHtml: false,
+      });
+      result = (service === "koan" ? session.koanLoggedIn : session.cleLoggedIn) ? "verified" : "signedOut";
+    } catch { /* A failed probe is not evidence of a sign-out. */ }
+    if (service === "koan") {
+      if (result === "verified") initialLogin.current = null;
+      resolveKoanLogin(result);
+      resolveSnapshotLogin(result);
+      resolveGradesLogin(result);
+    } else resolveCleLogin(result);
+    verifyLock.current = false;
+    setVerifying(null);
+    refreshSnapshotAvailability();
+  }, [resolveKoanLogin, resolveSnapshotLogin, resolveGradesLogin, resolveCleLogin, refreshSnapshotAvailability]);
+
+  useEffect(() => {
+    const onReturn = () => {
+      const service = returnFromLogin.current;
+      if (!service || document.hidden || !document.hasFocus() || !navigator.onLine || verifyLock.current) return;
+      returnFromLogin.current = null;
+      void verifyLogin(service);
+    };
+    window.addEventListener("focus", onReturn);
+    window.addEventListener("online", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      window.removeEventListener("online", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [verifyLogin]);
+
+  // Resume only the confirmed sources, respecting leases and each resource's retry deadline.
+  useEffect(() => {
+    if (document.hidden || isOffline || verifying || activeSyncs.length || authChecking || showManualLoginModal) return;
+    const koan = koanKind === "verified" && !koanBlocked;
+    const cle = cleKind === "verified" && !cleBlocked;
+    if (koan || cle) {
+      if (koan) setStatus("");
+      if (cle) setCleStatus("");
+      void requestSync("dashboard", true, false, false, { koan, cle });
+    } else if (snapshotKind === "verified" && availability.reference <= freshnessClock) {
+      setSnapshotStatus("");
+      void requestSync("reference", true);
+    } else if (gradesKind === "verified" && availability.grades <= freshnessClock) {
+      setGradesStatus("");
+      void requestSync("grades", true);
     }
-    return availableAt;
-  }, [currentSyncTarget, storedData, storedCleData, storedGradesData, freshnessClock, snapshotBlockedUntil,
-    topbarState.busy, isOffline, syncFeedback, dashboardRetryTimes, syncIsDue]);
+  }, [isOffline, verifying, activeSyncs, authChecking, showManualLoginModal, koanKind, cleKind,
+    snapshotKind, gradesKind, koanBlocked, cleBlocked, availability, freshnessClock, requestSync,
+    setStatus, setCleStatus, setSnapshotStatus, setGradesStatus]);
+
+  const recovery = (service: DashboardSource, kind: SyncKind) => ({
+    verified: kind === "verified",
+    checking: verifying === service,
+    checkDisabled: isOffline || !!verifying,
+    onCheck: () => { returnFromLogin.current = null; void verifyLogin(service); },
+    onLogin: () => { returnFromLogin.current = service; },
+  });
   const activeSync = activeSyncs.includes(currentSyncTarget) ? currentSyncTarget : activeSyncs[0];
   // Bridge short gaps between targets without extending the actual busy state.
   useLayoutEffect(() => {
@@ -1509,22 +1620,25 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     return () => window.clearTimeout(timer);
   }, [activeSync, syncChromeActive]);
   const feedback = syncFeedback[currentSyncTarget];
-  const cached = refreshAt === Infinity;
   const waiting = Number.isFinite(refreshAt) && refreshAt > snapshotNow && refreshAt < 8.64e15;
-  const currentFeedback = !topbarState.busy && feedback &&
-    (cached || waiting || feedback !== RECENT_SYNC_RESULT) ? t(feedback) : "";
+  const currentFeedback = !topbarState.busy && feedback ? t(feedback) : "";
   const currentIssue = currentSyncTarget === "dashboard" ? showUpdateError || showUpdatePartial
-    : currentSyncTarget === "reference" ? snapshotPartial || snapshotError : showGradesError;
+    : currentSyncTarget === "reference" ? snapshotPartial || snapshotError : showGradesError || showGradesPartial;
+  const canRetryIssue = currentSyncTarget === "dashboard"
+    ? (!koanBlocked && (hasKoanError || hasKoanPartial)) || (!cleBlocked && (hasCleError || hasClePartial))
+    : currentIssue;
   const time = waiting ? Math.ceil(refreshAt / 60_000) * 60_000 : 0;
   const refreshLabel = waiting ? t("更新可能時刻") + " " + (dates.compact.format(time) === dates.compact.format(snapshotNow)
     ? dates.clock.format(time) : dates.time.format(time))
-    : cached ? currentIssue ? t("保存済み") : t("最新の状態")
-    : currentIssue && !topbarState.busy && !isOffline ? t("再試行") : topbarState.label;
+    : canRetryIssue && !topbarState.busy && !isOffline ? t("再試行") : topbarState.label;
   const topbarStatus = currentFeedback || (
     topbarState.busy && currentSyncTarget === "dashboard"
       ? authChecking ? t("ログイン状態を確認しています") : t("授業・課題・連絡を確認しています")
       : topbarState.status
   );
+  const needsLogin = (hasKoanError && koanNeedsLogin) || (hasCleError && cleNeedsLogin)
+    || (snapshotError && snapshotNeedsLogin) || (showGradesError && gradesNeedsLogin);
+  const verifiedWaiting = [koanKind, cleKind, snapshotKind, gradesKind].includes("verified");
   const syncHasIssue = showUpdateError || showUpdatePartial || snapshotError || snapshotPartial || showGradesError || showGradesPartial;
   const koanLoaded = Boolean(
     data.lightUpdatedAt ||
@@ -1580,7 +1694,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     const koanState = (name: string, timestamp: string | null, resource: RegExp): CollectionState => {
       const issue = koanError || (data.warnings || []).filter(warning => resource.test(warning)).join(" / ");
       return {
-        name, loaded: Boolean(timestamp), issue,
+        blocked: koanBlocked, name, loaded: Boolean(timestamp), issue,
         loading: loading || authChecking || dashboardStarting || (dashboardPending && !timestamp && !issue),
       };
     };
@@ -1591,22 +1705,22 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
       futureScheduleState: koanState(t("時間割"), data.futureScheduleUpdatedAt, /時間割/),
       courseState: koanState(t("授業情報"), data.coursesUpdatedAt, /履修授業/),
     };
-  }, [t, dashboardPending, dashboardStarting, loading, authChecking, koanError, data.warnings, data.noticesUpdatedAt, data.snapshotUpdatedAt,
+  }, [t, koanBlocked, dashboardPending, dashboardStarting, loading, authChecking, koanError, data.warnings, data.noticesUpdatedAt, data.snapshotUpdatedAt,
     data.surveysUpdatedAt, data.scheduleUpdatedAt, data.futureScheduleUpdatedAt, data.coursesUpdatedAt]);
   const taskIssue = cleCollectionIssue(cleData, "tasks", cleIssue);
   const tasksState = useMemo<CollectionState>(() => ({
-    name: t("課題"), loaded: Boolean(cleData.tasksUpdatedAt), issue: taskIssue,
+    blocked: cleBlocked, name: t("課題"), loaded: Boolean(cleData.tasksUpdatedAt), issue: taskIssue,
     loading: cleLoading || authChecking || dashboardStarting || (dashboardPending && !cleData.tasksUpdatedAt && !taskIssue),
-  }), [t, dashboardPending, dashboardStarting, cleData.tasksUpdatedAt, cleLoading, authChecking, taskIssue]);
+  }), [t, cleBlocked, dashboardPending, dashboardStarting, cleData.tasksUpdatedAt, cleLoading, authChecking, taskIssue]);
   const messageIssue = cleCollectionIssue(cleData, "messages", cleIssue);
   const messagesLoaded = Boolean(cleData.coursesUpdatedAt && cleData.messagesUpdatedAt && cleData.announcementsUpdatedAt);
   const communicationStates = useMemo<CollectionState[]>(() => [
     {
-      name: t("連絡"), loaded: messagesLoaded, issue: messageIssue,
+      blocked: cleBlocked, name: t("連絡"), loaded: messagesLoaded, issue: messageIssue,
       loading: cleLoading || authChecking || dashboardStarting || (dashboardPending && !messagesLoaded && !messageIssue),
     },
     noticeState,
-  ], [t, dashboardPending, dashboardStarting, messagesLoaded, cleLoading, authChecking, messageIssue, noticeState]);
+  ], [t, cleBlocked, dashboardPending, dashboardStarting, messagesLoaded, cleLoading, authChecking, messageIssue, noticeState]);
   const dashboardStates = useMemo(() => [...communicationStates, courseState], [communicationStates, courseState]);
   const resetCaches = useCallback((groups: CacheGroup[]) => {
     const result = clearCacheGroups(groups);
@@ -1652,9 +1766,35 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     initialLogin.current = null;
     setAuthSettings(next);
   }, []);
+  const courseTaskReads = useRef(new Map<string, { at: number; failed: boolean }>());
+  const loadCourseTasks = useCallback(async (registration: CourseRegistration, courseId: string, manual: boolean, signal: AbortSignal, onStart: () => void) => {
+    const previous = cleDataRef.current;
+    const key = JSON.stringify([previous.ownerHash, courseId]);
+    const last = courseTaskReads.current.get(key);
+    if (!manual && last && Date.now() - last.at < 5 * 60_000) return { failed: last.failed };
+    const read = { at: Date.now(), failed: true };
+    // Keep retry available if a lookup failed or was interrupted before the cache write.
+    const result = await refreshCourseTaskStatuses(previous, registration, async () => {
+      courseTaskReads.current.set(key, read);
+      onStart();
+      return (await ensureCleLogin()).tabId;
+    }, signal, manual).finally(refreshSnapshotAvailability);
+    if (!result || signal.aborted) return;
+    return withStorageLock(CLE_CACHE_KEY, () => {
+      // Don't overwrite a dashboard refresh, account switch or cache clear from another tab.
+      if (signal.aborted || previous !== cleDataRef.current ||
+          readCacheRaw(CLE_CACHE_KEY) !== cacheRaw.current[CLE_CACHE_KEY]) return;
+      const failure = recordCacheWrite(CLE_CACHE_KEY, saveCleCache(result.data));
+      cleDataRef.current = result.data;
+      setCleData(result.data);
+      read.failed = result.failed || Boolean(failure);
+      return { failed: read.failed };
+    });
+  }, [recordCacheWrite, refreshSnapshotAvailability]);
   const onOpenMaterials = useCallback(() => {
     if (selectedCourse) void openMaterials(selectedCourse);
   }, [openMaterials, selectedCourse]);
+  const courseTasksBlocked = blocked("courseTasks");
   const detail = useMemo(() => selectedCourse && <CourseDetail
     key={selectedCourse.code}
     course={selectedCourse}
@@ -1681,7 +1821,9 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     materialLoading={activeMaterials && materialLoading}
     materialsBusy={materialsBusy}
     onOpenMaterials={onOpenMaterials}
-  />, [selectedCourse, seen, data.notices, tasksState, communicationStates, dashboardBusy, update, closeCourse,
+    loadCourseTasks={loadCourseTasks}
+    courseTasksBlocked={courseTasksBlocked}
+  />, [courseTasksBlocked, loadCourseTasks, selectedCourse, seen, data.notices, tasksState, communicationStates, dashboardBusy, update, closeCourse,
     markNoticeRead, openAnnouncement, selectedMaterials, selectedCleId, activeMaterials, materialLoading,
     selectedMaterialError, materialsBusy, downloadFeedback, activeDownload, downloadMaterial, downloadAllMaterials,
     openMaterials, onOpenMaterials]);
@@ -1717,6 +1859,9 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
                 <span className={`sync-indicator${syncChromeActive ? " is-active" : ""}`} aria-hidden="true" />
                 <span role="status" aria-live="polite">{isOffline ? t("オフライン · 保存済みを表示") : activeSync
                   ? msg.syncing(t(appViews[activeSync]))
+                  : verifying ? t("ログイン状態を確認しています")
+                  : needsLogin ? t("ログイン結果を確認してください")
+                  : verifiedWaiting && !syncHasIssue ? t("ログインを確認しました。")
                   : status === ONBOARDING_LOGIN_FAILED ? t("自動ログイン失敗・設定で修正")
                   : currentFeedback || (syncHasIssue ? t("一部の情報を更新できませんでした")
                     : currentSyncTarget === "dashboard" && hasStale ? t("一部の情報が古くなっています") : topbarStatus)}</span>
@@ -1740,10 +1885,15 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
               <div className="sync-popover" role="region" tabIndex={0} aria-label={t("同期の詳細")}>
                 <h2 className="modal-heading modal-title">{t("同期の状態")}</h2>
                 {isOffline && <p className="sync-offline-note">{autoSyncEnabled.current || requestedSyncs.current.size > 0 ? t("接続後に自動同期を再開します。") : t("接続後に更新できます。")}</p>}
-                <SourceStatus source="KOAN" loaded={koanLoaded} loading={loading || authChecking || dashboardStarting} busy={dashboardBusy} error={hasKoanError} partial={hasKoanPartial} status={status} updatedAt={latestTimestamp(data.lightUpdatedAt, data.surveysUpdatedAt, data.noticesUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
-                <SourceStatus source="CLE" loaded={cleLoaded} loading={cleLoading || dashboardStarting} busy={dashboardBusy} error={hasCleError} partial={hasClePartial} status={cleStatus} updatedAt={latestTimestamp(cleData.updatedAt, cleData.messagesUpdatedAt, cleData.tasksUpdatedAt)} onRetry={() => void requestSync("dashboard", true)} />
-                <SourceStatus source={t("掲示")} loaded={Boolean(data.snapshotUpdatedAt)} loading={referenceBusy} busy={referenceBusy || snapshotAvailability?.reason === "syncing"} error={snapshotError} partial={snapshotPartial} status={snapshotPartial ? snapshotPartialStatus : snapshotStatus} updatedAt={data.snapshotUpdatedAt} stale={snapshotExpired} onRetry={() => void requestSync("reference", true)} />
-                <SourceStatus source={t("成績")} loaded={Boolean(gradesData)} loading={gradesLoading || activeSyncs.includes("grades")} busy={gradesBusy} error={showGradesError} partial={showGradesPartial} status={gradesStatus} updatedAt={gradesData?.updatedAt ?? null} onRetry={() => void requestSync("grades", true)} />
+                {DASHBOARD_SOURCES.map(source => serverWaits[source] > snapshotNow && (
+                  <p className="sync-offline-note" key={source}>
+                    {source.toUpperCase()} · {t("更新可能時刻")} {dates.clock.format(Math.ceil(serverWaits[source] / 60_000) * 60_000)}
+                  </p>
+                ))}
+                <SourceStatus {...recovery("koan", koanKind)} disabled={blocked("koan")} source="KOAN" loaded={koanLoaded} loading={loading || authChecking || dashboardStarting} busy={dashboardBusy} error={hasKoanError} needsLogin={koanNeedsLogin} partial={hasKoanPartial} status={status} updatedAt={latestTimestamp(data.lightUpdatedAt, data.surveysUpdatedAt, data.noticesUpdatedAt)} onRetry={() => void requestSync("dashboard", true, false, false, { koan: true, cle: false })} />
+                <SourceStatus {...recovery("cle", cleKind)} disabled={blocked("cle")} source="CLE" loaded={cleLoaded} loading={cleLoading || dashboardStarting} busy={dashboardBusy} error={hasCleError} needsLogin={cleNeedsLogin} partial={hasClePartial} status={cleStatus} updatedAt={latestTimestamp(cleData.updatedAt, cleData.messagesUpdatedAt, cleData.tasksUpdatedAt)} onRetry={() => void requestSync("dashboard", true, false, false, { koan: false, cle: true })} />
+                <SourceStatus {...recovery("koan", snapshotKind)} disabled={blocked("reference")} source={t("掲示")} loaded={Boolean(data.snapshotUpdatedAt)} loading={referenceBusy} busy={referenceBusy || snapshotAvailability?.reason === "syncing"} error={snapshotError} needsLogin={snapshotNeedsLogin} partial={snapshotPartial} status={snapshotPartial ? snapshotPartialStatus : snapshotStatus} updatedAt={data.snapshotUpdatedAt} stale={snapshotExpired} onRetry={() => void requestSync("reference", true)} />
+                <SourceStatus {...recovery("koan", gradesKind)} disabled={blocked("grades")} source={t("成績")} loaded={Boolean(gradesData)} loading={gradesLoading || activeSyncs.includes("grades")} busy={gradesBusy} error={showGradesError} needsLogin={gradesNeedsLogin} partial={showGradesPartial} status={gradesStatus} updatedAt={gradesData?.updatedAt ?? null} onRetry={() => void requestSync("grades", true)} />
                 <dl className="sync-times">
                   {resources.map(([name, stamp, ttl]) => <div key={name}>
                     <dt>{t(name)}</dt>
@@ -1759,7 +1909,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
               aria-description={refreshLabel === topbarState.label ? undefined : refreshLabel}
               className="header-action"
               type="button"
-              disabled={topbarState.busy}
+              disabled={topbarState.busy || !!verifying || blocked(currentSyncTarget)}
               aria-busy={topbarState.busy || undefined}
               onClick={topbarState.action}
             >
@@ -1817,7 +1967,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         ) : view === "reference" ? (
           <ReferenceDesk
             key={restoration}
-            onRetry={topbarState.action}
+            onRetry={blocked(currentSyncTarget) ? undefined : topbarState.action}
             allNotices={data.notices}
             busy={referenceBusy || snapshotAvailability?.reason === "syncing"}
             loading={referenceBusy || (awaitingCheck("reference") && !snapshotError && !snapshotPartial &&
@@ -1831,7 +1981,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         ) : view === "grades" ? (
           <Suspense fallback={null}>
             <Grades
-              onRetry={topbarState.action}
+              onRetry={blocked(currentSyncTarget) ? undefined : topbarState.action}
               data={gradesData}
               busy={gradesBusy}
               loading={!gradesData && (gradesBusy || (awaitingCheck("grades") && !showGradesError))}
@@ -2026,9 +2176,10 @@ function TaskDue({ task, now }: { task: CleTask; now: number }) {
   if (due === null) return <span className="task-due">{task.dueAt ? t("期限不明") : t("期限なし")}</span>;
   // Submitted work needs no deadline warning.
   const group = taskGroup(task, now);
-  const timing = group === "done" ? ""
-    : group === "overdue" ? t("期限超過") : dateKey(new Date(due)) === todayKey(now) ? t("今日") : "";
-  return <time className={`task-due${timing ? " task-due-attention" : ""}`} dateTime={task.dueAt!}>
+  const timing = group === "done" || group === "blocked" || isPastTask(task, now) ? ""
+    : group === "overdue" ? t("期限超過") : dateKey(new Date(due)) === todayKey(now) ? t("今日")
+    : dateKey(new Date(due)) === dateKey(addDays(new Date(now), 1)) ? t("明日") : "";
+  return <time data-tomorrow={timing === t("明日") || undefined} className={`task-due${timing ? " task-due-attention" : ""}`} dateTime={task.dueAt!}>
     {dates.time.format(due)}
     {timing && <small>{timing}</small>}
   </time>;
@@ -2206,7 +2357,9 @@ function SourceStatus({
   loading,
   busy,
   error,
+  needsLogin, verified, checking, checkDisabled, onCheck, onLogin,
   stale = false,
+  disabled,
   partial,
   onRetry,
 }: {
@@ -2217,14 +2370,22 @@ function SourceStatus({
   loading: boolean;
   busy?: boolean;
   error: boolean;
+  needsLogin?: boolean;
+  verified: boolean;
+  checking: boolean;
+  checkDisabled: boolean;
+  onCheck: () => void;
+  onLogin: () => void;
   stale?: boolean;
+  disabled: boolean;
   partial: boolean;
   onRetry?: () => void;
 }) {
   const { t, msg, dates, diagnostic } = useLocale();
   const isBusy = loading || Boolean(busy);
-  const actionText = error || partial ? t("再試行") : t("取得");
-  const state = loading
+  const recover = error && needsLogin;
+  const actionText = recover ? t("ログインを確認") : error || partial ? t("再試行") : loaded ? t("更新") : t("取得");
+  const state = verified ? "idle" : loading
     ? "loading"
     : error
       ? "error"
@@ -2248,10 +2409,21 @@ function SourceStatus({
   return (
     <div className={`source-status source-status-${state}`}>
       <span className="source-status-name">{source}</span>
-      <span className="source-status-message" role={error ? "alert" : "status"}>{message}</span>
-      {(error || partial || !loaded) && onRetry && (
-        <button type="button" onClick={onRetry} disabled={isBusy} aria-busy={isBusy || undefined}
-          aria-label={isBusy ? `${source} ${actionText}` : undefined}>
+      <span className="source-status-message" role={error ? "alert" : "status"}>
+        {verified ? t(verifiedMessage) : recover ? <>
+          {checking ? t("ログイン状態を確認しています") : status === signedOutMessage || status === checkFailedMessage
+            ? t(status) : t("自動再送を停止しました。公式画面でログイン後、ここに戻ると確認します。")}{" "}
+          <a onClick={onLogin} href={source === "CLE" ? "https://www.cle.osaka-u.ac.jp/ultra" : PORTAL_URL}
+            target="_blank" rel="noopener noreferrer">{t("ログイン画面を開く")}</a>
+        </> : message}
+      </span>
+      {recover ? (
+        <button type="button" onClick={onCheck} disabled={isBusy || disabled || checkDisabled} aria-busy={checking || undefined}>
+          {checking ? t("確認中…") : actionText}
+        </button>
+      ) : !verified && onRetry && (
+        <button type="button" onClick={onRetry} disabled={isBusy || disabled} aria-busy={isBusy || undefined}
+          aria-label={isBusy || (!error && !partial && loaded) ? `${source} ${actionText}` : undefined}>
           {isBusy ? t("更新中…") : actionText}
         </button>
       )}
@@ -2260,6 +2432,9 @@ function SourceStatus({
 }
 
 type SelectCourse = (code: string, trigger: HTMLButtonElement) => void;
+
+const emptyClockTasks: CleTask[] = [];
+const emptySeen: FirstSeen = {};
 
 const CoursesPage = memo(function CoursesPage({
   courses, state, busy, onRetry, onSelectCode, selectedCode, detail,
@@ -2275,6 +2450,10 @@ const CoursesPage = memo(function CoursesPage({
   const locale = useLocale();
   const { t } = locale;
   const courseDisplayName = useContext(CourseNames);
+  const now = useVisibleClock(emptyClockTasks, emptySeen);
+  const today = weekdayForChange(japanTime(now).slice(0, 10));
+  const changes = useMemo(() => upcomingChanges(courses.flatMap(course =>
+    course.changes.map(change => ({ ...change, code: course.code }))), now), [courses, now]);
   const { scheduled, irregular } = useMemo(() => {
     const scheduled: CourseSummary[] = [];
     const irregular: CourseSummary[] = [];
@@ -2290,17 +2469,26 @@ const CoursesPage = memo(function CoursesPage({
     title={state.loading ? t("授業情報を取得しています") : state.issue ? t("授業情報を確認できていません") :
       state.loaded ? t("授業情報がありません") : t("授業情報はまだ取得していません")}
     description={state.issue && !state.loading ? t("ヘッダーの同期の詳細を確認してください。") : undefined}
-    action={(state.issue || !state.loaded) && <FetchAction onClick={onRetry} busy={busy} label={state.issue ? undefined : t("授業情報を取得")} />}
+    action={(state.issue || !state.loaded) && <FetchAction onClick={onRetry} busy={busy} disabled={state.blocked} label={state.issue ? undefined : t("授業情報を取得")} />}
     headingLevel={2}
   />;
   return (
     <div className={`weekly-layout${detail ? " has-course" : ""}`}>
       <div className="weekly-grid-pane" aria-label={t("週間時間割の表示領域")} tabIndex={0}>
-        <CourseTimetable courses={scheduled} onSelect={onSelectCode} selectedCode={selectedCode} />
+        <CourseTimetable today={today} now={now} courses={scheduled} onSelect={onSelectCode} selectedCode={selectedCode} />
       </div>
       <div className="weekly-side">
         {detail}
-        {(!detail || irregular.length > 0) && (
+        {!detail && changes.length > 0 && <section className="outside-courses weekly-changes">
+          <h2>{t("直近の休講・変更")}</h2>
+          {changes.map((change, index) => <button key={index} type="button" className="outside-course row-action"
+            onClick={event => onSelectCode(change.code, event.currentTarget)}>
+            <span><strong>{courseDisplayName(change.course)}</strong>
+              <small><b>{locale.translateLabel(change.type)}</b> · {changeDescription(change, locale)}</small>
+            </span><span aria-hidden="true">›</span>
+          </button>)}
+        </section>}
+        {((!detail && !changes.length) || irregular.length > 0) && (
           <section className="outside-courses" aria-label={t("時間割外の科目")}>
             <h2>{t("時間割外の科目")}</h2>
             {!irregular.length && <EmptyState icon="book-open" variant="rail"
@@ -2322,13 +2510,15 @@ const CoursesPage = memo(function CoursesPage({
 });
 
 const CourseTimetable = memo(function CourseTimetable({
-  courses, onSelect, selectedCode,
+  courses, onSelect, selectedCode, today, now,
 }: {
+  today?: string;
+  now: number;
   courses: CourseSummary[];
   onSelect: SelectCourse;
   selectedCode?: string;
 }) {
-  const { t, msg } = useLocale();
+  const { t, msg, translateLabel } = useLocale();
   const courseDisplayName = useContext(CourseNames);
   const slots = useMemo(() => {
     const result = new Map<string, CourseSummary[]>();
@@ -2345,7 +2535,7 @@ const CourseTimetable = memo(function CourseTimetable({
     <div className="weekly-grid" role="table" aria-label={t("授業時間割")}>
       <div className="weekly-grid-heading" role="row">
         <div role="columnheader" aria-label={t("時限")} />
-        {timetableDays.map((day) => <div role="columnheader" key={day}>{t(day)}</div>)}
+        {timetableDays.map((day) => <div role="columnheader" key={day} aria-current={day === today ? "date" : undefined}>{t(day)}{day === today && <small>{t("今日")}</small>}</div>)}
       </div>
       {timetablePeriods.map((period) => (
         <div className="weekly-grid-period" role="row" key={period}>
@@ -2353,13 +2543,21 @@ const CourseTimetable = memo(function CourseTimetable({
           {timetableDays.map((day) => (
             <div className="weekly-grid-cell" role="cell" key={day}>
               {slots.get(day + period)?.map((course) => {
+                const change = upcomingChanges(course.changes, now).find(item => {
+                  if (item.date === "今週" || periodNumber(item.period) !== period) return false;
+                  const at = changeTimestamp(item.date, now);
+                  return at !== null && weekdayForChange(dateKey(new Date(at))) === day;
+                });
+                const at = change && changeTimestamp(change.date, now);
+                const label = change && at != null
+                  ? `${shortDeadline(at, now, t("今日"))} ${translateLabel(change.type)}` : "";
                 const room = courseTeacherRoom(course.koan).room;
                 return <button key={course.code} type="button" className="weekly-course-button"
-                  aria-label={msg.classLabel(courseDisplayName(course.koan.title), msg.slot(t(day), period), room === "未取得" ? t("未取得") : room)}
+                  aria-label={msg.classLabel(courseDisplayName(course.koan.title), msg.slot(t(day), period), label || (room === "未取得" ? t("未取得") : room))}
                   aria-pressed={course.code === selectedCode}
                   onClick={(event) => onSelect(course.code, event.currentTarget)}>
                   <strong>{courseDisplayName(course.koan.title)}</strong>
-                  {room !== "未取得" && <small>{room}</small>}
+                  {label ? <small className="slot-change">{label}</small> : room !== "未取得" && <small>{room}</small>}
                 </button>;
               })}
             </div>
@@ -2376,7 +2574,7 @@ const courseTabs = [
 
 const CourseDetail = memo(function CourseDetail({
   course, seen, snapshotNotices, tasksState, communicationStates, onRetry, onClose, onOpenNotice, onOpenAnnouncement,
-  onOpenMaterials, materials, materialsPanel, materialsBusy, materialLoading, dashboardBusy,
+  onOpenMaterials, materials, materialsPanel, materialsBusy, materialLoading, dashboardBusy, courseTasksBlocked, loadCourseTasks,
 }: {
   course: CourseSummary;
   seen: FirstSeen;
@@ -2388,6 +2586,9 @@ const CourseDetail = memo(function CourseDetail({
   onOpenNotice: (notice: Notice) => void;
   onOpenAnnouncement: (ann: CleAnnouncement) => void;
   onOpenMaterials: () => void;
+  courseTasksBlocked: boolean;
+  loadCourseTasks: (registration: CourseRegistration, courseId: string, manual: boolean, signal: AbortSignal, onStart: () => void) =>
+    Promise<{ failed: boolean } | undefined>;
   materials: CleMaterialList | null;
   materialsPanel: ReactNode;
   materialsBusy: boolean;
@@ -2402,12 +2603,53 @@ const CourseDetail = memo(function CourseDetail({
   const items = useMemo(() => communicationItems(course.notices, course.announcements, course.messages),
     [course.notices, course.announcements, course.messages]);
   const { state: { courseTab }, navigate } = useContext(NavigationContext)!;
+  const summary = useMemo(() => summarize(selectTasks(course.tasks, { now, seen }), seen, now), [course.tasks, seen, now]);
+  const { pending, groups } = summary;
+  const unread = items.reduce((total, item) => total + item.unreadCount, 0);
   const [initialTab] = useState<typeof courseTabs[number]["id"]>(() => {
+    if (summary.count) return "tasks";
+    if (unread) return "communications";
     if (course.tasks.length) return "tasks";
     if (items.length) return "communications";
     return materials?.materials.length ? "materials" : "tasks";
   });
   const tab = courseTab ?? initialTab;
+  const [taskRead, setTaskRead] = useState<"loading" | "failed" | null>(null);
+  const [taskRequest, setTaskRequest] = useState(0);
+  const handledRetry = useRef(0);
+  // A clock tick can observe this lookup's own CLE lease.
+  const waitForCourseTasks = courseTasksBlocked && taskRead !== "loading";
+  const courseId = course.cleCourse?.courseId;
+  const completedTaskRead = useRef<string | null>(null);
+  useEffect(() => {
+    if (tab !== "tasks" || !courseId) {
+      completedTaskRead.current = null;
+      setTaskRead(null);
+      return;
+    }
+    // Wait for any dashboard sync already in progress. A later sync while the
+    // panel stays open must not repeat the course lookup.
+    const request = `${courseId}:${taskRequest}`;
+    if (completedTaskRead.current === request || dashboardBusy || waitForCourseTasks) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const manual = taskRequest !== handledRetry.current;
+    handledRetry.current = taskRequest;
+    // Let a discarded mount cancel before it can consume the course read interval.
+    void Promise.resolve().then(() => {
+      if (signal.aborted) return;
+      return loadCourseTasks(course.koan, courseId, manual, signal, () => setTaskRead("loading"));
+    }).then(result => {
+      if (signal.aborted) return;
+      completedTaskRead.current = request;
+      setTaskRead(result?.failed ? "failed" : null);
+    }, () => {
+      if (signal.aborted) return;
+      completedTaskRead.current = request;
+      setTaskRead("failed");
+    });
+    return () => controller.abort();
+  }, [tab, courseId, course.koan, dashboardBusy, waitForCourseTasks, loadCourseTasks, taskRequest]);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus({ preventScroll: true }), []);
   const currentChanges = useMemo(() => upcomingChanges(course.changes, now), [course.changes, now]);
@@ -2415,13 +2657,23 @@ const CourseDetail = memo(function CourseDetail({
     const current = new Set(currentChanges);
     return course.changes.filter(change => !current.has(change));
   }, [course.changes, currentChanges]);
-  const orderedTasks = useMemo(() => selectTasks(course.tasks, { now, seen }), [course.tasks, now, seen]);
+  const pastTasks = groups.overdue.filter(task => isPastTask(task, now));
+  const newGrades = groups.done.filter(task => isNewGrade(task, seen, now)).length;
+  const newMaterials = materials?.materials.filter(item => item.isNew || item.isUpdated).length;
+  const materialsLabel = materials?.materials.some(item => item.isUpdated) ? t("更新あり") : t("新着");
+  const taskRows = (rows: CleTask[]) => groupRows(rows.map(task =>
+    <CleTaskRow task={task} now={now} fresh={isNewGrade(task, seen, now) || isNewUndated(task, seen, now)} key={taskKey(task)} />), 64);
   const tasksKnown = collectionReady(tasksState) && Boolean(course.cleCourse);
   const communicationsKnown = communicationStates.every(collectionReady) && Boolean(course.cleCourse);
+  const countLabels = {
+    tasks: undefined,
+    communications: unread ? `${t("未読")} ${unread}` : undefined,
+    materials: !materialLoading && newMaterials ? `${materialsLabel} ${newMaterials}` : undefined,
+  };
   const counts = {
-    tasks: course.tasks.length || (tasksKnown ? 0 : "—"),
-    communications: items.length || (communicationsKnown ? 0 : "—"),
-    materials: materialLoading ? t("取得中…")
+    tasks: summary.count || (tasksKnown ? 0 : "—"),
+    communications: unread || items.length || (communicationsKnown ? 0 : "—"),
+    materials: materialLoading ? t("取得中…") : newMaterials ? newMaterials
       : materials && (materials.complete !== false || materials.materials.length) ? materials.materials.length
       : !course.cleCourse || materialsPanel ? t("未確認") : t("未取得"),
   };
@@ -2436,8 +2688,8 @@ const CourseDetail = memo(function CourseDetail({
             </svg>
           </button>
           <div className="desktop-course-links">
-            {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE ↗</AuthenticatedLink>}
-            {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>{t("シラバス ↗")}</AuthenticatedLink>}
+            {course.cleCourse && <AuthenticatedLink href={cleCourseUrl(course.cleCourse.courseId)}>CLE<ExternalLinkIcon /></AuthenticatedLink>}
+            {course.koan.syllabusUrl && <AuthenticatedLink href={course.koan.syllabusUrl}>{t("シラバス")}<ExternalLinkIcon /></AuthenticatedLink>}
           </div>
         </div>
         <div className="pane-heading">
@@ -2458,7 +2710,7 @@ const CourseDetail = memo(function CourseDetail({
         </Disclosure>}
       </div>
       <PaneTabs prefix="course" label={t("授業情報")} selected={tab}
-        tabs={courseTabs.map((item) => ({ ...item, count: counts[item.id] }))}
+        tabs={courseTabs.map((item) => ({ ...item, count: counts[item.id], countLabel: countLabels[item.id] }))}
         onSelect={(next) => {
           if (next === tab) return;
           if (!courseTab) navigate({ courseTab: tab }, "replace");
@@ -2469,9 +2721,38 @@ const CourseDetail = memo(function CourseDetail({
       {courseTabs.map((item) => <div key={item.id} role="tabpanel" id={`course-panel-${item.id}`}
         aria-labelledby={`course-tab-${item.id}`} className="course-scroll-panel" hidden={tab !== item.id} tabIndex={item.id === "materials" && materialsPanel ? -1 : 0}>
         {tab === item.id && (item.id === "tasks" ? <>
-          <CollectionFeedback actionBusy={dashboardBusy} states={[tasksState]} onRetry={onRetry} hasContent={!!orderedTasks.length} />
-          {groupRows(orderedTasks.map((task) => <CleTaskRow task={task} now={now} key={`${task.courseId}:${task.id}`} />), 73)}
-          {!orderedTasks.length && (tasksKnown || collectionReady(tasksState)) &&
+          <CollectionFeedback actionBusy={dashboardBusy} states={[tasksState]} onRetry={onRetry} hasContent={!!course.tasks.length} />
+          {taskRead && <div className="course-task-progress" role="status">
+            {taskRead === "loading" ? <>{t("提出状況")} · {t("確認中…")}</> : <>
+              <span>{t("提出状況")} · {t("一部の情報を取得できませんでした")}</span>
+              <button type="button" className="text-action" disabled={dashboardBusy || courseTasksBlocked} onClick={() => setTaskRequest(n => n + 1)}>
+                {t("再試行")}
+              </button>
+            </>}
+          </div>}
+          {summary.uncertain > 0 && <div className="task-context">
+            {t("未提出")} {summary.count - summary.uncertain} · {t("未確認")} {summary.uncertain}
+          </div>}
+          {(["upcoming", "overdue", "undated"] as const).map(group => pending[group].length > 0 &&
+            <section key={group} className="task-section">
+              <h3>{t(taskLabels[group])} {pending[group].length}</h3>
+              {taskRows(pending[group])}
+            </section>)}
+          {groups.blocked.length > 0 && <details className="task-archive">
+            <summary>{t("公開前・制限中・終了")} · {groups.blocked.length}</summary>
+            {taskRows(groups.blocked)}
+          </details>}
+          {groups.done.length > 0 && <details className="task-archive">
+            <summary>{t("提出済み・採点済み")} · {groups.done.length}
+              {newGrades > 0 && <span className="fresh">　{t("新しい採点")} {newGrades}</span>}
+            </summary>
+            {taskRows(groups.done)}
+          </details>}
+          {pastTasks.length > 0 && <details className="past-tasks" key={course.code}>
+            <summary>{t("過去の課題")} · {pastTasks.length}</summary>
+            {taskRows(pastTasks)}
+          </details>}
+          {!course.tasks.length && (tasksKnown || collectionReady(tasksState)) &&
             <EmptyState icon={tasksKnown ? "check-circle" : "info"} variant="subtle" title={tasksKnown ? t("課題はありません") : t("CLEの対応する授業が未確認です")} />}
         </> : item.id === "communications" ? <>
           <CollectionFeedback actionBusy={dashboardBusy} states={communicationStates} onRetry={onRetry} hasContent={!!items.length} />
@@ -2535,7 +2816,7 @@ const MaterialRow = memo(function MaterialRow({
       disabled={busy || loading} onChange={event => onSelect(version, event.target.checked)} />
     <div className="material-info">
       <strong title={material.fileName}>
-        {material.isNew && <em>NEW</em>}
+        {material.isNew ? <em>{t("新着")}</em> : material.isUpdated && <em>{t("更新あり")}</em>}
         {labels.heading}
       </strong>
       <small>{metadata.filter(Boolean).join(" · ")}</small>
@@ -2599,7 +2880,7 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
   }, []);
   const rows = useMemo(() => list?.materials.map(material => ({
     material, version: materialVersion(list, material),
-  })) ?? [], [list]);
+  })).sort((a, b) => Number(!!(b.material.isNew || b.material.isUpdated)) - Number(!!(a.material.isNew || a.material.isUpdated))) ?? [], [list]);
   const terms = useMemo(() => searchTerms(query), [query]);
   const visible = useMemo(() => rows.filter(({ material }) =>
     matchesSearch(terms, material, material.title, material.fileName, ...material.folderPath)),
@@ -2657,7 +2938,7 @@ function CourseMaterialsContent({ list, loading, error, feedback, active, busy, 
   </div>;
 }
 
-type CollectionState = { name: string; loaded: boolean; loading: boolean; issue: string };
+type CollectionState = { blocked: boolean; name: string; loaded: boolean; loading: boolean; issue: string };
 
 function collectionReady(state: CollectionState) {
   return state.loaded && !state.loading && !state.issue;
@@ -2684,7 +2965,7 @@ function CollectionFeedback({ states, onRetry, actionBusy, hasContent = false }:
           ? busy ? t("保存済みを表示中 · 更新中") : t("保存済みを表示中 · 最新情報は未確認")
           : t("情報を取得して、最新の状態を確認してください。")}
         action={!busy && <button className="desktop-outline-button" type="button" onClick={onRetry}
-          disabled={actionBusy} aria-busy={actionBusy || undefined} aria-label={msg.load(names, failed)}>
+          disabled={actionBusy || pending.every(state => state.blocked)} aria-busy={actionBusy || undefined} aria-label={msg.load(names, failed)}>
           {actionBusy ? t("更新中…") : failed ? t("再試行") : t("取得する")}
         </button>} />
     </div>
@@ -2730,7 +3011,7 @@ function periodFinished(period: string, today: string, time: string) {
   return !!times && time >= times[1];
 }
 
-const contactScopes = { all: "すべて", course: "授業連絡", personal: "個別連絡" } as const;
+const contactScopes = { all: "すべて", unread: "未読", course: "授業連絡", personal: "個別連絡" } as const;
 
 const Dashboard = memo(function Dashboard({
   feed, dashboardBusy,
@@ -2849,14 +3130,15 @@ const Dashboard = memo(function Dashboard({
   const ready = communicationStates.every(collectionReady);
   const counts = {
     all: items.length || (ready ? 0 : "—"),
+    unread: items.filter(item => item.unreadCount > 0).length || (ready ? 0 : "—"),
     course: items.length - personalCount || (ready ? 0 : "—"),
     personal: personalCount || (collectionReady(noticeState) ? 0 : "—"),
   };
   const filteredItems = useMemo(() => !showCommunications || contactScope === "all" ? items
-    : items.filter(item => isPersonalContact(item) === (contactScope === "personal")),
+    : items.filter(item => contactScope === "unread" ? item.unreadCount > 0 : isPersonalContact(item) === (contactScope === "personal")),
     [items, contactScope, showCommunications]);
   const filteredStates = contactScope === "personal" ? [noticeState] : communicationStates;
-  const { pendingTasks, undated, fresh } = useMemo(() =>
+  const { pendingTasks, count, overdue, blocked, uncertain, undated, fresh } = useMemo(() =>
     homeTasks(cleData.tasks, now, seen, maxPreviewRows), [cleData.tasks, now, seen]);
   const surveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
   const content = useRef<HTMLDivElement>(null);
@@ -2873,6 +3155,9 @@ const Dashboard = memo(function Dashboard({
   }, []);
   const { taskCount, contactCount } = previewCounts(height, pendingTasks.length, items.length);
   const previewTasks = pendingTasks.slice(0, taskCount);
+  const hiddenOverdue = overdue - previewTasks.filter(task => taskGroup(task, now) === "overdue").length;
+  const showFilteredTasks = (status: TaskStatusFilter) =>
+    navigate({ view: "tasks", tasks: { ...defaultTaskOptions, status } });
   // The reserved KOAN or CLE item may come from outside the first three.
   const communicationPreview = useMemo(() => [
     ...preview, ...items.slice(0, contactCount).filter(item => !preview.includes(item)),
@@ -2933,7 +3218,7 @@ const Dashboard = memo(function Dashboard({
             </div>
           </div>
           <FilterGroup selected={contactScope} label={t("連絡の種類")} className="contact-filters">
-            {(Object.keys(contactScopes) as (keyof typeof contactScopes)[]).map(scope =>
+            {(Object.keys(contactScopes) as (keyof typeof contactScopes)[]).filter(scope => scope !== "unread" || counts.unread !== 0 || contactScope === scope).map(scope =>
               <button key={scope} type="button" aria-pressed={contactScope === scope}
                 aria-controls="contact-results" data-empty={counts[scope] === 0} onClick={() => {
                   if (contactScope === scope) return;
@@ -2952,21 +3237,29 @@ const Dashboard = memo(function Dashboard({
         </section> : <>
           <section className="next-actions" aria-labelledby="home-tasks-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-tasks-title">{t("課題")}</h2></div>
-              <button className="text-action" type="button" onClick={onShowTasks}>{t("課題一覧 ›")}</button>
+              <div><h2 id="home-tasks-title">{t("課題")}</h2>
+                {(count > 0 || collectionReady(tasksState)) && <span>{t("未提出")} {count - uncertain}{uncertain > 0 && ` · ${t("未確認")} ${uncertain}`}</span>}
+              </div>
+              <button className="text-action" type="button" onClick={onShowTasks}>{count > previewTasks.length && `${previewTasks.length} / ${count}　`}{t("課題一覧 ›")}</button>
             </div>
             <CollectionFeedback actionBusy={dashboardBusy} states={[tasksState]} onRetry={onRetry} hasContent={!!previewTasks.length} />
+            {hiddenOverdue > 0 && <button className="row-action task-shortcut overdue-link" type="button" onClick={() => showFilteredTasks("overdue")}>
+              {t("期限超過")} {msg.count(overdue)} ›
+            </button>}
             {previewTasks.map((task) => <CleTaskRow task={task} now={now} showCourse key={`${task.courseId}:${task.id}`} />)}
-            {undated > 0 && <button className="row-action undated-link" type="button" onClick={onShowUndated}>
+            {undated > 0 && <button className="row-action task-shortcut undated-link" type="button" onClick={onShowUndated}>
               {msg.undated(undated, fresh)} ›
             </button>}
+            {blocked > 0 && <button className="row-action task-shortcut" type="button" onClick={() => showFilteredTasks("blocked")}>
+              {t("公開前・制限中・終了")} {msg.count(blocked)} ›
+            </button>}
             {!previewTasks.length && collectionReady(tasksState) && <EmptyState icon="check-circle" variant="dashboard"
-              title={cleData.tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
+              title={cleData.tasks.some(task => taskGroup(task, now) === "overdue" && isPastTask(task, now)) ? t("過去の課題は「期限切れ」で確認できます") : cleData.tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
             />}
           </section>
           <section aria-labelledby="home-communications-title">
             <div className="pane-heading home-pane-heading">
-              <div><h2 id="home-communications-title">{t("連絡")}</h2></div>
+              <div><h2 id="home-communications-title">{t("連絡")}</h2>{Number(counts.unread) > 0 && <span>{t("未読")} {counts.unread}</span>}</div>
               <button className="text-action" type="button" ref={communicationsTrigger}
                 onClick={() => navigate({ showCommunications: true })}>{t("連絡一覧 ›")}</button>
             </div>
@@ -3046,11 +3339,11 @@ const DailyClasses = memo(function DailyClasses({ date, schedule, changes, cours
   });
 });
 
-function CleTaskRow({ task, now, showCourse = false }: { task: CleTask; now: number; showCourse?: boolean }) {
+function CleTaskRow({ task, now, showCourse = false, fresh = false }: { task: CleTask; now: number; showCourse?: boolean; fresh?: boolean }) {
   const { t } = useLocale();
   const courseDisplayName = useContext(CourseNames);
   return <AuthenticatedLink className="desktop-list-row compact-task-row" href={cleTaskUrl(task)}>
-    <span className="row-subject"><strong>{task.title}</strong><small>
+    <span className="row-subject"><strong>{fresh && <em>{t("新着")}</em>}{task.title}</strong><small>
       {showCourse && <>{courseDisplayName(task.courseName)} <span aria-hidden="true"> · </span></>}
       <TaskStatus task={task} now={now} />
     </small></span>
@@ -3061,7 +3354,7 @@ function CleTaskRow({ task, now, showCourse = false }: { task: CleTask; now: num
 
 function DestinationIcon({ label, external = true }: { label: string; external?: boolean }) {
   return <span className="destination-icon" title={label}>
-    <span aria-hidden="true">{external ? "↗" : "›"}</span>
+    {external ? <ExternalLinkIcon /> : <span aria-hidden="true">›</span>}
     <span className="sr-only"> · {label}</span>
   </span>;
 }
@@ -3119,7 +3412,7 @@ function ListPanes({ sidebarId, sidebarTitle, sidebar, detailId, title, count, a
 }
 
 const taskLabels = {
-  all: "未提出", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", done: "提出済み・採点済み",
+  all: "未提出", upcoming: "期限前", overdue: "期限切れ", undated: "期限なし", blocked: "公開前・制限中・終了", done: "提出済み・採点済み",
 } as const;
 const defaultTaskOptions = { query: "", status: "all" as TaskStatusFilter, courseId: null as string | null };
 
@@ -3152,7 +3445,7 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
     {groupRows(rows.map(task => <AuthenticatedLink key={taskKey(task)} className="task-row"
       data-group={taskGroup(task, now)} href={cleTaskUrl(task)}>
       <span className="row-subject">
-        <strong>{isNewUndated(task, seen, now) && <span className="fresh" aria-label={t("新着")}>● </span>}{task.title}</strong>
+        <strong>{(isNewUndated(task, seen, now) || isNewGrade(task, seen, now)) && <span className="fresh" aria-label={t("新着")}>● </span>}{task.title}</strong>
         {!course && <small>{courseDisplayName(task.courseName)}</small>}
       </span>
       <TaskStatus task={task} now={now} />
@@ -3168,7 +3461,7 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
   const countFor = (item: typeof summary, filter = status) =>
     filter === "all" ? item.count : item.groups[filter].length;
   // The default task view excludes completed work. Keep a done-only search reachable.
-  const resetStatus = allSummary.count ? "all" : "done";
+  const resetStatus = allSummary.count ? "all" : allSummary.groups.blocked.length ? "blocked" : allSummary.groups.overdue.length ? "overdue" : "done";
   const resetCount = countFor(allSummary, resetStatus);
   const scroller = useRef<HTMLDivElement>(null);
   useResultReveal(scroller, courseId, status);
@@ -3184,8 +3477,8 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
       <ListPanes sidebarId="task-course-title" sidebarTitle={t("授業")} detailId="task-detail"
         title={course?.name ?? t("すべての授業")}
         count={!known ? t("—件") : course
-          ? msg.pending(summary.count, summary.groups.done.length)
-          : msg.count(results.length)}
+          ? msg.pending(summary.count - summary.uncertain, summary.groups.done.length) + (summary.uncertain ? ` · ${t("未確認")} ${summary.uncertain}` : "")
+          : status === "all" && summary.uncertain ? `${t("未提出")} ${summary.count - summary.uncertain} · ${t("未確認")} ${summary.uncertain}` : msg.count(results.length)}
         actions={<>
           {detail && <button type="button" className="text-action"
             onClick={event => onSelectCourse(detail.code, event.currentTarget)}>{t("授業詳細を開く ›")}</button>}
@@ -3203,7 +3496,7 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
               const fresh = (status === "all" || status === "undated") && item.fresh > 0;
               const hint = status === "all" || status === "upcoming"
                 ? shortDeadline(item.next, now, t("今日")) ||
-                  (count && item.groups.overdue.length === count ? t("超過") : "")
+                  (count && item.pending.overdue.length === count ? t("超過") : "")
                 : "";
               return <button key={item.courseId} type="button" className="row-action task-option"
                 aria-pressed={courseId === item.courseId} aria-controls="task-detail" data-empty={!count}
@@ -3220,10 +3513,11 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
         </>}>
         <FilterGroup selected={status} label={t("状況")}>
           {(Object.keys(taskLabels) as TaskStatusFilter[]).map(key => {
+            if (key === "blocked" && !summary.groups.blocked.length && status !== key) return null;
             const count = countFor(summary, key);
             return <button key={key} type="button" aria-pressed={status === key} aria-controls="task-detail"
               data-empty={!count} onClick={() => onOptionsChange({ ...options, query, status: key })}>
-              {t(taskLabels[key])}<b>{known ? count : "—"}</b>
+              {key === "all" && summary.uncertain ? t("未提出・未確認") : t(taskLabels[key])}<b>{known ? count : "—"}</b>
               {key === "undated" && summary.fresh > 0 && <span className="fresh">● {t("新着")}{summary.fresh}</span>}
             </button>;
           })}
@@ -3234,17 +3528,17 @@ const TasksPage = memo(function TasksPage({ tasks, state, dashboardBusy, onRetry
           {taskSections}
           {!results.length && (noMatches || collectionReady(state)) && <EmptyState
             icon={noMatches ? "search" : "check-circle"} headingLevel={2}
-            title={noMatches ? t("条件に一致する課題はありません") : tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
+            title={noMatches ? t("条件に一致する課題はありません") : summary.groups.overdue.length ? t("過去の課題は「期限切れ」で確認できます") : tasks.length ? t("提出が必要な課題はありません") : t("課題はありません")}
             action={noMatches ? resetCount > 0 && (
               <button className="desktop-outline-button" type="button" onClick={() => {
                 onOptionsChange({ query, courseId: null, status: resetStatus });
                 scroller.current?.focus();
-              }}>{t("絞り込みを解除")}{resetStatus === "done" && ` · ${t(taskLabels.done)}`} ({msg.count(resetCount)})</button>
+              }}>{t("絞り込みを解除")}{resetStatus !== "all" && ` · ${t(taskLabels[resetStatus])}`} ({msg.count(resetCount)})</button>
             ) : tasks.length > 0 && <button className="desktop-outline-button" type="button"
                   onClick={() => {
-                    onOptionsChange({ ...options, query, status: "done" });
+                    onOptionsChange({ ...options, query, status: resetStatus });
                     scroller.current?.focus();
-                  }}>{t("提出済み・採点済みを表示")}</button>}
+                  }}>{resetStatus === "done" ? t("提出済み・採点済みを表示") : t(taskLabels[resetStatus])}</button>}
           />}
         </div>
       </ListPanes>
@@ -3456,7 +3750,7 @@ const ReferenceDesk = memo(function ReferenceDesk({
   loaded: boolean;
   onOpen: (notice: Notice) => void;
   onAvailabilityChange: () => void;
-  onRetry: () => void;
+  onRetry?: () => void;
 }) {
   const { t, msg } = useLocale();
   const { state: { reference: options }, navigate } = useContext(NavigationContext)!;
@@ -3494,7 +3788,7 @@ const ReferenceDesk = memo(function ReferenceDesk({
       const matches = {
         all: true,
         important: item.important,
-        attention: item.score >= 120,
+        attention: item.notice.unread && (item.important || /締切|期限|停止|休講|変更|試験|要確認/.test(item.notice.title)),
         unread: item.notice.unread,
         benefits: item.hasBenefit,
       };
@@ -3618,7 +3912,7 @@ const NoticeList = memo(function NoticeList({
   notices: ReferenceNotice[];
   onOpen: (notice: Notice) => void;
   onAvailabilityChange: () => void;
-  onRetry: () => void;
+  onRetry?: () => void;
 }) {
   const { t } = useLocale();
   const { list, indices, offsets, bottom, enabled } = useNoticeWindow(notices);

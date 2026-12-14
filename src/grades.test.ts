@@ -1,3 +1,4 @@
+import { latestSemester } from "./grades";
 import { describe, expect, it } from "vitest";
 import { buildGpaTrendPoints, groupCredits, hydrateGradeGroups, serializeGradeData, sortTermGpaRows } from "./grades";
 import type { CreditCourse, GradeData } from "./koan";
@@ -121,4 +122,10 @@ it("groups English KOAN semesters using the same GPA periods as Japanese", () =>
   expect(buildGpaTrendPoints(rows)).toMatchObject([
     { term: "春・夏", value: 3.1 }, { term: "秋・冬", value: 3.3 },
   ]);
+});
+
+it("includes both quarters of the last known semester and skips ambiguous dates", () => {
+  const rows = [{ year: "2026", term: "夏" }, { year: "2026", term: "春" },
+    { year: "2025", term: "秋・冬" }, { year: "2027", term: "不明" }];
+  expect(latestSemester(rows)).toEqual(rows.slice(0, 2));
 });

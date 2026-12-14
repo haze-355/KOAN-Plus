@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_CLE_DATA,
   gradebookColumnsToTasks,
+  selectTaskStatusTargets,
   refreshCle,
   resolveTaskStatusEvidence,
   type CleData,
@@ -217,9 +218,26 @@ describe("task status cache rechecks", () => {
     expect(loaded.tasks[0]).toEqual(legacy);
     expect(loaded.tasks[0].statusSource).toBeUndefined();
     expect(cleTaskDisplayStatus(loaded.tasks[0])).toBe(status);
-    const result = await refreshCle(loaded, undefined, undefined, false, { bypassBackoff: true });
+    const result = await refreshCle(loaded);
     expect(result.tasks[0]).toEqual(legacy);
     expect(result.tasks[0].statusSource).toBeUndefined();
     expect(sendMessage).not.toHaveBeenCalled();
   });
+});
+
+it("manual checks bypass failures and reuse fresh graded and confirmed expired results", () => {
+  const future = Date.now() + 60_000;
+  const tasks = [
+    task({ id: "graded", status: "採点済み", statusUpdatedAt: NOW }),
+    task({ id: "expired", status: "期限切れ", statusUpdatedAt: NOW }),
+    task({ id: "unchecked", status: "期限切れ" }),
+    task({ id: "failed", status: "採点済み", statusUpdatedAt: NOW, statusNextRetryAt: future }),
+    task({ id: "open", status: "未着手", statusUpdatedAt: NOW }),
+    task({ id: "unknown", statusUpdatedAt: NOW }),
+    task({ id: "past", dueAt: "2026-01-01" }),
+    task({ id: "future", dueAt: "2027-01-01" }),
+  ];
+  const select = (manual: boolean) => selectTaskStatusTargets(tasks, { force: false, manual }).targets.map(t => t.id).sort();
+  expect(select(false)).toEqual(["unchecked"]);
+  expect(select(true)).toEqual(["failed", "open", "unchecked", "unknown"]);
 });

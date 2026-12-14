@@ -3,7 +3,6 @@ import {
   boardGenreKey, boardGenres, boardHeader, boardHeaders, gradeHeader, isNextBoardPage,
   koanPeriod, scheduleEntry, surveyHeader,
 } from "./koan-labels";
-import { MANUAL_REFRESH_TTL_MS } from "./sync";
 import { isAuthenticationError, httpFailure, pageFailure, requestFailure, responseFailure, serverRetryAt, universityWait, type FailureResponse } from "./request-error";
 import { KOAN_CACHE_KEY, loadCache, saveCache, loadGradesCache } from "./storage";
 import { applyCacheOwnership, documentCacheOwner, ownerView, type CacheOwnership } from "./cache-owner";
@@ -30,7 +29,6 @@ export const COURSES_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15 * 1000;
 const CHECKPOINT_INTERVAL_MS = 2500;
 const japanese = new Intl.Collator("ja");
-const MAX_BOARD_PAGES_PER_GENRE = 12;
 const MAX_BOARD_TRAVERSE_PAGES_PER_GENRE = 100;
 const SCHEDULE_RANGE_WEEKS = 8;
 const MAX_SCHEDULE_MONTH_PAGES = 4;
@@ -38,10 +36,8 @@ const CHANGES_RANGE_WEEKS = 8;
 const SNAPSHOT_MAX_DURATION_MS = 3 * 60 * 1000;
 const NOTICE_RESOLVE_MAX_DURATION_MS = 60 * 1000;
 const LIGHT_LEASE_KEY = "koan-plus-light-refresh-lease-v1";
-const LIGHT_ATTEMPT_KEY = "koan-plus-light-refresh-attempt-v1";
 const LIGHT_FAILURE_KEY = "koan-plus-light-refresh-failure-v1";
 const SNAPSHOT_LEASE_KEY = "koan-plus-snapshot-lease-v1";
-const SNAPSHOT_ATTEMPT_KEY = "koan-plus-snapshot-attempt-v1";
 const SNAPSHOT_COMPLETED_KEY = "koan-plus-snapshot-completed-v2";
 const SNAPSHOT_FAILURE_KEY = "koan-plus-snapshot-failure-v1";
 const NOTICE_RESOLVE_LEASE_KEY = "koan-plus-notice-resolve-lease-v1";
@@ -49,7 +45,6 @@ const NOTICE_RESOLVE_ATTEMPT_KEY = "koan-plus-notice-resolve-attempt-v1";
 const NOTICE_RESOLVE_FAILURE_KEY = "koan-plus-notice-resolve-failure-v1";
 const NOTICE_URL_CACHE_KEY = "koan-plus-notice-url-cache-v1";
 const GRADES_LEASE_KEY = "koan-plus-grades-lease-v1";
-const GRADES_ATTEMPT_KEY = "koan-plus-grades-attempt-v1";
 const NOTICE_URL_TTL_MS = 6 * 60 * 60 * 1000;
 const NOTICE_URL_FAILURE_TTL_MS = 10 * 60 * 1000;
 const NOTICE_URL_CACHE_MAX_ITEMS = 200;
@@ -425,7 +420,7 @@ type FailureState = {
 
 export type SnapshotAvailability = {
   blockedUntil: number;
-  reason: "completed" | "retry" | "backoff" | "syncing" | "resolving" | null;
+  reason: "completed" | "backoff" | "syncing" | "resolving" | null;
 };
 
 function readFailureState(key: string): FailureState {
@@ -459,19 +454,18 @@ function recordFailure(key: string, maxDelay = 60 * 60 * 1000) {
   }));
 }
 
-export function getLightRetryAt() {
+export function getLightRetryAt(manual = false) {
   return Math.max(
-    readTimestamp(LIGHT_ATTEMPT_KEY) + MANUAL_REFRESH_TTL_MS,
-    readFailureState(LIGHT_FAILURE_KEY).nextRetryAt,
+    manual ? 0 : readFailureState(LIGHT_FAILURE_KEY).nextRetryAt,
     leaseExpiresAt(LIGHT_LEASE_KEY),
   );
 }
 
 export function getGradesRetryAt() {
-  return Math.max(readTimestamp(GRADES_ATTEMPT_KEY) + MANUAL_REFRESH_TTL_MS, leaseExpiresAt(GRADES_LEASE_KEY));
+  return leaseExpiresAt(GRADES_LEASE_KEY);
 }
 
-export function getSnapshotAvailability(): SnapshotAvailability {
+export function getSnapshotAvailability(manual = false): SnapshotAvailability {
   const now = Date.now();
   const snapshotLeaseUntil = leaseExpiresAt(SNAPSHOT_LEASE_KEY);
   if (snapshotLeaseUntil > now) {
@@ -481,6 +475,7 @@ export function getSnapshotAvailability(): SnapshotAvailability {
   if (noticeResolveLeaseUntil > now) {
     return { blockedUntil: noticeResolveLeaseUntil, reason: "resolving" };
   }
+  if (manual) return { blockedUntil: 0, reason: null };
   const candidates: Array<{
     blockedUntil: number;
     reason: SnapshotAvailability["reason"];
@@ -488,10 +483,6 @@ export function getSnapshotAvailability(): SnapshotAvailability {
     {
       blockedUntil: readTimestamp(SNAPSHOT_COMPLETED_KEY) + SNAPSHOT_TTL_MS,
       reason: "completed",
-    },
-    {
-      blockedUntil: readTimestamp(SNAPSHOT_ATTEMPT_KEY) + 10 * 60 * 1000,
-      reason: "retry",
     },
     {
       blockedUntil: readFailureState(SNAPSHOT_FAILURE_KEY).nextRetryAt,
@@ -541,7 +532,7 @@ function latestTimestamp(values: Array<string | null | undefined>) {
 
 export function isKoanCacheFresh(data: KoanData, refreshRecent = false) {
   data = visibleKoanData(data);
-  const recentTtl = refreshRecent ? MANUAL_REFRESH_TTL_MS : LIGHT_REFRESH_TTL_MS;
+  const recentTtl = refreshRecent ? 0 : LIGHT_REFRESH_TTL_MS;
   // Older cache records predate these independently refreshed datasets. Treat
   // them as stale instead of borrowing lightUpdatedAt and silently skipping the
   // first survey/future-change fetch after an upgrade.
@@ -1611,12 +1602,10 @@ export async function refreshLight(
   const completedResources = new Set<string>();
   const partialResources = new Set<string>();
   const force = Boolean(options?.force);
-  if (!force && !options?.bypassBackoff) {
+  if (!force && !options?.refreshRecent && !options?.bypassBackoff) {
     requireRetryAvailable(LIGHT_FAILURE_KEY, "KOAN通常更新");
-    requireCooldown(LIGHT_ATTEMPT_KEY, 60 * 1000, "通常更新の再試行は1分後にできます。");
   }
   const release = acquireLease(LIGHT_LEASE_KEY, 90 * 1000, "別の画面で通常更新中です。");
-  safeStorageSet(LIGHT_ATTEMPT_KEY, String(Date.now()));
   try {
     const onProgress = options?.onProgress;
     onProgress?.("KOANキャッシュを確認中");
@@ -1636,7 +1625,7 @@ export async function refreshLight(
       markDone(`${label}キャッシュ`);
     };
     const now = new Date().toISOString();
-    const recentTtl = options?.refreshRecent ? MANUAL_REFRESH_TTL_MS : LIGHT_REFRESH_TTL_MS;
+    const recentTtl = options?.refreshRecent ? 0 : LIGHT_REFRESH_TTL_MS;
     const portalHtml = options?.portalHtml || "";
     let portalDoc: Document | undefined;
     if (!hasPortalBodyMarkup(portalHtml) || /current-user-id|loginUserId|ログインID/i.test(portalHtml)) {
@@ -2115,14 +2104,14 @@ async function fetchGenre(
   let seen = new Set(cursor?.seen);
   const pages = new Map<number, Page>();
   const visited = new Set<string>();
-  let requests = 0, newPages = 0, knownOnlyPages = 0;
+  let requests = 0, knownOnlyPages = 0;
   let complete = false, warning = "";
   const save = (items: Notice[], authoritative = false) => {
     if (!checkpoint(items, state, authoritative, authoritative ? cursor?.seen : undefined)) throw new Error("掲示の途中保存に失敗したため、巡回を中断しました。");
   };
   const budget = () => {
     if (Date.now() >= deadline) throw new NoticeCrawlStop("制限時間に達したため次回へ継続します", true);
-    if (requests >= MAX_BOARD_TRAVERSE_PAGES_PER_GENRE || newPages >= MAX_BOARD_PAGES_PER_GENRE) {
+    if (requests >= MAX_BOARD_TRAVERSE_PAGES_PER_GENRE) {
       throw new NoticeCrawlStop(requests + "ページで中断しました");
     }
   };
@@ -2206,7 +2195,6 @@ async function fetchGenre(
     const page: Page = { ...response, notices: items,
       next: next ? next.getAttribute("href") || response.url : null };
     pages.set(number, page);
-    if (!items.length || !items.every(notice => knownKeys.has(snapshotNoticeKey(notice)))) newPages++;
     consume(page, number, verification);
     return page;
   };
@@ -2294,8 +2282,7 @@ export async function refreshSnapshot(
   bypassBackoff = false,
 ): Promise<SnapshotUpdate> {
   if (!bypassBackoff) requireRetryAvailable(SNAPSHOT_FAILURE_KEY, "掲示同期");
-  requireCooldown(SNAPSHOT_COMPLETED_KEY, SNAPSHOT_TTL_MS, "掲示同期は6時間に1回までです。");
-  if (!bypassBackoff) requireCooldown(SNAPSHOT_ATTEMPT_KEY, 10 * 60 * 1000, "掲示同期の再試行は10分後にできます。");
+  if (!bypassBackoff) requireCooldown(SNAPSHOT_COMPLETED_KEY, SNAPSHOT_TTL_MS, "掲示同期は6時間に1回までです。");
   requireNoActiveLease(NOTICE_RESOLVE_LEASE_KEY, "掲示を検索中です。完了後に同期してください。");
   const release = acquireLease(SNAPSHOT_LEASE_KEY, SNAPSHOT_MAX_DURATION_MS + REQUEST_TIMEOUT_MS, "別の画面で掲示を同期中です。");
   const storedPrevious = previous;
@@ -2386,7 +2373,6 @@ export async function refreshSnapshot(
     return result.ok;
   };
   try {
-    safeStorageSet(SNAPSHOT_ATTEMPT_KEY, String(Date.now()));
     let complete = true, failed = false;
     const since = previous.snapshotComplete !== false ? previous.snapshotUpdatedAt : null;
     let search = null;
@@ -2624,7 +2610,6 @@ async function findNoticeUrl(
   const urls = new Map<string, string | null>();
   try {
     const deadline = Date.now() + NOTICE_RESOLVE_MAX_DURATION_MS;
-    safeStorageSet(`${NOTICE_RESOLVE_ATTEMPT_PREFIX}${target}`, String(Date.now()));
     const timeout = "掲示の検索は1分で中断しました。掲示板から直接開いてください。";
     requireTimeBudget(deadline, timeout);
     const root = await fetchHtml(BOARD_URL);
@@ -2633,7 +2618,7 @@ async function findNoticeUrl(
     const genreLink = urls.has(target) ? undefined : links.get(notice.genre);
     let nextUrl = genreLink && boardNavigationUrl(genreLink, root.url);
     const visited = new Set<string>();
-    for (let index = 0; nextUrl && index < MAX_BOARD_PAGES_PER_GENRE; index += 1) {
+    for (let index = 0; nextUrl && index < MAX_BOARD_TRAVERSE_PAGES_PER_GENRE; index += 1) {
       if (visited.has(nextUrl)) break;
       visited.add(nextUrl);
       requireTimeBudget(deadline, timeout);
@@ -2648,7 +2633,7 @@ async function findNoticeUrl(
         const direct = directNoticeUrl(notice, page, items);
         if (direct) urls.set(target, direct);
       }
-      if (urls.has(target) || index === MAX_BOARD_PAGES_PER_GENRE - 1) break;
+      if (urls.has(target) || index === MAX_BOARD_TRAVERSE_PAGES_PER_GENRE - 1) break;
       const next = Array.from(page.doc.querySelectorAll<HTMLAnchorElement>("a")).find(
         (item) => isNextBoardPage(normalize(item.textContent)),
       );
@@ -2733,11 +2718,6 @@ export async function resolveNoticeUrl(
   const existing = noticeResolveRequests.get(key);
   if (existing) return existing;
   cleanupNoticeResolveAttempts();
-  requireCooldown(
-    `${NOTICE_RESOLVE_ATTEMPT_PREFIX}${key}`,
-    NOTICE_RESOLVE_ATTEMPT_TTL_MS,
-    "この掲示を開く操作は10秒後に再試行できます。",
-  );
   const request = findNoticeUrl(notice, key, restoreSession);
   noticeResolveRequests.set(key, request);
   try {
@@ -2834,11 +2814,8 @@ function parseCumulativeGpa(table: Element | undefined) {
 export async function refreshGrades(
   onProgress?: (message: string) => void,
   tabId?: number,
-  bypassBackoff = false,
 ): Promise<GradeData> {
-  if (!bypassBackoff) requireCooldown(GRADES_ATTEMPT_KEY, 60 * 1000, "成績取得の再試行は1分後にできます。");
   const release = acquireLease(GRADES_LEASE_KEY, 90 * 1000, "別の画面で成績を取得中です。");
-  safeStorageSet(GRADES_ATTEMPT_KEY, String(Date.now()));
   try {
     onProgress?.("履修成績を取得中");
     onProgress?.("単位修得状況を取得中");

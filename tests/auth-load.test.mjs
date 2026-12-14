@@ -117,7 +117,7 @@ describe("KOAN authentication polling", () => {
     await vi.advanceTimersByTimeAsync(0);
     await chrome.tabs.remove(1);
     await vi.advanceTimersByTimeAsync(0);
-    expect(onUpdated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(1);
     expect(onRemoved.listeners.size).toBe(1);
     expect((await result).message).toContain("閉じられた");
     expect(probe).toHaveBeenCalledTimes(1);
@@ -202,7 +202,7 @@ describe("event-driven login and lazy auth reads", () => {
     navigate(1, portalUrl);
     expect(await result).toMatchObject({ ok: true, loginStarted: true });
     expect(probe).toHaveBeenCalledTimes(2);
-    expect(onUpdated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -228,7 +228,7 @@ describe("event-driven login and lazy auth reads", () => {
     expect(executeScript).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(await result).toMatchObject({ ok: true, loginStarted: true, tabId: 1 });
-    expect(onUpdated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(1);
     expect(onRemoved.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -370,7 +370,7 @@ describe("direct CLE transport", () => {
       .mockResolvedValueOnce(new Response('<input type="password">'))
       .mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "60" } }));
     const { context } = harness({ fetch });
-    for (let i = 0; i < 3; i++) expect(await context.probeCleDirect()).toBe(false);
+    for (const expected of [null, null, false]) expect(await context.probeCleDirect()).toBe(expected);
     for (let i = 0; i < 2; i++) await expect(context.probeCleDirect()).rejects.toMatchObject({ kind: "limited" });
     expect(fetch).toHaveBeenCalledTimes(4);
   });

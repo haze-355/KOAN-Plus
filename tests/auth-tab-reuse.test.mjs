@@ -97,12 +97,12 @@ function harness({ sessionAvailable = true, sessionRemoveFails = false } = {}) {
     login: (service, options = {}) => service === "koan"
       ? context.ensureKoanLogin(sender, options.requireTab || false)
       : context.ensureCleLogin(sender, options.force || false),
-    finish(service) {
+    finish(service, notify = true) {
       ready[service] = true;
       for (const tab of tabs.values()) {
         if (tab.service !== service) continue;
         tab.url = `${origins[service]}/${service === "koan" ? "campusweb/campusportal.do?page=main" : "ultra"}`;
-        for (const listener of updatedListeners) listener(tab.id, { status: "complete" }, { ...tab });
+        if (notify) for (const listener of updatedListeners) listener(tab.id, { status: "complete" }, { ...tab });
       }
     },
     navigate(url, id = 1) {
@@ -223,6 +223,144 @@ describe("pending authentication tab reuse", () => {
     expect(h.stored[`authLoginTab:${service}`]).toBeUndefined();
     expect(h.tabs.get(99).url).toBe(otpUrl);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("handles a portal completion between the IdP cookie probe and login task settlement", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    const clear = h.context.clearManualFlow;
+    h.context.clearManualFlow = async id => {
+      expect(h.tabs.get(id).url).toBe(otpUrl);
+      h.finish("koan");
+      await clear(id);
+    };
+    h.fetch.mockResolvedValueOnce({ ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await login).toMatchObject({ ok: true, loginStarted: true });
+    expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect(h.stored["authLoginTab:koan"]).toBeUndefined();
+  });
+
+  it.each(["429", "offline"])("reclaims a late portal on the next login after %s", async failure => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    h.fetch.mockClear();
+    if (failure === "429") h.fetch.mockResolvedValueOnce(new Response("", { status: 429, headers: { "Retry-After": "60" } }));
+    else h.fetch.mockRejectedValueOnce(new TypeError("synthetic offline"));
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.stored["authLoginTab:koan"]).toBe(1);
+    expect(h.remove).not.toHaveBeenCalled();
+    if (failure === "429") await expect(h.login("koan")).rejects.toThrow();
+    expect(h.fetch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await h.login("koan")).toMatchObject({ ok: true, loginStarted: false });
+    expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect(h.stored["authLoginTab:koan"]).toBeUndefined();
+  });
+
+  it.each(["event", "restart", "next login"])("closes only the late KOAN portal via %s", async path => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    await timeOut(h, "cle");
+    h.tabs.set(99, { id: 99, service: "koan", status: "complete", active: false });
+    if (path === "restart") h.restart();
+    h.fetch.mockClear();
+    h.finish("cle");
+    h.finish("koan", path !== "next login");
+    if (path === "next login") expect(await h.login("koan")).toMatchObject({ loginStarted: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.fetch).toHaveBeenCalledOnce();
+    expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect([...h.tabs.keys()]).toEqual([2, 99]);
+    expect(h.stored["authLoginTab:koan"]).toBeUndefined();
+    expect(h.stored["authLoginTab:cle"]).toBe(2);
+  });
+
+  it.each([true, false])("requires confirmation before late disposal (matching generation=%s)", async matches => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    const state = vm.runInContext("requestState", h.context);
+    h.context.authGeneration = async () => matches ? "fixture" : "changed";
+    await state.reserve("fixture", 1, "otp", "late");
+    let pendingAtRemoval;
+    const remove = h.remove.getMockImplementation();
+    h.remove.mockImplementation(async id => {
+      pendingAtRemoval = await state.pending();
+      return remove(id);
+    });
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    if (matches) {
+      expect(pendingAtRemoval).toBeNull();
+      expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    } else {
+      expect(await state.pending()).toMatchObject({ token: "late" });
+      expect(h.remove).not.toHaveBeenCalled();
+      expect(h.stored["authLoginTab:koan"]).toBe(1);
+    }
+  });
+
+  it.each([{ active: true }, { pinned: true }, { pendingUrl: "https://example.invalid/fixture" },
+    { url: origins.koan + "/other" }])("rechecks a late portal after the user takes it over %o", async changes => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    h.fetch.mockImplementationOnce(async () => {
+      Object.assign(h.tabs.get(1), changes);
+      return { ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>' };
+    });
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.tabs.get(1)).toMatchObject(changes);
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("returns from active manual sign-in without removing pinned tabs (pinned=%s)", async pinned => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.readAuthRecord = async () => null;
+    h.tabs.set(sender.tab.id, { id: sender.tab.id, url: "chrome-extension://synthetic/index.html" });
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.tabs.get(1).active).toBe(true);
+    h.tabs.get(1).pinned = pinned;
+    h.finish("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await login).toMatchObject({ ok: true });
+    expect(h.tabs.has(1)).toBe(pinned);
+    if (!pinned) expect(h.update).toHaveBeenCalledWith(sender.tab.id, { active: true });
+  });
+
+  it("keeps a timed-out OTP form when a session cookie arrives before the redirect", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    h.fetch.mockResolvedValueOnce({ ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>' });
+    expect(await h.login("koan")).toMatchObject({ loginStarted: false });
+    expect(h.stored["authLoginTab:koan"]).toBe(1);
+    expect(h.tabs.get(1).url).toBe(otpUrl);
+    await timeOut(h, "koan");
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ active: true }, { pinned: true }, { url: origins.koan + "/other" },
+    { pendingUrl: "https://example.invalid/fixture" }])("protects a portal taken over during the login probe %o", async changes => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.context.readAuthRecord = async () => ({ ...record, mfaEnabled: true });
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    h.finish("koan");
+    Object.assign(h.tabs.get(1), changes);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await login).toMatchObject({ ok: true });
+    expect(h.remove).not.toHaveBeenCalled();
   });
 
   it.each(["koan", "cle"])("%s restores its pending tab after the background restarts", async service => {
@@ -372,6 +510,21 @@ describe("grade tab cleanup", () => {
     expect(h.remove).toHaveBeenCalledWith(1);
   });
 
+  it("hands the late portal to grades even when a user portal is active", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    await timeOut(h, "koan");
+    h.tabs.set(99, { id: 99, service: "koan", status: "complete", active: true, lastAccessed: 100 });
+    h.finish("koan", false);
+    expect(await h.login("koan", { requireTab: true })).toMatchObject({ tabId: 1 });
+    expect(h.stored.gradeTabBorrowers).toEqual({ 1: [1000] });
+    expect(h.stored["authLoginTab:koan"]).toBeUndefined();
+    expect(h.remove).not.toHaveBeenCalled();
+    await release(h);
+    expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect(h.tabs.has(99)).toBe(true);
+  });
+
   it("keeps a pre-existing portal", async () => {
     const h = harness();
     h.tabs.set(5, { id: 5, service: "koan", status: "complete", active: false });
@@ -514,6 +667,24 @@ describe("login recovery", () => {
     expect(await koan).toMatchObject({ loginStarted: false, tabId: requireTab ? 7 : undefined });
     expect(h.fetch.mock.calls.filter(([url]) => url.startsWith(origins.koan))).toHaveLength(2);
     expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("settles an owned portal after waiting for CLE (requireTab=%s)", async requireTab => {
+    const h = automatic();
+    await timeOut(h, "koan");
+    const cle = h.login("cle");
+    await vi.advanceTimersByTimeAsync(0);
+    const koan = h.login("koan", { requireTab });
+    await vi.advanceTimersByTimeAsync(0);
+    h.finish("koan");
+    h.finish("cle");
+    await cle;
+    expect(await koan).toMatchObject({ loginStarted: false, tabId: requireTab ? 1 : undefined });
+    expect(h.tabs.has(1)).toBe(requireTab);
+    expect(h.stored["authLoginTab:koan"]).toBeUndefined();
+    if (requireTab) await h.context.releaseGradeTabs(sender.tab.id);
+    expect(h.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect(h.tabs.has(2)).toBe(true);
   });
 
   it("wakes only an open tab at the next TOTP window without issuing a code", async () => {
@@ -756,6 +927,54 @@ describe("session recovery after a worker restart", () => {
     });
     await probe(h, "koan");
     expect(await state.pending()).toMatchObject({ token: "new" });
+  });
+
+  it.each(["password", "otp"])("restarts an abandoned %s flow once after both sessions expire", async field => {
+    const { h, state, generation } = await restartWithReservation(field);
+    h.context.authGeneration = async () => generation;
+    const signedOut = () => h.fetch.mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false })
+      .mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false });
+    signedOut();
+    await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    signedOut();
+    const login = h.login("koan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.create).toHaveBeenCalledOnce();
+    expect(await state.pending()).toBeNull();
+    await state.reserve(generation, 1, "password", "retry");
+    const failed = login.catch(error => error);
+    await h.remove(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await failed;
+    h.restart();
+    signedOut();
+    await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+    expect(h.create).toHaveBeenCalledOnce();
+  });
+
+  it("recovers a legacy password reservation without a timestamp after two sign-outs", async () => {
+    const { h, state, generation } = await restartWithReservation("password");
+    h.context.authGeneration = async () => generation;
+    await h.context.chrome.storage.local.set({ "koan-plus-auth-send-wait-v1": {
+      generation, tabId: 42, field: "password", token: "legacy",
+    } });
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false })
+      .mockResolvedValueOnce({ ...cleResponse(), status: 401, ok: false });
+    const login = h.login("cle");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.create).toHaveBeenCalledOnce();
+    expect(await state.pending()).toBeNull();
+    h.finish("cle");
+    expect(await login).toMatchObject({ ok: true, loginStarted: true });
+  });
+
+  it("keeps an old reservation if the peer probe lacks a response", async () => {
+    const { h, state } = await restartWithReservation("password");
+    await vi.advanceTimersByTimeAsync(180_000);
+    await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+    expect(await state.pending()).toMatchObject({ token: "original" });
+    expect(h.create).not.toHaveBeenCalled();
   });
 
   it("retains the reservation when CLE session validation fails", async () => {

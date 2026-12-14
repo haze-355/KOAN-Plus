@@ -1,4 +1,4 @@
-import { clearSyncState, MANUAL_REFRESH_TTL_MS, SYNC_STATE_KEY } from "./sync";
+import { clearSyncState, RETRY_BASE_MS, SYNC_STATE_KEY } from "./sync";
 import type { FirstSeen } from "./task-list";
 import { compactCleCache, restoreCleAnnouncements } from "./cle-cache";
 import type { CleData } from "./cle";
@@ -438,7 +438,7 @@ export function clearCacheGroups(groups: readonly CacheGroup[]): StorageClearRes
         // Preserve expired attempt history, which cannot block a refresh.
         try {
           const timestamp = Number(storage.getItem(key));
-          if (timestamp > 0 && timestamp <= Date.now() - MANUAL_REFRESH_TTL_MS) continue;
+          if (timestamp > 0 && timestamp <= Date.now() - RETRY_BASE_MS) continue;
         } catch { /* Still attempt removal. */ }
       }
       keys.push(key);

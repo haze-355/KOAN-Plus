@@ -69,6 +69,7 @@ describe("durable material folders", () => {
     ids = ["old", "added"];
     modified = "2021-01-01T00:00:00Z";
     expect(await scan()).toEqual(["added"]);
+    expect(getCachedCourseMaterials("changes")?.materials.filter(item => item.isUpdated).map(item => item.contentId)).toEqual(["old"]);
     expect(getCachedCourseMaterials("changes")?.materials.filter(item => item.isNew).map(item => item.contentId)).toEqual(["added"]);
     expect(await scan()).toEqual([]);
   });
@@ -479,7 +480,7 @@ it.each(["same", "unknown", "different"])("checks the session on a messages-only
   }
 });
 
-it("ignores old freshness after membership changes and records partial announcements even on a later tick", async () => {
+it("ignores old freshness after membership changes and fetches all announcements in one pass", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
     const ownerHash = (await hashCacheOwner("cle", "fixture-before"))!;
@@ -505,7 +506,7 @@ it("ignores old freshness after membership changes and records partial announcem
     expect(result.ownerHash).not.toBe(ownerHash);
     expect(paths.some(path => path.endsWith("/calendars/items"))).toBe(true);
     expect(paths.some(path => path.endsWith("/messages/summary"))).toBe(true);
-    expect(visibleCleData(result).announcements).toHaveLength(12);
-    expect(visibleCleData(result).announcementsPendingCount).toBe(1);
+    expect(visibleCleData(result).announcements).toHaveLength(13);
+    expect(visibleCleData(result).announcementsPendingCount).toBe(0);
   } finally { vi.useRealTimers(); }
 });

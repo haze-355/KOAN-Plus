@@ -15,7 +15,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe("sync coordination", () => {
   it("parses each shared value once and sees both local and external writes", async () => {
     const { SYNC_STATE_KEY, syncRetryAt, startSyncAttempt } = await import("./sync");
-    const raw = (retryAt: number) => JSON.stringify({ grades: { retryAt, failures: 0 } });
+    const raw = (retryAt: number) => JSON.stringify({ grades: { retryAt, failures: 1 } });
     localStorage.setItem(SYNC_STATE_KEY, raw(10));
     const parse = vi.spyOn(JSON, "parse");
     try {
@@ -27,7 +27,7 @@ describe("sync coordination", () => {
       const external = syncRetryAt("grades");
       expect(parse).toHaveBeenCalledTimes(2);
       expect([first, repeated, external]).toEqual([10, 10, 20]);
-      expect(local).toBeGreaterThan(20);
+      expect(local).toBe(10);
     } finally {
       parse.mockRestore();
     }
@@ -89,14 +89,33 @@ describe("sync coordination", () => {
     reloaded.finishSyncAttempt("grades", false);
     expect(reloaded.syncRetryAt("grades") - Date.now()).toBe(240_000);
     reloaded.finishSyncAttempt("grades", true);
-    expect(reloaded.syncRetryAt("grades") - Date.now()).toBe(60_000);
+    expect(reloaded.syncRetryAt("grades")).toBe(Date.now() + 60_000);
+    expect(reloaded.syncRetryAt("grades", true)).toBe(0);
+  });
+
+  it("reserves automatic starts across tabs and restarts the interval at completion", async () => {
+    vi.useFakeTimers();
+    const sync = await import("./sync");
+    sync.startSyncAttempt("dashboard", false);
+    vi.resetModules();
+    const other = await import("./sync");
+    expect(other.startSyncAttempt("dashboard", false)).toBe(false);
+    expect(other.readSyncState()?.dashboard?.manualRuns).toEqual([]);
+    vi.advanceTimersByTime(20_000);
+    other.finishSyncAttempt("dashboard", true);
+    expect(sync.syncRetryAt("dashboard")).toBe(Date.now() + 60_000);
+    expect(sync.syncRetryAt("dashboard", true)).toBe(0);
+    expect(sync.startSyncAttempt("dashboard", false)).toBe(false);
+    vi.advanceTimersByTime(60_000);
+    expect(sync.startSyncAttempt("dashboard", false)).not.toBe(false);
+    expect(sync.readSyncState()?.dashboard?.manualRuns).toEqual([]);
   });
 
   it("retains the retry guard when storage reads work but writes fail", async () => {
     vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => { throw new Error("quota"); } });
     const sync = await import("./sync");
     sync.startSyncAttempt("grades");
-    expect(sync.syncRetryAt("grades")).toBeGreaterThan(Date.now());
+    expect(sync.syncRetryAt("grades")).toBe(0);
     sync.finishSyncAttempt("grades", false);
     expect(sync.syncRetryAt("grades") - Date.now()).toBeGreaterThan(119_000);
   });
@@ -115,7 +134,7 @@ describe("sync coordination", () => {
       vi.resetModules();
       const reloaded = await import("./sync");
       expect(reloaded.syncRetryAt("reference")).toBe(Date.now() + 120_000);
-      expect(reloaded.syncRetryAt("grades")).toBe(Date.now() + 60_000);
+      expect(reloaded.syncRetryAt("grades")).toBe(0);
     },
   );
 
@@ -143,7 +162,7 @@ describe("sync coordination", () => {
     expect(JSON.parse(raw)).toMatchObject({
       grades: { retryAt: now + 60_005 },
       dashboard: { retryAt: now + 60_010 },
-      reference: { retryAt: now + 60_000 },
+      reference: { retryAt: 0, manualRuns: [now] },
     });
     raw = null;
     expect(sync.syncRetryAt("grades")).toBe(0);
@@ -175,7 +194,7 @@ describe("sync coordination", () => {
     startSyncAttempt("grades");
     expect(localStorage.getItem(SYNC_STATE_KEY)).toBe(updatedRaw);
     const pendingGradesRetry = syncRetryAt("grades");
-    expect(pendingGradesRetry).toBeGreaterThan(Date.now());
+    expect(pendingGradesRetry).toBe(0);
     startSyncAttempt("dashboard");
     expect(read()).toMatchObject({
       dashboardSources: updated,
@@ -204,18 +223,35 @@ it("manual refresh checks recent data without expiring long-lived course caches"
   };
   expect(isKoanCacheFresh(koan)).toBe(true);
   expect(isKoanCacheFresh(koan, true)).toBe(false);
-  expect(isKoanCacheFresh({ ...koan, changesUpdatedAt: new Date().toISOString(), noticesUpdatedAt: new Date().toISOString() }, true)).toBe(true);
+  expect(isKoanCacheFresh({ ...koan, changesUpdatedAt: new Date().toISOString(), noticesUpdatedAt: new Date().toISOString() }, true)).toBe(false);
   const cle = { ...EMPTY_CLE_DATA, taskScopeVersion: 3, coursesUpdatedAt: recent, tasksUpdatedAt: recent, messagesUpdatedAt: recent, taskStatusesUpdatedAt: recent };
   expect(isCleCacheFresh(cle)).toBe(true);
   expect(isCleCacheFresh(cle, true)).toBe(false);
 });
 
-it("keeps the manual cooldown when starting again after failures", async () => {
+it("allows immediate manual retries and applies the rolling brake across reloads", async () => {
   vi.useFakeTimers();
   const sync = await import("./sync");
+  const now = Date.now();
   sync.finishSyncAttempt("grades", false);
-  sync.finishSyncAttempt("grades", false);
-  vi.advanceTimersByTime(240_000);
-  sync.startSyncAttempt("grades");
-  expect(sync.syncRetryAt("grades", true)).toBe(Date.now() + sync.MANUAL_REFRESH_TTL_MS);
+  expect(sync.syncRetryAt("grades")).toBe(now + 120_000);
+  for (let run = 0; run < 10; run++) {
+    expect(sync.syncRetryAt("grades", true)).toBe(0);
+    sync.startSyncAttempt("grades", true);
+    sync.finishSyncAttempt("grades", true);
+    vi.advanceTimersByTime(1000);
+  }
+  vi.resetModules();
+  const shared = await import("./sync");
+  expect(shared.syncRetryAt("grades", true)).toBe(now + 300_000);
+  expect(shared.syncRetryAt("grades")).toBe(now + 300_000);
+  expect(shared.syncRetryAt("reference")).toBe(0);
+  vi.setSystemTime(now + 300_000);
+  expect(shared.syncRetryAt("grades", true)).toBe(0);
+  shared.startSyncAttempt("grades", false);
+  expect(shared.syncRetryAt("grades")).toBe(now + 360_000);
+  shared.startSyncAttempt("grades", true);
+  expect(shared.syncRetryAt("grades", true)).toBe(now + 301_000);
+  shared.clearSyncState(localStorage, ["grades"]);
+  expect(shared.syncRetryAt("grades")).toBe(0);
 });

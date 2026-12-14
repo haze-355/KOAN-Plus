@@ -1,5 +1,12 @@
 import type { CleData, CleTask } from "./cle";
 
+export const TASK_STATUS_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function lacksSubmissionEvidence(task: CleTask, checkedAt = Date.parse(task.statusUpdatedAt || "")) {
+  return task.status === "状態不明" ||
+    (task.status === "期限切れ" && !Number.isFinite(checkedAt));
+}
+
 export function cleTaskDisplayStatus(task: CleTask, now = Date.now()): CleTask["status"] {
   if (["提出済み", "採点済み", "状態不明"].includes(task.status)) return task.status;
   if (task.status === "期限切れ" || (task.dueAt && new Date(task.dueAt).getTime() <= now)) {

@@ -31,7 +31,7 @@ import {
 } from "./auth";
 import { LanguageSelect } from "./DisplayLanguageSetting";
 import { version as APP_VERSION } from "../package.json";
-import { AuthenticatedLink, ExternalLink, Disclosure, EmptyState, PaneTabs, NavigationContext } from "./PageControls";
+import { AuthenticatedLink, ExternalLinkIcon, ExternalLink, Disclosure, EmptyState, PaneTabs, NavigationContext } from "./PageControls";
 import { Modal } from "./Modal";
 import "./settings.css";
 
@@ -92,9 +92,9 @@ const OfficialLinks = memo(function OfficialLinks() {
   return (
     <section className="official-links">
       <h2>{t("外部リンク")}</h2>
-      <AuthenticatedLink href={PORTAL_URL}>KOAN ↗</AuthenticatedLink>
-      <AuthenticatedLink href={CLE_MESSAGES_URL}>CLE ↗</AuthenticatedLink>
-      <ExternalLink href={contactUrl} onClick={firefox ? handleContactClick : undefined}>{t("お問い合わせ")}<span aria-hidden="true"> ↗</span></ExternalLink>
+      <AuthenticatedLink href={PORTAL_URL}>KOAN<ExternalLinkIcon /></AuthenticatedLink>
+      <AuthenticatedLink href={CLE_MESSAGES_URL}>CLE<ExternalLinkIcon /></AuthenticatedLink>
+      <ExternalLink href={contactUrl} onClick={firefox ? handleContactClick : undefined}>{t("お問い合わせ")}<ExternalLinkIcon /></ExternalLink>
     </section>
   );
 });
@@ -448,7 +448,7 @@ const Settings = memo(function Settings({
 
   if (transferOpen) {
     return <div className="transfer-shell">
-      <MfaTransfer onCancel={() => setTransferOpen(false)} onSaved={next => {
+      <MfaTransfer replace={hasSavedMfa} onCancel={() => setTransferOpen(false)} onSaved={next => {
         setTransferOpen(false);
         void run(async () => next, "ぽけはんの二段階認証を登録しました。");
       }} />
@@ -478,6 +478,7 @@ const Settings = memo(function Settings({
             setDataOpen(id === "data");
           }} />
         <div className="settings-main" role="tabpanel" id="settings-panel-auth" aria-labelledby="settings-tab-auth" hidden={dataOpen}>
+          {!status && initialSettingsError && feedback}
           {initialSettings === undefined || (initialSettings && !mfaSecretsLoaded) ? (
             <EmptyState className="auth-pending" icon="spinner" title={t("KOAN Plus を読み込んでいます…")} />
           ) : <>
@@ -700,7 +701,7 @@ const Settings = memo(function Settings({
             </div>
           </section>
         </div>
-        {!editingCredentials && !mfaEditor && feedback}
+        {!editingCredentials && !mfaEditor && status && feedback}
         <OfficialLinks />
       </div>
 
@@ -744,13 +745,11 @@ const Settings = memo(function Settings({
             <h3 className="modal-title" id="edit-mfa-title">{t("二段階認証")}</h3>
             {mfaEditor === "methods" ? (
               <div className="auth-methods">
-                {!hasSavedMfa && <>
-                  <p>{t("ぽけはんで設定済みなら、今のコードを変えずに取り込めます。")}</p>
-                  <PokehanInfo />
-                  <button className="primary-action" onClick={() => { closeMfaEditor(); setTransferOpen(true); }}>
-                    {t("ぽけはんのQRコードを読み取る")}
-                  </button>
-                </>}
+                <p>{t("ぽけはんで設定済みなら、今のコードを変えずに取り込めます。")}</p>
+                <PokehanInfo />
+                <button className="primary-action" onClick={() => { closeMfaEditor(); setTransferOpen(true); }}>
+                  {t("ぽけはんのQRコードを読み取る")}
+                </button>
                 <button className="secondary-action" onClick={() => { closeMfaEditor(); wizard.openRegistration(); }}>
                   {t("二段階認証を自動登録する")}
                 </button>

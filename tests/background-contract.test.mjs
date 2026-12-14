@@ -194,6 +194,31 @@ describe("auth vault summaries", () => {
     }
   });
 
+  it("replaces a saved MFA key only after checking the same account and record", async () => {
+    const { context, request } = harness();
+    let stored;
+    context.readAuthRecord = async () => stored;
+    context.writeAuthRecord = async record => { stored = record; };
+    const account = "fixture", secret = "A".repeat(16);
+    await request({ type: "auth-save", values: { enabled: true, id: account, password: "fixture",
+      totpSecret: secret, mfaConsent: true, mfaEnabled: true } });
+    const before = stored;
+    const check = { type: "auth-check-transfer", account, replace: true };
+    expect((await request({ ...check, account: "other" })).ok).toBe(false);
+    const { replaceGeneration } = await request(check);
+    expect(replaceGeneration).toBeTypeOf("string");
+    const save = { type: "auth-import-transfer", account, replaceGeneration, consent: true, secret };
+    expect((await request(save)).ok).toBe(true);
+    expect(stored).toBe(before);
+    const changed = { ...save, secret: "B".repeat(16) };
+    expect((await request({ ...changed, consent: false })).ok).toBe(false);
+    expect((await request({ ...changed, replaceGeneration: "expired" })).ok).toBe(false);
+    expect(stored).toBe(before);
+    expect(await request(changed)).toMatchObject({ ok: true, enabled: true, mfaEnabled: true });
+    expect((await request(save)).ok).toBe(false);
+    expect((await context.decryptCredentials(stored)).totpSecret).toBe(changed.secret);
+  });
+
   it("edits a password without exposing the saved ID or re-enabling auto-login", async () => {
     const { context, request } = harness();
     let stored;
@@ -417,6 +442,23 @@ describe("worker restart and downloads", () => {
 });
 
 describe("CLE document waiting", () => {
+  it("ignores unrelated updates without probing or changing stored ownership", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn();
+    const { chrome, stored, session } = harness({ globals: { fetch } });
+    stored["authLoginTab:koan"] = 5;
+    const portal = "https://koan.osaka-u.ac.jp/campusweb/campusportal.do";
+    for (const [id, url, status] of [[6, portal, "complete"], [5, cleUrl, "complete"],
+      [5, portal + ".other", "complete"], [5, portal, "loading"]]) {
+      chrome.tabs.onUpdated.emit(id, { status }, { id, url, status });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(chrome.tabs.get).not.toHaveBeenCalled();
+    expect(session.set).not.toHaveBeenCalled();
+    expect(session.remove).not.toHaveBeenCalled();
+  });
+
   it("resolves a matching navigation event and removes its listeners on tab close", async () => {
     vi.useFakeTimers();
     const { chrome, context } = harness();
@@ -425,12 +467,12 @@ describe("CLE document waiting", () => {
     chrome.tabs.onUpdated.emit(1, { status: "complete" }, { id: 1, status: "complete", url: cleUrl });
     expect(await navigation).toMatchObject({ id: 1, url: cleUrl });
     expect(chrome.tabs.get).toHaveBeenCalledOnce();
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
 
     const closed = context.waitForTabUrlIncludes(1, "/document/_2_1");
     chrome.tabs.onRemoved.emit(1);
     await expect(closed).rejects.toThrow("閉じられた");
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
     expect(chrome.tabs.onRemoved.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -676,8 +718,18 @@ describe("IdP page initialization and password reservations", () => {
     const state = vm.runInContext("requestState", context);
     const result = context.authResponse({ type: "auth-submit-idp" }, { ...sender, url: location.href, tab: { id: 17 }, frameId: 0 });
     await Promise.race([ready, result]);
-    return { page, events, state, result };
+    return { page, events, state, result, context };
   }
+
+  it("leaves a new manual sign-in form untouched during an unresolved submission", async () => {
+    const { context, result, state } = await start("submitted");
+    await result;
+    const pending = await state.pending();
+    await expect(context.authResponse({ type: "auth-credentials" }, {
+      ...sender, url: "https://ou-idp.auth.osaka-u.ac.jp/idp/fixture", tab: { id: 18 }, frameId: 0,
+    })).rejects.toMatchObject({ kind: "submission" });
+    expect(await state.pending()).toEqual(pending);
+  });
 
   it("waits for the initializer and retains the reservation only after true changes to false", async () => {
     const { page, events, state, result } = await start("waiting");
@@ -851,7 +903,7 @@ describe("one-shot credential check", () => {
     expect(chrome.tabs.get).not.toHaveBeenCalled();
     chrome.tabs.onUpdated.emit(17, change);
     expect(await result).toBe("sso");
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -1277,7 +1329,7 @@ describe("tab navigation contracts", () => {
       chrome.tabs.onUpdated.emit(5, {}, { id: 5, phase });
     }
     await expect(result).rejects.toThrow("synthetic predicate failure");
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
     expect(chrome.tabs.onRemoved.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -1291,7 +1343,7 @@ describe("tab navigation contracts", () => {
     await vi.advanceTimersByTimeAsync(0);
     chrome.tabs.onUpdated.emit(4, {}, { ...tab, url: cleUrl, pendingUrl: cleUrl });
     await vi.advanceTimersByTimeAsync(0);
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(2);
     chrome.tabs.onUpdated.emit(4, {}, tab);
     expect(await result).toEqual(tab);
     expect(vi.getTimerCount()).toBe(0);
@@ -1402,18 +1454,18 @@ describe("shared KOAN portal creation", () => {
 });
 
 describe("dashboard refresh and onboarding", () => {
-  it("serializes extension-only resets with claims and ignores future timestamps", async () => {
+  it("allows repeated compatibility claims and restricts resets to extension pages", async () => {
     vi.useFakeTimers();
     const { context, request, stored } = harness();
     const claim = () => request({ type: "auth-claim-dashboard-refresh" });
     const clear = { type: "auth-clear-dashboard-refresh" };
     stored.dashboardRefreshAttempt = Date.now() + 90_000;
-    expect(await claim()).toEqual({ ok: true, allowed: true, retryAfterMs: 60_000 });
+    expect(await claim()).toEqual({ ok: true, allowed: true, retryAfterMs: 0 });
     await expect(context.authResponse(clear, { ...sender, url: cleUrl })).rejects.toThrow();
     vi.advanceTimersByTime(1000);
-    expect(await claim()).toMatchObject({ allowed: false, retryAfterMs: 59_000 });
+    expect(await claim()).toMatchObject({ allowed: true, retryAfterMs: 0 });
     expect(await Promise.all([request(clear), claim(), claim()])).toEqual([
-      { ok: true }, { ok: true, allowed: true, retryAfterMs: 60_000 }, { ok: true, allowed: false, retryAfterMs: 60_000 },
+      { ok: true }, { ok: true, allowed: true, retryAfterMs: 0 }, { ok: true, allowed: true, retryAfterMs: 0 },
     ]);
     await request(clear);
     expect(stored).not.toHaveProperty("dashboardRefreshAttempt");
@@ -1517,7 +1569,7 @@ describe("tab transport recovery", () => {
     expect(await scan).toMatchObject(reason === "redirect" ? { ok: false, kind: "authentication" }
       : { ok: false, error: expect.stringContaining("閉じ") });
     expect(chrome.tabs.update).not.toHaveBeenCalled();
-    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 

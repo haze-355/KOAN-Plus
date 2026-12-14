@@ -122,7 +122,7 @@
     } catch { /* An unknown result never authorizes another automatic send. */ }
   };
 
-  const findOtpInput = () => {
+  const findOtpInput = (allowHeuristic) => {
     const explicit = document.getElementById("OTP_CODE") ||
       document.querySelector('input[name="OTP_CODE"]') ||
       document.getElementById("totp-verification-input") ||
@@ -131,6 +131,7 @@
       return explicit;
     }
 
+    if (!allowHeuristic) return null;
     return [...document.querySelectorAll("input")].find((input) => {
       const hint = [input.id, input.name, input.autocomplete, input.placeholder].join(" ");
       return input instanceof HTMLInputElement &&
@@ -272,9 +273,10 @@
     }
     if (cle || registrationPage) return false;
     const pageText = `${document.title} ${document.body?.textContent || ""}`;
-    if (!/認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText)) return false;
-    const otpInput = findOtpInput();
-    if (!(otpInput instanceof HTMLInputElement)) return false;
+    // The IdP can render the named OTP field before its localized prompt.
+    const prompt = /認証コード|ワンタイムパスワード|OTP|MFA認証|Type the Code|secondaryAuthToken/i.test(pageText);
+    const otpInput = findOtpInput(prompt);
+    if (!(otpInput instanceof HTMLInputElement) || otpInput.disabled || otpInput.readOnly) return false;
     if (!otpInput.value) {
       void useTotp(values => chrome.runtime.sendMessage({ type: "auth-totp", ...values }), otpInput, response => {
         setValue(otpInput, response.code);
@@ -299,7 +301,7 @@
   if (!startLogin() && !registrationPage) {
     observeUntil(document.documentElement, {
       childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ["id", "name", "type", "value"],
+      attributeFilter: ["id", "name", "type", "value", "disabled", "readonly"],
     }, 5000, startLogin);
   }
 

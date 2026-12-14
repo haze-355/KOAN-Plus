@@ -61,6 +61,7 @@
   }
   function createRequestState(storage) {
     const waitKey = "koan-plus-server-waits-v1", submissionKey = "koan-plus-auth-send-wait-v1";
+    const recoveryKey = "koan-plus-auth-recovery-v1";
     const totpKey = "koan-plus-totp-windows-v1";
     let tail = Promise.resolve(), failedWrite = false;
     let waits, revision = 0, pendingWaitWrites = 0;
@@ -134,7 +135,7 @@
         windows[generation] = { notBefore: 0, sourceGeneration };
         await save(totpKey, windows);
       }),
-      reserveTotp: (generation, tabId, document, id, registration = false, retryOf, sourceGeneration) => run(async () => {
+      reserveTotp: (generation, tabId, document, id, registration = false, retryOf, sourceGeneration, orphanToken) => run(async () => {
         const windows = await load(totpKey) || {}, entry = windows[generation] || { notBefore: 0 };
         if (registration && entry.sourceGeneration !== sourceGeneration) throw failure("submission");
         const pending = await load(submissionKey);
@@ -146,7 +147,7 @@
           retry = 1;
         } else if (registration && entry.attempt) throw failure("submission");
         if (!registration && pending?.generation === generation
-          && !(pending.field === "password" && pending.tabId === tabId)) throw failure("submission");
+          && !(pending.field === "password" && (pending.tabId === tabId || pending.token === orphanToken))) throw failure("submission");
         const serverUntil = await serverDeadline();
         const now = Date.now(), retryAt = readyAt(now, Math.max(entry.notBefore, serverUntil));
         if (retryAt > now) return { retryAt };
@@ -155,7 +156,7 @@
         windows[generation] = { ...entry, notBefore: start + 30_000, attempt };
         // Persist the consumed window before a code can leave the worker.
         await save(totpKey, windows);
-        if (!registration) await save(submissionKey, { generation, tabId, field: "otp", token: id });
+        if (!registration) await save(submissionKey, { generation, tabId, field: "otp", token: id, reservedAt: now });
         return { attemptId: id, validFrom: attempt.from, validUntil: attempt.until, issuedAt: now };
       }),
       checkTotp: (generation, tabId, document, id, registration = false, sourceGeneration) => run(async () => {
@@ -188,6 +189,21 @@
         windows[generation] = { ...windows[generation], notBefore: Math.max(windows[generation]?.notBefore || 0, previous.notBefore) };
         await save(totpKey, windows);
       }),
+      // Only one abandoned flow may be restarted before a verified login.
+      // Persist the budget first so an interrupted write always fails closed.
+      recoverClosed: expected => run(async () => {
+        const pending = await load(submissionKey);
+        if (!pending || pending.field === "rejected" || pending.generation !== expected.generation
+          || pending.tabId !== expected.tabId || pending.token !== expected.token || pending.field !== expected.field) return;
+        // Legacy records predate reservedAt. Their tab and both sessions must also be gone.
+        if (pending.reservedAt !== undefined && (!Number.isFinite(pending.reservedAt)
+          || Date.now() - pending.reservedAt < 120_000)) return;
+        const previous = await load(recoveryKey);
+        if (previous && (typeof previous.generation !== "string" || previous.generation === pending.generation)) return;
+        if (await serverDeadline() > Date.now() || pendingWaitWrites) return;
+        await save(recoveryKey, { generation: pending.generation });
+        await save(submissionKey, null);
+      }),
       pending: () => run(() => load(submissionKey)),
       check: service => idle(service) ? Promise.resolve() : run(async () => {
         const until = deadline((await readWaits())[service]);
@@ -214,14 +230,17 @@
       reserve: (generation, tabId, field, token) => run(async () => {
         const pending = await load(submissionKey);
         if (pending?.generation === generation && !(pending.field === "password" && field === "otp" && pending.tabId === tabId)) throw failure("submission");
-        await save(submissionKey, { generation, tabId, field, token });
+        await save(submissionKey, { generation, tabId, field, token, reservedAt: Date.now() });
       }),
       release: token => run(async () => {
         if ((await load(submissionKey))?.token === token) await save(submissionKey, null);
       }),
       confirm: (generation, tabId, token) => run(async () => {
         const pending = await load(submissionKey);
-        if (pending?.generation === generation && pending.field !== "rejected" && pending.tabId === tabId && pending.token === token) await save(submissionKey, null);
+        if (pending?.generation === generation && pending.field !== "rejected" && pending.tabId === tabId && pending.token === token) {
+          await save(submissionKey, null);
+          if ((await load(recoveryKey))?.generation === generation) await save(recoveryKey, null);
+        }
       }),
       reject: (generation, tabId, token) => run(async () => {
         await save(submissionKey, { generation, tabId, field: "rejected", token });

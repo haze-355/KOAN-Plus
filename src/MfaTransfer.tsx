@@ -7,6 +7,7 @@ import "./settings.css";
 
 type Props = {
   onboarding?: boolean;
+  replace?: boolean;
   alreadySignedIn?: boolean;
   onRegistered?: () => void;
   onCancel: () => void;
@@ -117,11 +118,12 @@ function Camera({ onRead, onError }: { onRead: (text: string) => void; onError: 
   return <div className="transfer-preview"><video ref={ref} muted playsInline aria-label={t("QRコード読み取り用カメラ")} /></div>;
 }
 
-export function MfaTransfer({ onboarding, alreadySignedIn, onRegistered, onCancel, onSaved }: Props) {
+export function MfaTransfer({ replace, onboarding, alreadySignedIn, onRegistered, onCancel, onSaved }: Props) {
   const { t, diagnostic } = useLocale();
   const [step, setStep] = useState<"intro" | "scan" | "checking" | "confirm" | "error">(onboarding ? "intro" : "scan");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const generation = useRef<string | undefined>(undefined);
   const pending = useRef<ReturnType<typeof parsePokehanQr>>(null);
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => { title.current?.focus(); }, [step]);
@@ -137,8 +139,10 @@ export function MfaTransfer({ onboarding, alreadySignedIn, onRegistered, onCance
     pending.current = result;
     setStep("checking");
     try {
-      await checkTransferAccount(result.account);
-      if (pending.current === result) setStep("confirm");
+      const checked = await checkTransferAccount(result.account, replace);
+      if (pending.current !== result) return;
+      generation.current = checked;
+      setStep("confirm");
     } catch (e) {
       if (pending.current === result) fail(e instanceof Error ? diagnostic(e.message, "個人IDを確認できませんでした。") : t("個人IDを確認できませんでした。"));
     }
@@ -149,7 +153,7 @@ export function MfaTransfer({ onboarding, alreadySignedIn, onRegistered, onCance
     setSaving(true);
     try {
       if (!await requestAuthenticationInfoPermission()) return fail(t("認証情報の利用許可を確認してください。"));
-      const next = await importTransfer(result.account, result.secret);
+      const next = await importTransfer(result.account, result.secret, generation.current);
       pending.current = null;
       onSaved(next);
     } catch (e) {
@@ -229,6 +233,7 @@ export function MfaTransfer({ onboarding, alreadySignedIn, onRegistered, onCance
         ? diagnostic(registrationStatus, "MFA登録の完了状態を確認できませんでした。")
         : t(registrationStatus.key)}</p>}
     </> : confirm ? <>
+      {replace && <p>{t("別のキーを保存すると、このPCの登録済みキーを置き換え、以前の一時解除コードを削除します。")}</p>}
       <p>{t("自動認証用のキーをこのPCに保存します。共有PCでは保存しないでください。")}</p>
     </> : <>
       <p>{t("ぽけはんに表示したQRコードを枠に合わせてください。")}</p>

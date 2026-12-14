@@ -8,6 +8,7 @@ import {
   GENRES,
   GRADE_HISTORY_URL,
   getKnownNoticeUrl,
+  getSnapshotAvailability, getLightRetryAt, getGradesRetryAt,
   createNoticeUrlLookup,
   cleanupNoticeResolveAttempts,
   mergeCourses,
@@ -1555,4 +1556,22 @@ it("does not replay a failed flow POST after a gateway timeout", async () => {
   vi.stubGlobal("fetch", fetch);
   await expect(refreshGrades()).rejects.toMatchObject({ status: 504 });
   expect(fetch.mock.calls.map(([, options]) => options.method || "GET")).toEqual(["GET", "GET", "POST", "POST"]);
+});
+
+it("ignores old attempt keys and automatic waits on manual refresh while honoring leases", () => {
+  const values = stubLocalStorage();
+  const now = Date.now();
+  const deadline = now + 120_000;
+  for (const part of ["light-refresh", "grades", "snapshot"]) {
+    values.set("koan-plus-" + part + "-attempt-v1", String(now));
+    values.set("koan-plus-" + part + "-failure-v1", JSON.stringify({ count: 1, nextRetryAt: deadline }));
+  }
+  values.set("koan-plus-snapshot-completed-v2", String(now));
+  expect(getLightRetryAt()).toBe(deadline);
+  expect(getLightRetryAt(true)).toBe(0);
+  expect(getGradesRetryAt()).toBe(0);
+  expect(getSnapshotAvailability().reason).toBe("completed");
+  expect(getSnapshotAvailability(true).blockedUntil).toBe(0);
+  values.set("koan-plus-notice-resolve-lease-v1", String(deadline));
+  expect(getSnapshotAvailability(true)).toEqual({ reason: "resolving", blockedUntil: deadline });
 });

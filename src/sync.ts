@@ -1,9 +1,12 @@
 export type SyncTarget = "dashboard" | "reference" | "grades";
 export const SYNC_STATE_KEY = "koan-plus-sync-state-v1";
-export const MANUAL_REFRESH_TTL_MS = 60 * 1000;
+export const RETRY_BASE_MS = 60 * 1000;
 export const GRADES_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 
-type Attempt = { retryAt: number; failures: number; updatedAt?: number };
+export const EMERGENCY_WINDOW_MS = 5 * 60 * 1000;
+export const EMERGENCY_MAX_RUNS = 10;
+
+type Attempt = { manualRuns?: number[]; retryAt: number; failures: number; updatedAt?: number };
 type SyncState = Partial<Record<SyncTarget, Attempt>> & { dashboardSources?: unknown };
 let memory: SyncState = {};
 const runningLocks = new Set<string>();
@@ -16,7 +19,7 @@ export function isSyncFresh(value: string | null | undefined, ttl: number, now =
 
 function attemptTime(attempt: Attempt) {
   if (typeof attempt.updatedAt === "number" && Number.isFinite(attempt.updatedAt)) return attempt.updatedAt;
-  return attempt.retryAt - MANUAL_REFRESH_TTL_MS * 2 ** Math.min(attempt.failures || 0, 6);
+  return attempt.retryAt - RETRY_BASE_MS * 2 ** Math.min(attempt.failures || 0, 6);
 }
 
 let cachedRaw: string | null | undefined;
@@ -62,21 +65,32 @@ function readAttempt(target: SyncTarget, state = readSyncState() ?? memory): Att
   const value = state[target];
   const { retryAt = 0, failures = 0 } = value ?? {};
   return {
+    manualRuns: Array.isArray(value?.manualRuns) ? value.manualRuns : [],
     updatedAt: value?.updatedAt,
     retryAt: Number.isFinite(retryAt) ? retryAt : 0,
     failures: Number.isFinite(failures) ? Math.max(0, failures) : 0,
   };
 }
 
+function recentRuns(attempt: Attempt, now: number) {
+  return (attempt.manualRuns ?? []).filter(time =>
+    Number.isFinite(time) && time <= now && time > now - EMERGENCY_WINDOW_MS
+  ).sort((a, b) => a - b).slice(-EMERGENCY_MAX_RUNS);
+}
+
 export function syncRetryAt(target: SyncTarget, explicitRetry = false, state = readSyncState() ?? memory) {
   const attempt = readAttempt(target, state);
-  const { retryAt, failures } = attempt;
-  // A deliberate retry can resume after one minute; unattended retries still
-  // back off exponentially. Keep a minimum interval even before resource I/O.
-  if (explicitRetry && failures > 0) {
-    return Math.min(retryAt, attemptTime(attempt) + MANUAL_REFRESH_TTL_MS);
-  }
-  return retryAt;
+  const runs = recentRuns(attempt, Date.now());
+  const brake = runs.length >= EMERGENCY_MAX_RUNS ? runs[0] + EMERGENCY_WINDOW_MS : 0;
+  return explicitRetry ? brake : Math.max(brake, attempt.retryAt);
+}
+
+// Dashboard failures have source-specific backoff. Both sources still share the minimum interval.
+export function minimumSyncAt(target: SyncTarget, state = readSyncState() ?? memory) {
+  const attempt = readAttempt(target, state);
+  return target === "dashboard" && attempt.failures
+    ? Math.min(attempt.retryAt, attemptTime(attempt) + RETRY_BASE_MS)
+    : attempt.retryAt;
 }
 
 export function clearSyncState(storage: Storage, groups: readonly string[]) {
@@ -122,14 +136,32 @@ function writeAttempt(target: SyncTarget, value: Attempt) {
   } catch { failedWrites.add(target); }
 }
 
-export function startSyncAttempt(target: SyncTarget) {
-  writeAttempt(target, { ...readAttempt(target), retryAt: Date.now() + MANUAL_REFRESH_TTL_MS });
+export function startSyncAttempt(target: SyncTarget, manual = true) {
+  const state = readSyncState() ?? memory;
+  const attempt = readAttempt(target, state);
+  const now = Date.now();
+  if (syncRetryAt(target, true, state) > now) return false;
+  if (!manual) {
+    if (minimumSyncAt(target, state) > now) return false;
+    writeAttempt(target, { ...attempt, retryAt: now + RETRY_BASE_MS });
+    return;
+  }
+  writeAttempt(target, { ...attempt, manualRuns: [...recentRuns(attempt, now), now] });
+  // A login prompt may finish the action before the resource starts.
+  return () => {
+    const current = readAttempt(target);
+    const runs = current.manualRuns ?? [];
+    if (runs[runs.length - 1] === now) {
+      writeAttempt(target, { ...current, manualRuns: runs.slice(0, -1) });
+    }
+  };
 }
 
 export function finishSyncAttempt(target: SyncTarget, succeeded: boolean) {
-  const failures = succeeded ? 0 : readAttempt(target).failures + 1;
-  const delay = MANUAL_REFRESH_TTL_MS * 2 ** Math.min(failures, 6);
-  writeAttempt(target, { failures, retryAt: Date.now() + delay });
+  const attempt = readAttempt(target);
+  const failures = succeeded ? 0 : attempt.failures + 1;
+  const delay = RETRY_BASE_MS * 2 ** Math.min(failures, 6);
+  writeAttempt(target, { manualRuns: recentRuns(attempt, Date.now()), failures, retryAt: Date.now() + delay });
 }
 
 /** Serialize only the read-modify-write of a shared record across targets. */

@@ -64,7 +64,6 @@ const autoCollectTabIds = new Set();
 let autoCollectTabIdsLoaded;
 let autoCollectWriteTask = Promise.resolve();
 let startupRefreshClaimTask = Promise.resolve();
-let dashboardRefreshClaimTask = Promise.resolve();
 let authUpdateTask = Promise.resolve();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -428,8 +427,14 @@ function scheduleTotpWake(tabId, retryAt) {
 }
 
 async function issueTotp(scope, message, sender) {
+  // A new MFA page can continue a password step after its original tab closed.
+  // Never transfer a code reservation or an explicit rejection between tabs.
+  const pending = !scope.registration && await requestState.pending();
+  const orphanToken = pending?.field === "password" && pending.generation === scope.generation
+    && pending.tabId !== sender.tab?.id && await loginTabGone(pending.tabId, sender.tab?.id)
+    ? pending.token : undefined;
   const reservation = await requestState.reserveTotp(scope.generation, sender.tab?.id, totpDocument(message, sender),
-    crypto.randomUUID(), scope.registration, message.retryOf, scope.sourceGeneration);
+    crypto.randomUUID(), scope.registration, message.retryOf, scope.sourceGeneration, orphanToken);
   scheduleTotpWake(sender.tab.id, reservation.retryAt);
   if (!reservation.attemptId) return { ok: true, ...reservation };
   const { issuedAt, ...validity } = reservation;
@@ -1228,9 +1233,9 @@ function borrowGradeTab(tabId, sender, created = false) {
 
 const KOAN_PORTAL_PATTERN = /^https:\/\/koan\.osaka-u\.ac\.jp\/campusweb\/campusportal\.do(?:[;?]|$)/;
 
-async function closeTemporaryPortal(id, loadingFailed = false) {
+async function closeTemporaryPortal(id, { loadingFailed = false, manual = false } = {}) {
   const tab = await chrome.tabs.get(id).catch(() => null);
-  if (!tab || tab.active || tab.pinned) return;
+  if (!tab || (tab.active && !manual) || tab.pinned) return;
   // A pending navigation away from the portal always belongs to the user.
   if (tab.pendingUrl && (!loadingFailed || !KOAN_PORTAL_PATTERN.test(tab.pendingUrl))) return;
   const uncommitted = loadingFailed && (!tab.url || tab.url === "about:blank" || loginNetworkError(tab));
@@ -1251,7 +1256,7 @@ function releaseGradeTabs(borrower, closed = false, failedTabId) {
         tabs[key] = users.filter(user => user !== borrower);
         if (tabs[key].length) continue;
         delete tabs[key];
-        await closeTemporaryPortal(id, failedTabId === id);
+        await closeTemporaryPortal(id, { loadingFailed: failedTabId === id });
       }
     }
     return changed;
@@ -1263,7 +1268,7 @@ async function releaseFailedPortal(id, sender, created) {
   if (!created) return;
   // Extension pages without a tab ID cannot be recorded as borrowers.
   await editGradeTabs(async tabs => {
-    if (!tabs[id]?.length) await closeTemporaryPortal(id, true);
+    if (!tabs[id]?.length) await closeTemporaryPortal(id, { loadingFailed: true });
     return false;
   });
 }
@@ -1315,12 +1320,10 @@ async function focusTab(tabId) {
   }
 }
 
-async function returnToDashboard(flowTabId) {
-  const flow = await readManualFlow(flowTabId);
-  if (!flow) return;
+async function returnToDashboard(flowTabId, flow) {
   await clearManualFlow(flowTabId);
   await focusTab(flow.returnTabId);
-  await chrome.tabs.remove(flowTabId).catch(() => {});
+  await closeTemporaryPortal(flowTabId, { manual: true });
 }
 
 async function rememberLoginTab(service, tabId) {
@@ -1359,13 +1362,15 @@ function isLoginPage(tab, serviceOrigin) {
   return loginNetworkError(tab) || [serviceOrigin, AUTH_ORIGIN, MFA_ORIGIN].some(origin => isAtOrigin(url, origin));
 }
 
+async function loginTabId(service) {
+  if (loginTabs.has(service) || !chrome.storage?.session) return loginTabs.get(service);
+  const key = `${LOGIN_TAB_KEY_PREFIX}${service}`;
+  const stored = await chrome.storage.session.get(key).catch(() => ({}));
+  return loginTabs.has(service) ? loginTabs.get(service) : stored[key];
+}
+
 async function findLoginTab(service) {
-  let tabId = loginTabs.get(service);
-  if (!loginTabs.has(service) && chrome.storage?.session) {
-    const key = `${LOGIN_TAB_KEY_PREFIX}${service}`;
-    const stored = await chrome.storage.session.get(key).catch(() => ({}));
-    tabId = stored[key];
-  }
+  const tabId = await loginTabId(service);
   if (!Number.isInteger(tabId)) return null;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (tab?.id === tabId && isLoginPage(tab, service === "koan" ? KOAN_ORIGIN : CLE_ORIGIN)) {
@@ -1593,35 +1598,93 @@ async function waitForLoginProbe(tabId, origin, probe, milliseconds, timeoutMess
   }
 }
 
-// Both services share one credential submission reservation. Capture the peer
-// before yielding so two simultaneous logins cannot wait on each other.
-async function reconcileStaleSubmissionWithPeer(record, service) {
+// A failed query is not proof that the previous tab closed.
+async function loginTabGone(tabId, continuingTabId) {
+  const tabs = await chrome.tabs.query({}).catch(() => null);
+  return Array.isArray(tabs) && !tabs.some(tab => tab.id === tabId || (tab.id !== continuingTabId
+    && [tab.url, tab.pendingUrl].some(url => url && (isAtOrigin(url, AUTH_ORIGIN) || isAtOrigin(url, MFA_ORIGIN)))));
+}
+
+async function reconcileStaleSubmissionWithPeer(record, service, checkedSession) {
   if (!record?.enabled) return;
   const pending = await requestState.pending();
   if (!pending || pending.field === "rejected" || pending.generation !== await authGeneration(record)) return;
   const peerService = service === "koan" ? "cle" : "koan";
   if (!await canConfirmFromService(pending.tabId, peerService)) return;
   // The peer's initial probe can be running before its login task exists.
-  // Only a successful probe can confirm the reservation after rechecking the tab.
-  await (peerService === "cle" ? checkCleSession() : probeKoanLogin()).catch(() => {});
+  // A successful probe confirms the reservation. A restart requires two explicit sign-outs.
+  const peer = await (peerService === "cle" ? checkCleSession() : probeKoanLogin()).catch(() => null);
+  if (!checkedSession || !peer || (peerService === "cle" ? peer.loggedIn !== false : peer.ok)) return;
+  if (await loginTabGone(pending.tabId)) await requestState.recoverClosed(pending);
 }
 
-async function prepareServiceLogin(peer, service) {
+async function prepareServiceLogin(peer, service, checkedSession = true) {
   // A failed peer may still leave a reservation. Always check it after waiting.
   if (peer) await peer.catch(() => {});
   const record = await readAuthRecord();
   if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
-  await reconcileStaleSubmissionWithPeer(record, service);
+  await reconcileStaleSubmissionWithPeer(record, service, checkedSession && !peer);
   await checkAuthenticationOutcome(record);
   return record;
 }
+
+// A late redirect and a dashboard request can share the same probe. Only one
+// may dispose of the login tab or transfer it to the grade borrowers.
+let koanCleanup = Promise.resolve();
+
+async function finishKoanLogin(sender, requireTab, lateTabId) {
+  const task = koanCleanup.then(async () => {
+    if (lateTabId != null && koanLoginTask) return;
+    const tab = await findLoginTab("koan");
+    if (!tab || (lateTabId != null && tab.id !== lateTabId)) return;
+    // A cookie can arrive while the tab still shows the IdP or MFA form.
+    if (tab.pendingUrl || !KOAN_PORTAL_PATTERN.test(tab.url)) return;
+    if ((await requestState.pending())?.tabId === tab.id) return;
+    const flow = await readManualFlow(tab.id);
+    if (loginTabs.get("koan") !== tab.id || (lateTabId != null && koanLoginTask)) return;
+    if (requireTab) {
+      await borrowGradeTab(tab.id, sender, true);
+      await rememberLoginTab("koan", null);
+      try {
+        if (flow) {
+          await clearManualFlow(tab.id);
+          await focusTab(flow.returnTabId);
+        }
+        return requireKoanTab(await waitForTabComplete(tab.id));
+      } catch (error) {
+        await releaseFailedPortal(tab.id, sender, true);
+        throw error;
+      }
+    }
+    if (flow && !tab.pinned) await returnToDashboard(tab.id, flow);
+    else await closeTemporaryPortal(tab.id);
+    if (loginTabs.get("koan") === tab.id) await rememberLoginTab("koan", null);
+  });
+  koanCleanup = task.catch(() => {});
+  const owned = await task;
+  return requireTab && !owned ? ensureKoanTab(sender) : owned;
+}
+
+async function finishLateKoanLogin(tabId) {
+  if (await loginTabId("koan") !== tabId || koanLoginTask) return;
+  const probe = await probeKoanLogin();
+  if (probe.ok && !koanLoginTask) await finishKoanLogin(null, false, tabId);
+}
+
+chrome.tabs.onUpdated?.addListener((tabId, change, tab) => {
+  if (change.status !== "complete" || tab?.pendingUrl || !KOAN_PORTAL_PATTERN.test(tab?.url)) return;
+  // The cookie probe can finish before the owned IdP tab commits its redirect.
+  const settle = () => finishLateKoanLogin(tabId);
+  void (koanLoginTask ? koanLoginTask.then(settle, settle) : settle()).catch(() => {});
+});
 
 async function ensureKoanLogin(sender, requireTab = false) {
   await requestState.check("koan");
   const initialProbe = await probeKoanLogin();
   if (initialProbe.ok) {
-    if (!koanLoginTask) await rememberLoginTab("koan", null);
-    const tab = requireTab ? await ensureKoanTab(sender) : null;
+    const tab = koanLoginTask
+      ? (requireTab ? await ensureKoanTab(sender) : null)
+      : await finishKoanLogin(sender, requireTab);
     return {
       ok: true,
       loginStarted: false,
@@ -1645,8 +1708,7 @@ async function ensureKoanLogin(sender, requireTab = false) {
       if (peer) {
         const probe = await probeKoanLogin();
         if (probe.ok && !(await requestState.pending())) {
-          await rememberLoginTab("koan", null);
-          const readyTab = requireTab ? await ensureKoanTab(sender) : null;
+          const readyTab = await finishKoanLogin(sender, requireTab);
           return { ok: true, loginStarted: false, portalHtml: probe.text, portalUrl: probe.url, tabId: readyTab?.id };
         }
         await checkAuthenticationOutcome(record);
@@ -1664,36 +1726,13 @@ async function ensureKoanLogin(sender, requireTab = false) {
       }, 90_000, manual
         ? "認証が完了していません。開いた認証画面でログインしてください。"
         : "KOANの自動ログインが完了しませんでした。開いた認証画面を確認してから、もう一度更新してください。", opened.automatic);
-      await rememberLoginTab("koan", null);
-      let readyTabId;
-      const flow = await readManualFlow(tab.id);
-      if (requireTab) {
-        if (flow) {
-          await clearManualFlow(tab.id);
-          await focusTab(flow.returnTabId);
-        }
-        const koanTab = await getServiceTab(tab.id, KOAN_ORIGIN);
-        if (koanTab) {
-          await borrowGradeTab(koanTab.id, sender, true);
-          try {
-            requireKoanTab(await waitForTabComplete(koanTab.id));
-          } catch (error) {
-            await releaseFailedPortal(koanTab.id, sender, true);
-            throw error;
-          }
-        }
-        readyTabId = (koanTab || await ensureKoanTab(sender)).id;
-      } else if (flow) {
-        await returnToDashboard(tab.id);
-      } else {
-        await chrome.tabs.remove(tab.id).catch(() => {});
-      }
+      const readyTab = await finishKoanLogin(sender, requireTab);
       return {
         ok: true,
         loginStarted: true,
         portalHtml: ready.text,
         portalUrl: ready.url,
-        tabId: readyTabId,
+        tabId: readyTab?.id,
       };
     } finally {
       if (tab?.id) await clearManualFlow(tab.id);
@@ -1769,10 +1808,11 @@ let cleDirectProbeTask;
 function probeCleDirect() {
   return cleDirectProbeTask ??= (async () => {
     await requestState.check("cle");
-    if (typeof fetch !== "function") return false;
+    if (typeof fetch !== "function") return null;
     const submission = await requestState.pending();
     const result = await fetchCleProbe(CLE_PROBE_URL);
-    if (result === null || !await validateCleProbe(result)) return false;
+    if (result === null) return null;
+    if (!await validateCleProbe(result)) return false;
     if (submission) await confirmAuthentication(await readAuthRecord(), submission.tabId, "cle", submission.token);
     return true;
   })().finally(() => { cleDirectProbeTask = undefined; });
@@ -1864,8 +1904,10 @@ async function checkCleSession() {
 async function ensureCleLogin(sender, force = false) {
   await requestState.check("cle");
   if (cleLoginTask) return cleLoginTask;
+  let checkedSession = false;
   if (!force) {
     const session = await checkCleSession();
+    checkedSession = session.loggedIn === false;
     if (session.loggedIn) {
       if (session.tabId && !cleLoginTask) await rememberLoginTab("cle", null);
       return { ok: true, loginStarted: false, ...(session.tabId ? { tabId: session.tabId } : {}) };
@@ -1876,7 +1918,7 @@ async function ensureCleLogin(sender, force = false) {
     let tab;
     try {
       const peer = koanLoginTask;
-      const record = await prepareServiceLogin(peer, "cle");
+      const record = await prepareServiceLogin(peer, "cle", checkedSession);
       if (peer && !force) {
         const session = await checkCleSession();
         if (session.loggedIn) {
@@ -2467,7 +2509,9 @@ async function handleAuthResponse(message, sender) {
       message.koan === false ? null : probeKoanLogin(),
       message.cle === false ? null : checkCleSession(),
     ]);
-    const koanTab = koanProbe?.ok && message.requireKoanTab === true ? await ensureKoanTab(sender) : null;
+    const koanTab = koanProbe?.ok && message.requireKoanTab === true
+      ? await (koanLoginTask ? ensureKoanTab(sender) : finishKoanLogin(sender, true))
+      : null;
     return {
       ok: true,
       koanLoggedIn: koanProbe?.ok === true,
@@ -2492,23 +2536,12 @@ async function handleAuthResponse(message, sender) {
   }
 
   if (message.type === "auth-claim-dashboard-refresh" || message.type === "auth-clear-dashboard-refresh") {
-    const claim = dashboardRefreshClaimTask.then(async () => {
-      if (message.type === "auth-clear-dashboard-refresh") {
-        await chrome.storage?.session?.remove(DASHBOARD_REFRESH_ATTEMPT_KEY);
-        return {};
-      }
-      if (!chrome.storage?.session) return { allowed: true, retryAfterMs: 0 };
-      const stored = await chrome.storage.session.get(DASHBOARD_REFRESH_ATTEMPT_KEY);
-      const previous = Number(stored[DASHBOARD_REFRESH_ATTEMPT_KEY]) || 0;
-      const now = Date.now();
-      const retryAfterMs = previous > 0 && previous <= now
-        ? Math.min(60_000, Math.max(0, 60_000 - (now - previous))) : 0;
-      if (retryAfterMs > 0) return { allowed: false, retryAfterMs };
-      await chrome.storage.session.set({ [DASHBOARD_REFRESH_ATTEMPT_KEY]: now });
-      return { allowed: true, retryAfterMs: 60 * 1000 };
-    });
-    dashboardRefreshClaimTask = claim.then(() => undefined, () => undefined);
-    return { ok: true, ...await claim };
+    // Older extension pages still send these messages.
+    if (message.type === "auth-clear-dashboard-refresh") {
+      await chrome.storage?.session?.remove(DASHBOARD_REFRESH_ATTEMPT_KEY);
+      return { ok: true };
+    }
+    return { ok: true, allowed: true, retryAfterMs: 0 };
   }
 
   const record = ["auth-mfa-reconnect", "auth-mfa-totp", "auth-totp-check", "auth-totp-unused", "auth-report-failure",
@@ -2544,14 +2577,24 @@ async function handleAuthResponse(message, sender) {
     if (!credentials.password || !credentials.id || credentials.id !== message.account) {
       throw new Error("保存した個人IDと一致しません。ぽけはんのアカウントを確認してください。");
     }
-    if (credentials.totpSecret) throw new Error("二段階認証はすでに登録されています。設定を確認してください。");
+    const replacing = Boolean(credentials.totpSecret);
+    if (message.type === "auth-check-transfer" && replacing && message.replace === true) {
+      return { ok: true, matches: true, replaceGeneration: await authGeneration(current) };
+    }
+    if (replacing ? message.replaceGeneration !== await authGeneration(current) : message.replaceGeneration !== undefined) {
+      throw new Error("保存情報が変更されました。再確認してください。");
+    }
     if (message.type === "auth-check-transfer") return { ok: true, matches: true };
     if (message.consent !== true || typeof message.secret !== "string" || !/^[A-Z2-7]{16,512}$/.test(message.secret)) {
       throw new Error("登録内容を確認できません。もう一度読み取ってください。");
     }
     decodeBase32(message.secret);
+    if (credentials.totpSecret === message.secret && credentials.mfaConsent && current.mfaEnabled) {
+      return { ok: true, ...authSettings(current, await authSummary(current)) };
+    }
     const next = await saveCredentials({
-      ...credentials, totpSecret: message.secret, temporaryCancelCode: "", mfaConsent: true,
+      ...credentials, totpSecret: message.secret, mfaConsent: true,
+      temporaryCancelCode: credentials.totpSecret === message.secret ? credentials.temporaryCancelCode : "",
     }, { enabled: current.enabled, autoSubmit: true, mfaEnabled: true });
     return { ok: true, ...next };
   }
@@ -2868,6 +2911,8 @@ async function handleAuthResponse(message, sender) {
     await requestState.check("koan");
     await requestState.check("cle");
     if (!record?.enabled) return { ok: true };
+    // Leave a manual sign-in form alone while a previous submission is unresolved.
+    await checkAuthenticationOutcome(record);
     const credentials = await decryptCredentials(record);
     if (!credentials.id || !credentials.password) {
       throw new Error("保存済みのIDまたはパスワードが不完全です。");

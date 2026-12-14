@@ -23,6 +23,23 @@ function yearNumber(year: string) {
   return /^\d{4}(?:年(?:度)?)?$/.test(raw) ? Number.parseInt(raw, 10) : null;
 }
 
+export function latestSemester<T extends { year: string; term: string }>(courses: T[]) {
+  let latest = -Infinity;
+  const rows: T[] = [];
+  for (const course of courses) {
+    const year = yearNumber(course.year);
+    const position = termPosition(course.term);
+    if (year === null || !position) continue;
+    const semester = year * 2 + position.half;
+    if (semester > latest) {
+      rows.length = 0;
+      latest = semester;
+    }
+    if (semester === latest) rows.push(course);
+  }
+  return rows;
+}
+
 export function sortTermGpaRows(termGpas: TermGpa[]) {
   const order = (term: string) => {
     const position = termPosition(term);

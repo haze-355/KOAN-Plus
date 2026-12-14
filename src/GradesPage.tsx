@@ -8,14 +8,14 @@ import {
   useRef, useState
 } from "react";
 import { type GradeData } from "./koan";
-import { buildGpaTrendPoints, sortTermGpaRows, type GpaTrendPoint } from "./grades";
+import { latestSemester, buildGpaTrendPoints, sortTermGpaRows, type GpaTrendPoint } from "./grades";
 import { FetchAction, EmptyState, PaneTabs, NavigationContext } from "./PageControls";
 
 export const gradeTabs = [
   { id: "categories", label: "科目区分" }, { id: "gpa", label: "学期 GPA" }, { id: "history", label: "履修成績" },
 ] as const;
 
-const Grades = memo(function Grades({ data, loading, busy, error, onRetry }: { onRetry: () => void; data: GradeData | null; loading: boolean; busy: boolean; error: boolean }) {
+const Grades = memo(function Grades({ data, loading, busy, error, onRetry }: { onRetry?: () => void; data: GradeData | null; loading: boolean; busy: boolean; error: boolean }) {
   const { t, msg } = useLocale();
   const { state: { gradeTab: tab, selectedGroup }, navigate } = useContext(NavigationContext)!;
   const setTab = (gradeTab: NavigationState["gradeTab"]) => navigate({ gradeTab });
@@ -30,6 +30,7 @@ const Grades = memo(function Grades({ data, loading, busy, error, onRetry }: { o
       hasAmbiguousZero: rows.some(({ gpa }) => /^0+(?:\.0+)?$/.test(gpa.normalize("NFKC").trim())),
     };
   }, [termGpas]);
+  const latest = useMemo(() => latestSemester(data?.courses ?? []), [data]);
   if (!data) return (
     <EmptyState
       icon={loading ? "spinner" : error ? "info" : "graduation-cap"}
@@ -41,7 +42,9 @@ const Grades = memo(function Grades({ data, loading, busy, error, onRetry }: { o
     />
   );
 
-  const group = data.groups.find((item) => item.name === selectedGroup) || data.groups[0];
+  const latestKey = "@latest-semester";
+  const showingLatest = latest.length > 0 && selectedGroup === latestKey;
+  const group = showingLatest ? { name: t("最新学期"), courses: latest } : data.groups.find((item) => item.name === selectedGroup) || data.groups[0];
   return (
     <div className="desktop-grades">
       <section className="grade-metrics" aria-label={t("成績概要")}>
@@ -54,6 +57,14 @@ const Grades = memo(function Grades({ data, loading, busy, error, onRetry }: { o
       {tab === "categories" && <div role="tabpanel" id="grades-panel-categories" aria-labelledby="grades-tab-categories"
         tabIndex={0} className="grade-categories grade-panes">
         <section className="grade-group-list group-list" aria-label={t("科目小区分")}>
+          {latest.length > 0 && <button type="button" className="row-action latest-semester"
+            aria-pressed={showingLatest} aria-controls="grade-group-detail"
+            onClick={() => { navigate({ selectedGroup: latestKey }); if (detailPane.current) detailPane.current.scrollTop = 0; }}>
+            <span className="row-subject"><strong>{t("最新学期")}</strong>
+              <small>{latest[0].year} · {[...new Set(latest.map(item => msg.term(item.term)))].join(" / ")}</small>
+            </span>
+            <span>{msg.courses(latest.length)}</span><span aria-hidden="true">›</span>
+          </button>}
           {!data.groups.length && <EmptyState icon="graduation-cap" title={t("表示できる科目区分はありません")} variant="subtle" />}
           {data.groups.map((item) => (
             <button className="row-action grade-group-button" key={item.name}

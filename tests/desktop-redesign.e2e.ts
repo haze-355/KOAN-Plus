@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { demoNow, fixture as demo } from "../scripts/store-demo/fixture.mjs";
 import { BOARD_URL, noticeKey } from "../src/koan";
@@ -201,7 +202,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     await taskSearch.fill("データサイエンス 可視化");
     await page.getByRole("button", { name: /^期限切れ/ }).click();
     const unknown = page.getByRole("link", { name: /期限を過ぎた可視化レポート/ });
-    await expect(unknown).toContainText("期限超過");
+    await expect(unknown).not.toContainText("期限超過");
     await expect(unknown).toContainText("状態不明");
     await expect(page.getByRole("link", { name: /可視化の演習ノート/ })).toHaveCount(1);
     await shot("04-tasks-filtered");
@@ -209,7 +210,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     const titleRows = page.locator(".task-row .row-subject strong");
     await expect(titleRows.first()).toContainText("第2回レポート");
     await expect(page.locator('.task-row[data-group="overdue"] strong')).toHaveText([
-      "期限を過ぎた可視化レポート", "可視化の演習ノート",
+      "可視化の演習ノート",
     ]);
     await page.getByRole("button", { name: "検索語を消去" }).click();
     await expect(taskSearch).toBeFocused();
@@ -375,7 +376,7 @@ for (const scenario of ["same name", "different name", "previous year", "unavail
     await nav(page, "授業").click();
     await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
     const detail = page.locator(".desktop-course-detail");
-    const link = detail.getByRole("link", { name: /^CLE ↗/ });
+    const link = detail.getByRole("link", { name: /^CLE\s*（新しいタブで開きます）/ });
     const destination = "https://www.cle.osaka-u.ac.jp/ultra/courses/demo-cle-0/outline";
     await expect(link).toHaveAttribute("href", destination);
     const [tab] = await Promise.all([context.waitForEvent("page"), link.click()]);
@@ -576,7 +577,7 @@ test("grade tabs remain keyboard accessible during a reveal and respect reduced 
 
 test("header hover moves only icons and respects reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await seed(page);
+  await seed(page, fixture(), new Date(Date.parse(demoNow) + 120_000).toISOString());
   const theme = page.locator(".theme-toggle-btn");
   const stars = theme.locator(".moon-star");
   const star = stars.first();
@@ -1102,6 +1103,88 @@ test("grade tabs share the sidebar width and show half-year GPA and filterable h
   await expect(rows).toHaveCount(demo.grades.history.length);
 });
 
+test("course task failures survive reopening without an automatic retry", async ({ page }) => {
+  const value = fixture();
+  Object.assign(value.data.cle, { ownerHash: "owner-v1:" + "a".repeat(64) });
+  Object.assign(value.data.cle.courses[0], { displayId: "2026-01-123456-TEST", timetableCode: "123456" });
+  value.data.koan.courses[0].code = "123456";
+  await seed(page, value);
+  const attempts = () => page.evaluate(() => (window as any).fixtureMessages.filter((type: string) => type === "auth-ensure-cle").length);
+  const manualRuns = () => page.evaluate(() => JSON.parse(localStorage.getItem("koan-plus-sync-state-v1") || "{}").dashboard?.manualRuns?.length ?? 0);
+  await nav(page, "授業").click();
+  const open = page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ });
+  const retry = page.locator(".course-task-progress").getByRole("button", { name: "再試行" });
+  await open.click();
+  await expect(retry).toBeEnabled();
+  expect(await attempts()).toBe(1);
+  await page.getByRole("button", { name: "授業詳細を閉じる", exact: true }).click();
+  await open.click();
+  await expect(retry).toBeEnabled();
+  expect(await attempts()).toBe(1);
+  expect(await manualRuns()).toBe(0);
+  await retry.click();
+  await expect.poll(attempts).toBe(2);
+  expect(await manualRuns()).toBe(1);
+});
+
+test("course tasks load only the opened course and reuse verified statuses on reopen", async ({ page }) => {
+  const value = fixture();
+  const salt = "a".repeat(64);
+  const userId = "synthetic-student";
+  const ownerHash = "owner-v1:" + createHash("sha256").update([salt, "cle", userId].join("\0")).digest("hex");
+  Object.assign(value.caches, { "koan-plus-cache-owner-salt-v1": salt });
+  Object.assign(value.data.cle, { ownerHash });
+  Object.assign(value.data.cle.courses[0], { displayId: "2026-01-123456-TEST", timetableCode: "123456", userId });
+  value.data.koan.courses[0].code = "123456";
+  const old = value.data.cle.tasks.find((task: CleTask) => task.id === "late-unknown")!;
+  old.dueAt = "2026-08-01T12:00:00Z";
+  const history = Array.from({ length: 19 }, (_, index) => ({
+    ...old, id: `past-${index}`, title: `過去の合成課題 ${index}`, status: "状態不明" as const,
+  }));
+  value.data.cle.tasks.push(...history);
+  await seed(page, value);
+  await page.evaluate(({ userId, old, history }) => {
+    const runtime = (window as any).chrome.runtime;
+    const send = runtime.sendMessage;
+    (window as any).reads = [];
+    runtime.sendMessage = async (message: any) => {
+      if (message.type === "auth-ensure-cle") return { ok: true, tabId: 1 };
+      if (message.type !== "cle-fetch") return send(message);
+      const path = new URL(message.request.url).pathname;
+      (window as any).reads.push(path);
+      const results = path.endsWith("/users/me/courses") ? [{ userId }]
+        : path.endsWith("/attempts") ? [{ status: "NeedsGrading" }]
+        : [old, ...history].map(task => ({
+          userId, columnId: task.id, canStudentViewGradeResults: false,
+          submissionStatus: { status: task.id === old.id ? "SUBMITTED" : "NO_STATUS" },
+          column: { id: task.id, visible: true, columnName: task.title, contentId: "fixture",
+            groupContent: false, anonymousGrading: false, permanentAnonymous: false },
+        }));
+      return { ok: true, response: { ok: true, status: 200, text: JSON.stringify({ results, paging: { nextPage: null } }) } };
+    };
+  }, { userId, old, history });
+  await nav(page, "授業").click();
+  expect(await page.evaluate(() => (window as any).reads)).toEqual([]);
+  await page.getByRole("button", { name: /^データサイエンス入門、月曜2限/ }).click();
+  const detail = page.locator(".desktop-course-detail");
+  const row = detail.getByRole("link", { name: /期限を過ぎた可視化レポート/ });
+  const archive = detail.locator(".task-archive").filter({ hasText: "提出済み・採点済み" });
+  await expect(archive).not.toHaveAttribute("open");
+  await archive.locator("summary").click();
+  await expect(row).toContainText("提出済み");
+  await expect(detail.getByRole("link", { name: /過去の合成課題.*提出済み/ })).toHaveCount(19);
+  await detail.getByRole("tab", { name: /^連絡/ }).click();
+  await detail.getByRole("tab", { name: /^課題/ }).click();
+  await archive.locator("summary").click();
+  await expect(row).toContainText("提出済み");
+  const reads: string[] = await page.evaluate(() => (window as any).reads);
+  expect(reads.slice(0, 2)).toEqual([
+    "/learn/api/public/v1/users/me/courses", "/learn/api/v1/courses/demo-cle-0/gradebook/grades",
+  ]);
+  expect(reads.slice(2).sort()).toEqual(history.map(task =>
+    `/learn/api/public/v2/courses/demo-cle-0/gradebook/columns/${task.id}/attempts`).sort());
+});
+
 test("task panes combine course and status, follow search and open the matching course", async ({ page }, testInfo) => {
   await seed(page);
   await nav(page, "課題").click();
@@ -1112,9 +1195,9 @@ test("task panes combine course and status, follow search and open the matching 
   const headers = page.locator(".task-section h3");
   const list = page.locator(".task-list-scroll");
   const reset = page.locator(".task-detail .pane-heading").getByRole("button", { name: "条件をリセット" });
-  await expect(headers).toHaveText(["期限前 12", "期限切れ 2", "期限なし 2"]);
-  await expect(tabs.locator("button[aria-controls=task-detail] b")).toHaveText(["16", "12", "2", "2", "2"]);
-  await expect(list.locator(".row-subject small")).toHaveCount(16);
+  await expect(headers).toHaveText(["期限前 12", "期限切れ 1", "期限なし 2"]);
+  await expect(tabs.locator("button[aria-controls=task-detail] b")).toHaveText(["15", "12", "2", "2", "2"]);
+  await expect(list.locator(".row-subject small")).toHaveCount(15);
   await expect(reset).toHaveCount(0);
   await list.evaluate(el => el.scrollTop = 100);
   await expect(list).toHaveJSProperty("scrollTop", 100);
@@ -1122,11 +1205,11 @@ test("task panes combine course and status, follow search and open the matching 
   await expect(list).toHaveJSProperty("scrollTop", 0);
   await expect(reset).toHaveCount(0);
   await expect(course).toHaveAttribute("aria-pressed", "true");
-  await expect(all.locator("b")).toHaveText("16");
+  await expect(all.locator("b")).toHaveText("15");
   await expect(list.locator(".row-subject small")).toHaveCount(0);
-  await expect(headers).toHaveText(["期限前 5", "期限切れ 2"]);
-  await expect(tabs.locator("b")).toHaveText(["7", "5", "2", "0", "1"]);
-  await expect(page.locator(".task-detail .pane-heading")).toContainText("未提出 7件・提出済み 1件");
+  await expect(headers).toHaveText(["期限前 5", "期限切れ 1"]);
+  await expect(tabs.locator("b")).toHaveText(["6", "5", "2", "0", "1"]);
+  await expect(page.locator(".task-detail .pane-heading")).toContainText("未提出 6件・提出済み 1件");
   const done = tabs.getByRole("button", { name: /^提出済み/ });
   await done.click();
   await expect(headers).toHaveCount(0);
@@ -1161,6 +1244,12 @@ test("task panes combine course and status, follow search and open the matching 
   await page.getByRole("button", { name: /授業詳細を開く/ }).click();
   await expect(nav(page, "授業")).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: "データサイエンス入門" })).toBeVisible();
+  const past = page.locator(".past-tasks");
+  await expect(past.locator("summary")).toHaveText("過去の課題 · 1");
+  await expect(past.getByText("期限を過ぎた可視化レポート")).toBeHidden();
+  await past.locator("summary").click();
+  await expect(past.getByText("期限を過ぎた可視化レポート")).toBeVisible();
+  await expect(past.locator(".task-due-attention")).toHaveCount(0);
 });
 
 test("home opens new undated tasks and narrow panes retain their own scroll", async ({ page }, testInfo) => {
@@ -1460,7 +1549,7 @@ test("task search recovers matches, counts follow status and only the home short
   await page.getByRole("button", { name: /課題一覧/ }).click();
   await expect(search).toHaveValue("");
   await expect(all).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator(".task-row")).toHaveCount(16);
+  await expect(page.locator(".task-row")).toHaveCount(15);
   await page.goBack();
   await expect(nav(page, "ホーム")).toHaveAttribute("aria-current", "page");
   await page.goBack();
@@ -1707,7 +1796,7 @@ test("deadline boundary updates the open list at the exact second", async ({ pag
   const value = fixture();
   const now = Date.parse(demoNow);
   value.data.cle.tasks = [15, 60].map(seconds => ({
-    ...value.data.cle.tasks[0], id: String(seconds), title: `締切${seconds}秒`,
+    ...value.data.cle.tasks[0], id: String(seconds), status: "未着手", title: `締切${seconds}秒`,
     dueAt: new Date(now + seconds * 1000).toISOString(),
     release: { checkedAt: demoNow, end: now + seconds * 1000 },
   }));
@@ -1722,10 +1811,11 @@ test("deadline boundary updates the open list at the exact second", async ({ pag
     await page.clock.runFor((seconds === 15 ? 15000 : 45000) - 1);
     await expect(row).toHaveAttribute("data-group", "upcoming");
     await page.clock.runFor(1);
-    await expect(row).toHaveAttribute("data-group", "overdue");
-    await expect(row).toContainText("期限超過");
-    await expect(row).toContainText("受付終了");
+    await expect(row).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^公開前・制限中・終了/ }).first()).toContainText(seconds === 15 ? "1" : "2");
   }
+  await page.locator(".task-status-tabs").getByRole("button", { name: /^公開前・制限中・終了/ }).evaluate(button => button.click());
+  await expect(rows.filter({ hasText: "受付終了" })).toHaveCount(2);
 });
 
 test("home preview puts open tasks ahead of closed releases without losing them", async ({ page }) => {
@@ -1739,7 +1829,8 @@ test("home preview puts open tasks ahead of closed releases without losing them"
   await seed(page, value);
   await expect(page.locator(".next-actions .compact-task-row").first()).toContainText("今日の提出分");
   await nav(page, "課題").click();
-  await expect(page.locator(".task-row")).toHaveCount(7);
+  await expect(page.locator(".task-row")).toHaveCount(1);
+  await page.getByRole("button", { name: /^公開前・制限中・終了/ }).click();
   await expect(page.locator(".task-row").filter({ hasText: "受付終了" })).toHaveCount(6);
 });
 
@@ -1777,4 +1868,32 @@ test("weekly courses distinguish hover, press and selection without moving the c
   await course.hover();
   await expect(course).toHaveCSS("transition-duration", "0s");
   expect(await fill()).toBe(hovered);
+});
+
+test("course totals exclude completed work and a newly observed grade stays discoverable", async ({ page }) => {
+  const value = fixture();
+  Object.assign(value.caches, { [TASK_FIRST_SEEN_KEY]: { tasks: { "@grades": 1 } } });
+  await seed(page, value);
+  await page.locator(".daily-row").filter({ hasText: "データサイエンス入門" }).first().click();
+  const panel = page.locator("#course-panel-tasks");
+  await expect(page.locator("#course-tab-tasks")).toHaveAccessibleName("課題 6");
+  await expect(panel.getByRole("link").first()).toContainText("第2回レポート");
+  const completed = panel.locator(".task-archive summary").filter({ hasText: "新しい採点 1" });
+  await expect(completed).toBeVisible();
+  await expect(panel.getByText("第1回レポート", { exact: false })).toBeHidden();
+  await completed.click();
+  await expect(panel.getByRole("link", { name: /第1回レポート/ })).toContainText("新着");
+});
+
+test("weekly changes lead to the affected course and the latest semester spans categories", async ({ page }) => {
+  await seed(page);
+  await nav(page, "授業").click();
+  await expect(page.locator('.weekly-grid [aria-current="date"]')).toContainText("月");
+  await expect(page.locator(".weekly-course-button .slot-change")).toContainText("今日 教室変更");
+  await page.locator(".weekly-changes button").first().click();
+  await expect(page.locator("#selected-course-title")).toHaveText("線形代数学");
+  await nav(page, "成績").click();
+  await page.locator(".latest-semester").click();
+  await expect(page.locator("#grade-group-detail")).not.toContainText("2025");
+  await expect(page.locator("#grade-group-detail")).toContainText("2026");
 });

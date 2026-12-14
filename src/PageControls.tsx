@@ -16,12 +16,12 @@ import {
 import type { NavigationState } from "./App";
 
 export function FetchAction({ onClick, label, busy, disabled }: {
-  onClick: () => void; label?: string; busy?: boolean; disabled?: boolean;
+  onClick?: () => void; label?: string; busy?: boolean; disabled?: boolean;
 }) {
   const { t } = useLocale();
   const text = label ?? t("再試行");
   return <button className="desktop-outline-button" type="button" onClick={onClick}
-    disabled={disabled || busy} aria-busy={busy || undefined} aria-label={busy ? text : undefined}>
+    disabled={!onClick || disabled || busy} aria-busy={busy || undefined} aria-label={busy ? text : undefined}>
     {busy ? t("更新中…") : text}
   </button>;
 }
@@ -82,7 +82,7 @@ export function FilterGroup({ selected, label, className = "", children }: {
 export function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, label, className = "pane-tabs" }: {
   className?: string;
   prefix: string;
-  tabs: ReadonlyArray<{ id: Id; label: Message; count?: number | string; icon?: string; className?: string }>;
+  tabs: ReadonlyArray<{ id: Id; label: Message; count?: number | string; countLabel?: string; icon?: string; className?: string }>;
   selected: Id;
   onSelect: (id: Id) => void;
   label: string;
@@ -97,7 +97,8 @@ export function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, 
   return <div ref={tabList} className={className} role="tablist" aria-label={label}>
     {tabs.map((tab, index) => <button key={tab.id} id={`${prefix}-tab-${tab.id}`}
       role="tab" type="button" className={tab.className} aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1}
-      aria-label={tab.count === undefined ? undefined : `${t(tab.label)} ${tab.count === "—" ? t("件数未確認") : tab.count}`}
+      title={tab.countLabel}
+      aria-label={tab.count === undefined ? undefined : `${t(tab.label)} ${tab.countLabel ?? (tab.count === "—" ? t("件数未確認") : tab.count)}`}
       aria-controls={`${prefix}-panel-${tab.id}`} onClick={() => onSelect(tab.id)}
       onKeyDown={(event) => {
         let next = index;
@@ -110,7 +111,7 @@ export function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, 
         onSelect(tabs[next].id);
         document.getElementById(`${prefix}-tab-${tabs[next].id}`)?.focus();
       }}
-    >{tab.icon && <img src={tab.icon} alt="" />}{t(tab.label)}{tab.count !== undefined && <small>{tab.count}</small>}</button>)}
+    >{tab.icon && <img src={tab.icon} alt="" />}{t(tab.label)}{tab.count !== undefined && <small data-count={typeof tab.count === "number" || undefined} data-highlight={!!tab.countLabel || undefined}>{tab.count}</small>}</button>)}
   </div>;
 }
 
@@ -124,6 +125,14 @@ export function AuthenticatedLink(props: Omit<AnchorHTMLAttributes<HTMLAnchorEle
   if (!href) return <span className={props.className}>{props.children}<span className="inline-error" role="alert">{t("リンク先を確認できませんでした。")}</span></span>;
   const prepare = () => prepareAcademicConnection(href);
   return <ExternalLink onPointerEnter={prepare} onFocus={prepare} {...props} href={href} />;
+}
+
+export function ExternalLinkIcon() {
+  return <svg className="external-link-icon" aria-hidden="true" width="16" height="16" viewBox="0 0 20 20"
+    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M8 4H6a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3h7a3 3 0 0 0 3-3v-2" />
+    <path d="M11.5 3H17v5.5M17 3l-8 8" />
+  </svg>;
 }
 
 export function NewTabNotice() {

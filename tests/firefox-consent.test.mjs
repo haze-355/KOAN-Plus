@@ -54,6 +54,11 @@ describe("Firefox authentication consent", () => {
     expect(executeScript).not.toHaveBeenCalled();
     expect(context.fixtureRecord).toBe(saved);
     getAll.mockResolvedValue({ data_collection: ["authenticationInfo"] });
+    // Permission alone cannot authorize a duplicate submission while the OTP is unconfirmed.
+    await expect(context.authResponse({ type: "auth-credentials" }, idpSender)).rejects.toMatchObject({ kind: "submission" });
+    const state = vm.runInContext("requestState", context);
+    const pending = await state.pending();
+    await state.confirm(pending.generation, pending.tabId, pending.token);
     expect((await context.authResponse({ type: "auth-credentials" }, idpSender)).credentials.id).toBe("synthetic-student");
   });
 

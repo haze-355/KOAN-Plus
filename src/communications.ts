@@ -58,6 +58,10 @@ function unreadMessageItems(messages: CleData["messages"]) {
     : []);
 }
 
+function isClassChange(item: CommunicationItem) {
+  return item.kind === "notice" && item.notice.unread && /休講|補講|教室変更|時間変更/.test(item.notice.title);
+}
+
 /** Source labels never determine priority. Message timestamps are unavailable. */
 export function communicationItems(
   notices: Notice[], announcements: CleAnnouncement[], messages: CleData["messages"],
@@ -67,7 +71,7 @@ export function communicationItems(
     ...announcements.map(announcementItem),
     ...unreadMessageItems(messages),
   ];
-  return items.sort((a, b) => Number(b.unreadCount > 0) - Number(a.unreadCount > 0) || b.timestamp - a.timestamp);
+  return items.sort((a, b) => Number(b.unreadCount > 0) - Number(a.unreadCount > 0) || Number(isClassChange(b)) - Number(isClassChange(a)) || b.timestamp - a.timestamp);
 }
 
 export function homeCommunicationFeed(
@@ -85,15 +89,16 @@ export function homeCommunicationFeed(
     .sort((left, right) => right.timestamp - left.timestamp || right.unreadCount - left.unreadCount);
   const unread = unreadMessageItems(messages);
   const personal = chronological.find(item => item.unreadCount && isPersonalContact(item));
+  const change = chronological.find(isClassChange);
   const important = chronological.find((item) => item.kind === "notice" && isUniversityImportant(item.notice));
   // Reserve a place for each available kind before adding the remaining unread messages.
   const leading = unread.length ? [
     unread[0],
-    personal ?? important ?? chronological.find((item) => item.kind === "notice"),
+    personal ?? important ?? change ?? chronological.find((item) => item.kind === "notice"),
     chronological.find((item) => item.kind === "announcement"),
-  ] : [personal, important];
+  ] : [personal, change, important];
   const byKey = new Map<string, CommunicationItem>();
-  for (const item of [...leading, ...unread, ...chronological]) {
+  for (const item of [...leading, change, ...unread, ...chronological]) {
     if (item && !byKey.has(item.key)) byKey.set(item.key, item);
   }
   const items = [...byKey.values()];

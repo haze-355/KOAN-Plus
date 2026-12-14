@@ -1,7 +1,8 @@
+import { lacksSubmissionEvidence, TASK_STATUS_LOOKBACK_MS } from "./cle-status";
 import { taskRelease, type TaskRelease } from "./task-release";
 import { withoutInlineHandlers } from "./parser-html";
 import { restoreCleAnnouncements, sortedAnnouncements } from "./cle-cache";
-import { MANUAL_REFRESH_TTL_MS } from "./sync";
+import { RETRY_BASE_MS, startSyncAttempt, SYNC_STATE_KEY, withStorageLock } from "./sync";
 import { applyCacheOwnership, hashCacheOwner, ownerView, resourceOwner, type CacheOwnership } from "./cache-owner";
 import { CHECKPOINT_INTERVAL_MS, crawlCleList, fingerprint, type CleListCrawl } from "./cle-crawl";
 import { httpFailure, isAuthenticationError, pageFailure, requestFailure, responseFailure, type FailureKind, type FailureResponse } from "./request-error";
@@ -26,19 +27,13 @@ const REQUEST_RETRY_LIMIT = 2;
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 10 * 1000;
 const MAX_RESPONSE_TEXT_LENGTH = 10 * 1024 * 1024;
-const MAX_MESSAGE_PAGES = 8;
 const MESSAGE_PAGE_SIZE = 100;
 const MESSAGE_SUMMARY_PATH = "/learn/api/v1/messages/summary";
 const MESSAGE_SUMMARY_FIELDS = "courseId,courseName,numUnreadMessages";
 const TASK_STATUS_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
-const TASK_STATUS_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
-const NORMAL_STATUS_TASK_LIMIT = 6;
-const MAX_STATUS_TASK_LIMIT = 12;
-const MAX_STATUS_COURSES_PER_REFRESH = 12;
 const GRADED_STATUS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const RELEASE_TTL_MS = 2 * HOUR_MS;
-const MAX_ANNOUNCEMENT_COURSES_PER_REFRESH = 12;
 // Material lists are intentionally kept usable for longer than the dashboard
 // summary. Opening a course should be cache-first; an explicit "再取得" is
 // available when the user needs to verify the latest list immediately.
@@ -54,7 +49,6 @@ const MAX_API_PAGES = 100;
 const MATERIAL_FETCH_CONCURRENCY = 8;
 const SYNC_CONCURRENCY = 8;
 const CLE_LEASE_KEY = "koan-plus-cle-refresh-lease-v1";
-const CLE_ATTEMPT_KEY = "koan-plus-cle-refresh-attempt-v1";
 const CLE_FAILURE_KEY = "koan-plus-cle-refresh-failure-v1";
 const CLE_COURSES_FAILURE_KEY = "koan-plus-cle-courses-failure-v1";
 const CLE_TASKS_FAILURE_KEY = "koan-plus-cle-tasks-failure-v1";
@@ -144,6 +138,7 @@ export type CleMaterial = {
   sourceModified?: string;
   attachmentCheckedAt?: string;
   isNew?: boolean;
+  isUpdated?: boolean;
 };
 
 export type CleMaterialList = CacheOwnership & {
@@ -194,6 +189,7 @@ export type CleData = CacheOwnership & {
   announcementCourses?: Record<string, CleAnnouncementCourseCache>;
   announcementsPendingCount?: number;
   taskStatusPendingCount?: number;
+  taskStatusActiveCourseIds?: string[];
   warnings?: string[];
   listCrawls?: Record<string, CleListCrawl>;
   listCrawlHistory?: Record<string, CleListCrawl[]>;
@@ -201,7 +197,7 @@ export type CleData = CacheOwnership & {
 
 export const CLE_OWNER_RESOURCES = {
   courses: ["courses", "coursesUpdatedAt"],
-  tasks: ["tasks", "tasksUpdatedAt", "taskStatusesUpdatedAt", "taskStatusCursor", "taskStatusPendingCount"],
+  tasks: ["tasks", "tasksUpdatedAt", "taskStatusesUpdatedAt", "taskStatusCursor", "taskStatusPendingCount", "taskStatusActiveCourseIds"],
   messages: ["messages", "unreadMessages", "messagesUpdatedAt", "messagesNextPage", "messagesComplete", "messagesPendingCount", "messagesPaginationVersion"],
   announcements: ["announcements", "announcementsUpdatedAt", "announcementCourses", "announcementsPendingCount"],
 } as const;
@@ -285,6 +281,8 @@ const materialRequests = new Map<string, Promise<CleMaterialList>>();
 const downloadRequests = new Map<string, Promise<number>>();
 
 type CleRefreshContext = {
+  signal?: AbortSignal;
+  serverStop?: CleRequestError;
   deadlineAt: number;
   prioritize?: (path: string) => boolean;
   ownerHash?: string | null;
@@ -378,8 +376,11 @@ class CleRequestSemaphore {
       return result;
     } catch (error) {
       this.successes = 0;
-      if (error instanceof CleRequestError && (error.status === 429 || error.status === 503)) {
-        this.backoff();
+      if (error instanceof CleRequestError && error !== context?.serverStop) {
+        const overloaded = error.status === 429 || error.status === 503;
+        if (overloaded) this.backoff();
+        // Queued requests recheck the context after acquiring a slot.
+        if (context && (overloaded || error.retryAfterMs > 0)) context.serverStop ??= error;
       }
       throw error;
     } finally {
@@ -461,7 +462,8 @@ function refreshRemaining(context?: CleRefreshContext) {
 }
 
 function ensureRefreshTime(context?: CleRefreshContext) {
-  if (context && refreshRemaining(context) <= 0) throw new CleDeadlineError();
+  if (context?.serverStop) throw context.serverStop;
+  if (context?.signal?.aborted || (context && refreshRemaining(context) <= 0)) throw new CleDeadlineError();
 }
 
 function retryDelay(error: CleRequestError, attempt: number) {
@@ -569,21 +571,24 @@ export function isCleCacheFresh(data: CleData, refreshRecent = false) {
     Object.keys(data.announcementCourses || {}).length > 0,
   );
   const pendingStatuses = data.taskStatusPendingCount || 0;
-  const statusSelection = pendingStatuses ? selectTaskStatusTargets(data.tasks, { force: false }) : null;
+  const statusSelection = pendingStatuses ? selectTaskStatusTargets(data.tasks, {
+    force: false, activeCourseIds: Array.isArray(data.taskStatusActiveCourseIds) ? new Set(data.taskStatusActiveCourseIds) : undefined,
+  }) : null;
+  const pendingAnnouncements = data.announcementsPendingCount || 0;
+  const now = Date.now();
+  const announcementsFresh = pendingAnnouncements > 0
+    ? Object.values(data.announcementCourses || {}).filter(entry => (entry?.nextRetryAt || 0) > now).length === pendingAnnouncements
+    : !hasAnnouncementScope || isFresh(clePartUpdatedAt(data, "announcementsUpdatedAt"), CLE_ANNOUNCEMENTS_TTL_MS);
   return (
     isFresh(clePartUpdatedAt(data, "coursesUpdatedAt"), CLE_COURSES_TTL_MS) &&
-    isFresh(clePartUpdatedAt(data, "tasksUpdatedAt"), refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASKS_TTL_MS) &&
-    isFresh(clePartUpdatedAt(data, "messagesUpdatedAt"), refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_MESSAGES_TTL_MS) &&
+    isFresh(clePartUpdatedAt(data, "tasksUpdatedAt"), refreshRecent ? 0 : CLE_TASKS_TTL_MS) &&
+    isFresh(clePartUpdatedAt(data, "messagesUpdatedAt"), refreshRecent ? 0 : CLE_MESSAGES_TTL_MS) &&
     data.messagesComplete !== false &&
     (data.messagesPendingCount || 0) === 0 &&
     (statusSelection
       ? statusSelection.candidateCount > 0 && statusSelection.targets.length === 0
-      : isFresh(clePartUpdatedAt(data, "taskStatusesUpdatedAt"), refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASK_STATUSES_TTL_MS)) &&
-    (data.announcementsPendingCount || 0) === 0 &&
-    (!hasAnnouncementScope || isFresh(
-      clePartUpdatedAt(data, "announcementsUpdatedAt"),
-      CLE_ANNOUNCEMENTS_TTL_MS,
-    ))
+      : isFresh(clePartUpdatedAt(data, "taskStatusesUpdatedAt"), refreshRecent ? 0 : CLE_TASK_STATUSES_TTL_MS)) &&
+    announcementsFresh
   );
 }
 
@@ -658,10 +663,6 @@ function acquireLease() {
     globalThis.window?.addEventListener?.("pagehide", release);
   }
   return release;
-}
-
-function requireCooldown(key: string, milliseconds: number, message: string) {
-  if (Date.now() - readTimestamp(key) < milliseconds) throw new Error(message);
 }
 
 function requireCleApiUrl(url: string) {
@@ -834,11 +835,22 @@ export function registeredCleIds(courses: CleCourse[], registrations: CleActiveC
   return ids;
 }
 
+// Name-only parent matches retain the ordinary date window.
+function confirmedCourseIds(courses: CleCourse[], registrations: CleActiveCourse[]) {
+  const registered = new Set(registrations.filter(item => item.year && item.code && !item.title.includes("取消"))
+    .map(item => item.year + ":" + item.code));
+  return new Set(courses.filter(course => [course, ...(course.mergedCourses ?? [])].some(identity =>
+    registered.has(courseYearFromDisplayId(identity.displayId) + ":" +
+      (identity.timetableCode || courseCodeFromDisplayId(identity.displayId)))
+  )).map(course => course.courseId));
+}
+
 export function resolveActiveCleCourses(courses: CleCourse[], activeCourses: CleActiveCourse[]) {
   if (!activeCourses.length) return [];
   const resolve = createCleCourseResolver(courses);
   const resolved = new Map<string, CleCourse>();
   for (const active of activeCourses) {
+    if (active.title.includes("取消")) continue;
     const match = resolve(active);
     if (match) resolved.set(match.courseId, match);
   }
@@ -981,7 +993,7 @@ async function fetchJson(url: string, tabId?: number, context?: CleRefreshContex
         return await cleRequests.run((holdUntil) => fetchJsonOnce(requestUrl, requestTabId, context, holdUntil),
           context, 1, () => material ? 2 : context?.prioritize?.(path) ? 1 : 0);
       } catch (error) {
-        if (error instanceof CleDeadlineError) throw error;
+        if (context?.serverStop || error instanceof CleDeadlineError) throw error;
         const requestError = error instanceof CleRequestError
           ? error
           : new CleRequestError(
@@ -1576,15 +1588,24 @@ function materialIdentity(material: CleMaterial) {
 function createMaterialComparison(cached: CleMaterialList | null) {
   const key = (item: CleMaterial) => fingerprint(materialIdentity(item));
   const previous = cached?.complete === false ? cached.previousMaterialKeys : cached?.materials.map(key);
+  const prior = new Map(cached?.materials.map(item => [key(item), item]));
   const priorNew = new Set(cached?.materials.filter(item => item.isNew).map(key));
   return (items: CleMaterial[], complete: boolean) => {
     const known = complete && previous ? new Set(previous) : undefined;
     const materials = items.map(item => {
       const isNew = complete ? !!known && !known.has(key(item)) : priorNew.has(key(item));
-      if (!!item.isNew === isNew) return item;
+      const old = prior.get(key(item));
+      const isUpdated = !isNew && !!old && (
+        (!!old.sourceModified && !!item.sourceModified && Date.parse(item.sourceModified) > Date.parse(old.sourceModified)) ||
+        (old.size != null && item.size != null && old.size !== item.size) ||
+        ((!complete || cached?.complete === false) && !!old.isUpdated)
+      );
+      if (!!item.isNew === isNew && !!item.isUpdated === isUpdated) return item;
       const copy = { ...item };
       if (isNew) copy.isNew = true;
       else delete copy.isNew;
+      if (isUpdated) copy.isUpdated = true;
+      else delete copy.isUpdated;
       return copy;
     });
     return { materials, ...(!complete && previous ? { previousMaterialKeys: previous } : {}) };
@@ -2612,13 +2633,13 @@ export async function fetchCourseMaterials(
       }
       state.materials = unique(await resolveMaterialNames(courseId, state.materials, context, tabId, new Map(state.documents), previousNames));
       const complete = state.stable && !warnings.length;
-      if (!complete) state.retryAt = Date.now() + MANUAL_REFRESH_TTL_MS;
+      if (!complete) state.retryAt = Date.now() + RETRY_BASE_MS;
       if (!publish(complete, true)) throw new Error("資料一覧の保存に失敗しました。");
       return withMaterialCacheWarnings(ownerView(result, { courseId, materials: [], updatedAt: "" }, MATERIAL_OWNER_RESOURCES, owner || undefined), warnings);
     } catch (error) {
       if (isCleAuthenticationError(error)) { publish(false, true); throw error; }
       warnings.push(error instanceof Error ? error.message : "資料一覧を取得できませんでした。");
-      state.retryAt = Date.now() + MANUAL_REFRESH_TTL_MS;
+      state.retryAt = Date.now() + RETRY_BASE_MS;
       if (!stopped) publish(false, true);
       const fallback = getCachedCourseMaterials(courseId) || { courseId, materials: [], updatedAt: "", complete: false };
       return withMaterialCacheWarnings({ ...(stopped || (owner && loadCleOwnerHash() !== owner)
@@ -3144,6 +3165,7 @@ async function fetchGradebookTasks(
   const failedCourseNames: string[] = [];
   let retryAfterMs = 0;
   await mapWithConcurrency(candidates, SYNC_CONCURRENCY, async (course) => {
+    if (context?.serverStop) return;
     try {
       ensureRefreshTime(context);
       const evidence = await fetchStudentGradeEvidence(course, tabId, context);
@@ -3291,7 +3313,8 @@ function mergeCachedTaskStatuses(tasks: CleTask[], previousTasks: CleTask[]) {
     return previous
       ? {
         ...task,
-        ...(previous.status !== "状態不明" ? {
+        ...(previous.status !== "状態不明" || previous.statusUpdatedAt ? {
+          statusSource: previous.statusSource,
           status: previous.status,
           score: previous.score,
           possibleScore: task.possibleScore ?? previous.possibleScore,
@@ -3306,12 +3329,22 @@ function mergeCachedTaskStatuses(tasks: CleTask[], previousTasks: CleTask[]) {
   });
 }
 
-async function refreshTaskReleases(tasks: CleTask[], force: boolean, tabId: number | undefined, context: CleRefreshContext) {
+function inTaskWindow(task: CleTask, now: number, activeCourseIds?: ReadonlySet<string>) {
+  if (activeCourseIds?.has(task.courseId) || !task.dueAt || task.status === "提出済み") return true;
+  const due = Date.parse(task.dueAt);
+  return !Number.isFinite(due) || inStatusDateRange(due, now);
+}
+
+function inStatusDateRange(due: number, now: number) {
+  return due >= now - TASK_STATUS_LOOKBACK_MS && due <= now + TASK_STATUS_WINDOW_MS;
+}
+
+async function refreshTaskReleases(tasks: CleTask[], activeCourseIds: ReadonlySet<string>, force: boolean, tabId: number | undefined, context: CleRefreshContext) {
   const now = Date.now();
   const groups = new Map<string, CleTask[]>();
   for (const task of tasks) {
     if (!task.contentId || ["提出済み", "採点済み", "一時保存"].includes(task.status)) continue;
-    if (task.dueAt && Date.parse(task.dueAt) < now - TASK_STATUS_LOOKBACK_MS) continue;
+    if (!inTaskWindow(task, now, activeCourseIds)) continue;
     const group = groups.get(task.courseId) ?? [];
     group.push(task);
     groups.set(task.courseId, group);
@@ -3329,8 +3362,8 @@ async function refreshTaskReleases(tasks: CleTask[], force: boolean, tabId: numb
     limit: String(MATERIALS_PAGE_SIZE),
   });
   let stopped = false;
-  await mapWithConcurrency(pending.slice(0, MAX_STATUS_COURSES_PER_REFRESH), SYNC_CONCURRENCY, async ([courseId, group]) => {
-    if (stopped || context.ownerConflict || refreshRemaining(context) < 1000) return;
+  await mapWithConcurrency(pending, SYNC_CONCURRENCY, async ([courseId, group]) => {
+    if (stopped || context.serverStop || context.ownerConflict || refreshRemaining(context) < 1000) return;
     try {
       const url = `${API_ORIGIN}/v1${materialContentsPath(courseId)}/ROOT/children?${params}`;
       // Keep the outline transient. Only matched release bounds enter the task cache.
@@ -3367,6 +3400,8 @@ function taskStatusPriority(task: CleTask, now: number) {
 }
 
 type TaskStatusOptions = {
+  manual?: boolean;
+  activeCourseIds?: ReadonlySet<string>;
   force: boolean;
   cursor?: number;
   priorityCourseId?: string;
@@ -3376,24 +3411,12 @@ type TaskStatusOptions = {
 function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
   const now = options.now ?? Date.now();
   const candidates = tasks
-    .filter((task) => {
-      if (!task.dueAt) return true;
-      const dueAt = new Date(task.dueAt).getTime();
-      if (!Number.isFinite(dueAt)) return true;
-      if (task.status === "提出済み") return true;
-      if (
-        options.force &&
-        options.priorityCourseId &&
-        task.courseId === options.priorityCourseId
-      ) {
-        return true;
-      }
-      return dueAt >= now - TASK_STATUS_LOOKBACK_MS &&
-        dueAt <= now + TASK_STATUS_WINDOW_MS;
-    })
-    .filter((task) =>
-      options.force || !isFreshAt(task.statusUpdatedAt, taskStatusTtl(task), now),
-    )
+    .filter(task => inTaskWindow(task, now, options.activeCourseIds))
+    .filter(task => options.force || !isFreshAt(task.statusUpdatedAt, taskStatusTtl(task), now) ||
+      (options.manual && (options.activeCourseIds?.has(task.courseId) ||
+        (task.dueAt && inStatusDateRange(Date.parse(task.dueAt), now))) &&
+        (task.statusFailureCount || task.statusNextRetryAt || task.statusReadIssue ||
+        (task.status !== "採点済み" && task.status !== "期限切れ"))))
     .sort((left, right) => {
       const leftFocused = left.courseId === options.priorityCourseId ? 0 : 1;
       const rightFocused = right.courseId === options.priorityCourseId ? 0 : 1;
@@ -3401,7 +3424,7 @@ function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
         taskStatusPriority(left, now) - taskStatusPriority(right, now) ||
         cachedTaskKey(left).localeCompare(cachedTaskKey(right));
     });
-  const ready = options.force ? candidates : candidates.filter((task) => {
+  const ready = options.force || options.manual ? candidates : candidates.filter((task) => {
     const start = task.release?.start;
     if (task.status === "状態不明" && start != null && start > now &&
         isFreshAt(task.release?.checkedAt, RELEASE_TTL_MS, now)) return false;
@@ -3410,42 +3433,30 @@ function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
   return { candidates, ready };
 }
 
-function selectReadyTaskStatusTargets(ready: CleTask[], { force, cursor = 0 }: TaskStatusOptions) {
-  const limit = force ? MAX_STATUS_TASK_LIMIT : NORMAL_STATUS_TASK_LIMIT;
-  if (!force || ready.length <= limit) {
-    return {
-      targets: ready.slice(0, limit),
-      nextCursor: force ? 0 : Math.max(0, cursor || 0),
-    };
-  }
-  const start = Math.max(0, cursor || 0) % ready.length;
-  const rotated = [...ready.slice(start), ...ready.slice(0, start)];
-  const targets = rotated.slice(0, limit);
-  return {
-    targets,
-    nextCursor: (start + targets.length) % ready.length,
-  };
-}
-
 export function selectTaskStatusTargets(tasks: CleTask[], options: TaskStatusOptions) {
   const { candidates, ready } = taskStatusCandidates(tasks, options);
-  return { ...selectReadyTaskStatusTargets(ready, options), candidateCount: candidates.length };
+  return { targets: ready, nextCursor: 0, candidateCount: candidates.length };
 }
 
 async function refreshTaskStatuses(
   tasks: CleTask[],
   courses: CleCourse[],
   discoveredGrades: Map<string, CourseGradeEvidence>,
-  tabId?: number,
-  force = false,
-  cursor = 0,
-  priorityCourseId = "",
-  context?: CleRefreshContext,
-  firstLoad = false,
+  tabId: number | undefined,
+  context: CleRefreshContext,
+  scope: { kind: "course"; priorityCourseId: string } | {
+    kind: "dashboard"; force: boolean; manual: boolean; priorityCourseId?: string;
+    activeCourseIds: ReadonlySet<string>;
+  },
 ) {
+  const { priorityCourseId } = scope;
+  const force = scope.kind === "course" || scope.force;
   const now = Date.now();
   const released = tasks.filter(task => (task.release?.start ?? 0) <= now);
-  const { candidates, ready } = taskStatusCandidates(released, { force, priorityCourseId, now });
+  const activeCourseIds = scope.kind === "course" ? new Set([scope.priorityCourseId]) : scope.activeCourseIds;
+  const { candidates, ready } = taskStatusCandidates(released, {
+    force, priorityCourseId, now, activeCourseIds, manual: scope.kind === "dashboard" && scope.manual,
+  });
   const statuses = new Map<string, CleTask>();
   const byId = new Map(courses.map((course) => [course.courseId, course]));
   const byCourse = new Map<string, CleTask[]>();
@@ -3454,9 +3465,10 @@ async function refreshTaskStatuses(
     if (group) group.push(task);
     else byCourse.set(task.courseId, [task]);
   }
-  // Limit additional course reads, but use rows already verified during task discovery for every course.
+  // Reuse rows already verified during task discovery.
   const courseGrades = new Map(discoveredGrades);
-  await mapWithConcurrency([...byCourse].slice(0, MAX_STATUS_COURSES_PER_REFRESH), SYNC_CONCURRENCY, async ([courseId, group]) => {
+  await mapWithConcurrency([...byCourse], SYNC_CONCURRENCY, async ([courseId, group]) => {
+    if (context.serverStop || context.ownerConflict || !refreshRemaining(context)) return;
     const evidence = await fetchCourseGradeEvidence(courseId, group, byId.get(courseId), discoveredGrades.get(courseId), tabId, context);
     courseGrades.set(courseId, evidence);
   });
@@ -3468,42 +3480,40 @@ async function refreshTaskStatuses(
     if (status) statuses.set(cachedTaskKey(task), applyTaskStatus(task, studentEvidence(status, grade)));
   }
 
-  let verifiedCount = statuses.size;
-  let failedCount = 0;
   const unresolved = ready.filter((task) => !statuses.has(cachedTaskKey(task)));
-  const selection = selectReadyTaskStatusTargets(unresolved, { force, cursor });
-  const checkBatch = (targets: CleTask[]) => mapWithConcurrency(
-    targets,
-    SYNC_CONCURRENCY,
-    async (task): Promise<TaskStatusFetchResult> => {
-      if (task.statusReadIssue) task = { ...task, statusReadIssue: undefined };
-      try {
-        ensureRefreshTime(context);
-        if (context?.taskOwnerHash && context.ownerHash && context.taskOwnerHash !== context.ownerHash) return { task, verified: false };
-        const grades = courseGrades.get(task.courseId) ?? {};
-        const error = grades.error;
-        if (error) return { task, verified: false, error };
-        const result = await fetchTaskStatus(task, grades, tabId, context);
-        // Only a task-specific read can establish an access issue for this row.
-        const kind = result.error instanceof CleRequestError ? result.error.kind : undefined;
-        if (!result.verified && (kind === "permission" || kind === "unavailable")) {
-          return { ...result, task: { ...task, statusReadIssue: kind } };
-        }
-        return result;
-      } catch (error) {
-        if (isCleAuthenticationError(error)) throw error;
-        return { task, verified: false, error };
+  let verifiedCount = ready.length - unresolved.length;
+  let failedCount = 0;
+  const checkOne = async (task: CleTask): Promise<TaskStatusFetchResult> => {
+    if (task.statusReadIssue) task = { ...task, statusReadIssue: undefined };
+    try {
+      ensureRefreshTime(context);
+      if (context?.taskOwnerHash && context.ownerHash && context.taskOwnerHash !== context.ownerHash) return { task, verified: false };
+      const grades = courseGrades.get(task.courseId) ?? {};
+      const error = grades.error;
+      if (error) return { task, verified: false, error };
+      const result = await fetchTaskStatus(task, grades, tabId, context);
+      // Only a task-specific read can establish an access issue for this row.
+      const kind = result.error instanceof CleRequestError ? result.error.kind : undefined;
+      if (!result.verified && (kind === "permission" || kind === "unavailable")) {
+        return { ...result, task: { ...task, statusReadIssue: kind } };
       }
-    },
-  );
-  const results = await checkBatch(selection.targets);
-  // Reuse the course evidence and deadline. Never rotate, repeat a failed read
-  // or bypass the normal retry window to complete an initial batch.
-  if (firstLoad && !force && unresolved.length > results.length &&
-      results.every(entry => entry.verified) && !context?.ownerConflict &&
-      refreshRemaining(context) > 0) {
-    results.push(...await checkBatch(unresolved.slice(results.length, MAX_STATUS_TASK_LIMIT)));
-  }
+      return result;
+    } catch (error) {
+      if (isCleAuthenticationError(error)) throw error;
+      return { task, verified: false, error };
+    }
+  };
+  let stopped = false;
+  const checkBatch = async (targets: CleTask[]) => {
+    const checked = await mapWithConcurrency(targets, SYNC_CONCURRENCY, async task => {
+      if (stopped || context.serverStop || context.ownerConflict || context.signal?.aborted || !refreshRemaining(context)) return;
+      const entry = await checkOne(task);
+      if (shouldStopOptionalReads(entry.error)) stopped = true;
+      return entry;
+    });
+    return checked.filter(entry => entry !== undefined);
+  };
+  const results = await checkBatch(unresolved);
   for (const entry of results) {
     const { task, verified, error } = entry;
     if (verified) {
@@ -3522,12 +3532,69 @@ async function refreshTaskStatuses(
   }
   return {
     tasks: tasks.map((task) => statuses.get(cachedTaskKey(task)) || task),
-    nextCursor: selection.nextCursor,
+    nextCursor: 0,
     targetCount: ready.length,
     verifiedCount,
     failedCount,
     pendingCount: Math.max(0, candidates.length - verifiedCount),
   };
+}
+
+const courseTaskFailureKeys = [CLE_FAILURE_KEY, CLE_COURSES_FAILURE_KEY, CLE_TASKS_FAILURE_KEY];
+
+export function getCourseTaskRetryAt(manual = false) {
+  if (manual) return getCleRetryAt(true);
+  return Math.max(getCleRetryAt(), ...courseTaskFailureKeys.map(key => readFailureState(key).nextRetryAt));
+}
+
+// Keep dashboard timestamps and pending counts tied to the dashboard's own scope.
+export async function refreshCourseTaskStatuses(
+  data: CleData, registration: CleActiveCourse, getTab: () => Promise<number | undefined>, signal: AbortSignal, manual = false,
+) {
+  const owner = data.ownerHash;
+  if (!owner || resourceOwner(data, "courses") !== owner || resourceOwner(data, "tasks") !== owner) return;
+  const [course] = resolveActiveCleCourses(data.courses, [registration]);
+  if (!course || signal.aborted || !confirmedCourseIds([course], [registration]).has(course.courseId)) return;
+  const now = Date.now();
+  const targets = data.tasks.filter(task => {
+    if (task.courseId !== course.courseId || !lacksSubmissionEvidence(task) ||
+        (task.release?.start ?? 0) > now || (!manual && (task.statusNextRetryAt || 0) > now)) return false;
+    const old = task.dueAt && Date.parse(task.dueAt) < now - TASK_STATUS_LOOKBACK_MS;
+    return manual || !isFreshAt(task.statusUpdatedAt, old ? GRADED_STATUS_TTL_MS : CLE_TASK_STATUSES_TTL_MS, now);
+  });
+  if (!targets.length) return;
+  if (!manual) for (const key of courseTaskFailureKeys) {
+    requireRetryAvailable(key, "CLE更新");
+  }
+  const release = acquireLease();
+  try {
+    if (manual) {
+      const started = await withStorageLock(SYNC_STATE_KEY, () => !signal.aborted && startSyncAttempt("dashboard", true));
+      if (!started) return;
+    }
+    if (signal.aborted) return;
+    const context: CleRefreshContext = { signal, deadlineAt: now + CLE_REFRESH_DEADLINE_MS, taskOwnerHash: owner };
+    const tabId = await getTab();
+    ensureRefreshTime(context);
+    const membership = await fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
+    const userId = asString(results(membership)[0]?.userId);
+    if (!userId || (course.userId && course.userId !== userId) || await hashCacheOwner("cle", userId) !== owner) {
+      throw new Error("CLEの利用者を確認できませんでした。");
+    }
+    context.ownerHash = owner;
+    ensureRefreshTime(context);
+    const result = await refreshTaskStatuses(targets, [{ ...course, userId }], new Map(), tabId, context,
+      { kind: "course", priorityCourseId: course.courseId });
+    if (signal.aborted) return;
+    if (context.ownerConflict) throw new Error("CLEの利用者を確認できませんでした。");
+    const updates = new Map(result.tasks.map(task => [cachedTaskKey(task), task]));
+    return {
+      data: { ...data, tasks: data.tasks.map(task => updates.get(cachedTaskKey(task)) ?? task) },
+      failed: result.pendingCount > 0,
+    };
+  } finally {
+    release();
+  }
 }
 
 export type MessagePartialReason = "budget" | "rate-limit" | "error" | "pagination";
@@ -3706,7 +3773,7 @@ export async function fetchMessages(
     warning: cursorWarning || undefined,
   });
 
-  for (let page = 0; page < MAX_MESSAGE_PAGES && nextUrl; page += 1) {
+  for (let page = 0; page < MAX_API_PAGES && nextUrl; page += 1) {
     try {
       ensureRefreshTime(context);
     } catch (error) {
@@ -3942,7 +4009,7 @@ export async function fetchMessages(
   return partial(
     terminalProbeSource || (awaitingRecovery ? recoverySourceUrl : nextUrl),
     "budget",
-    `CLEメッセージの取得上限（${MAX_MESSAGE_PAGES}ページ）に達したため、次回は続きから再開します。`,
+    `CLEメッセージの取得上限（${MAX_API_PAGES}ページ）に達したため、次回は続きから再開します。`,
   );
 }
 
@@ -4041,7 +4108,7 @@ async function refreshAnnouncements(
     .filter((course) => {
       const entry = cache[course.courseId];
       if (!bypassBackoff && entry?.nextRetryAt && entry.nextRetryAt > now) return false;
-      return !isFresh(entry?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS);
+      return Boolean(entry?.failureCount) || !isFresh(entry?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS);
     })
     .sort((left, right) => {
       const leftPriority = courseMatchesCode(left, priorityCourseCode)
@@ -4051,9 +4118,9 @@ async function refreshAnnouncements(
         ? 0
         : recentCourseIds.has(right.courseId) ? 1 : 2;
       return leftPriority - rightPriority || left.displayId.localeCompare(right.displayId);
-    })
-    .slice(0, MAX_ANNOUNCEMENT_COURSES_PER_REFRESH);
+    });
   await mapWithConcurrency(candidates, SYNC_CONCURRENCY, async (course) => {
+    if (context?.serverStop) return;
     try {
       ensureRefreshTime(context);
       const announcements = await fetchAnnouncements(course, tabId, context);
@@ -4099,7 +4166,7 @@ async function refreshAnnouncements(
     courses.map((course) => cache[course.courseId]?.updatedAt),
   );
   const pendingCount = courses.filter((course) =>
-    !isFresh(cache[course.courseId]?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS)
+    cache[course.courseId]?.failureCount || !isFresh(cache[course.courseId]?.updatedAt, CLE_ANNOUNCEMENTS_TTL_MS)
   ).length;
   return { announcements, cache, updatedAt, pendingCount, updatedCount };
 }
@@ -4112,10 +4179,9 @@ export function needsMessageRecoveryUpgrade(data: CleData | null | undefined) {
     data.warnings?.some(warning => /メッセージ.*(?:次ページカーソルが前進しなかった|再試行待機中)/.test(warning)));
 }
 
-export function getCleRetryAt() {
+export function getCleRetryAt(manual = false) {
   return Math.max(
-    readTimestamp(CLE_ATTEMPT_KEY) + MANUAL_REFRESH_TTL_MS,
-    readFailureState(CLE_FAILURE_KEY).nextRetryAt,
+    manual ? 0 : readFailureState(CLE_FAILURE_KEY).nextRetryAt,
     readTimestamp(CLE_LEASE_KEY),
   );
 }
@@ -4127,14 +4193,9 @@ export async function refreshCle(
   force = false,
   options: CleRefreshOptions = {},
 ): Promise<CleData> {
-  if (!options.bypassBackoff && !force) requireRetryAvailable(CLE_FAILURE_KEY, "CLE更新");
-  // A single retry after successful reauthentication must not be rejected by
-  // the timestamp written by the unauthorized request itself.
-  if (!force && !options.bypassBackoff) {
-    requireCooldown(CLE_ATTEMPT_KEY, 60 * 1000, "CLE更新の再試行は1分後にできます。");
-  }
+  const bypassBackoff = force || Boolean(options.bypassBackoff || options.refreshRecent);
+  if (!bypassBackoff) requireRetryAvailable(CLE_FAILURE_KEY, "CLE更新");
   const release = acquireLease();
-  writeCoordinationValue(CLE_ATTEMPT_KEY, String(Date.now()));
   const storedPrevious = previous || EMPTY_CLE_DATA;
   previous = visibleCleData(storedPrevious);
   const completedResources = new Set<string>();
@@ -4164,14 +4225,14 @@ export async function refreshCle(
       onProgress?.(`${[...completed].join(" / ")} 取得済み`);
     };
     const now = new Date().toISOString();
-    const bypassBackoff = force || Boolean(options.bypassBackoff);
-    const coursesFresh = !force &&
+    const courseFailure = readFailureState(CLE_COURSES_FAILURE_KEY);
+    const coursesFresh = !force && !courseFailure.count &&
       isFresh(clePartUpdatedAt(previous, "coursesUpdatedAt"), CLE_COURSES_TTL_MS);
     let tasksFresh = !force &&
       previous?.taskScopeVersion === CLE_TASK_SCOPE_VERSION &&
-      isFresh(clePartUpdatedAt(previous, "tasksUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASKS_TTL_MS);
+      isFresh(clePartUpdatedAt(previous, "tasksUpdatedAt"), options.refreshRecent ? 0 : CLE_TASKS_TTL_MS);
     const messagesTtl = options.refreshRecent
-      ? MANUAL_REFRESH_TTL_MS
+      ? 0
       : options.messagesFocused
       ? CLE_MESSAGES_FOCUSED_TTL_MS
       : CLE_MESSAGES_TTL_MS;
@@ -4179,17 +4240,15 @@ export async function refreshCle(
       previous?.messagesComplete !== false &&
       (previous?.messagesPendingCount || 0) === 0;
     // One bounded upgrade recovery for legacy pagination failures. Older
-    // versions replaced the cause with a generic waiting message. The global
-    // cooldown/lease still applies; a subsequent failure uses normal backoff.
+    // versions replaced the cause with a generic waiting message.
     const recoverLegacyBoundary = needsMessageRecoveryUpgrade(previous);
     let messagesFresh = !force &&
       previousMessagesComplete &&
       isFresh(clePartUpdatedAt(previous, "messagesUpdatedAt"), messagesTtl);
     let willFetchMessages = !messagesFresh && (bypassBackoff || recoverLegacyBoundary || retryAvailable(CLE_MESSAGES_FAILURE_KEY));
     let taskStatusesFresh = !force &&
-      isFresh(clePartUpdatedAt(previous, "taskStatusesUpdatedAt"), options.refreshRecent ? MANUAL_REFRESH_TTL_MS : CLE_TASK_STATUSES_TTL_MS);
+      isFresh(clePartUpdatedAt(previous, "taskStatusesUpdatedAt"), options.refreshRecent ? 0 : CLE_TASK_STATUSES_TTL_MS);
     const activeCourses = options.activeCourses || [];
-    const courseFailure = readFailureState(CLE_COURSES_FAILURE_KEY);
     const verifySession = () => fetchJson(`${API_ORIGIN}/public/v1/users/me/courses?limit=1&fields=userId`, tabId, context);
     // A cached membership and a gradebook queried by userId do not establish
     // who is signed in. Verify before using an account-specific continuation.
@@ -4197,7 +4256,10 @@ export async function refreshCle(
       ? validateMessageCursor(previous.messagesNextPage) : null;
     const courseRetryAllowed = bypassBackoff || courseFailure.nextRetryAt <= Date.now();
     if (coursesFresh && previous.ownerHash && courseRetryAllowed &&
-        (resumeMessages || (previous.taskStatusPendingCount && selectTaskStatusTargets(previous.tasks, { force: false }).targets.length))) {
+        (resumeMessages || (previous.taskStatusPendingCount && selectTaskStatusTargets(previous.tasks, {
+          force, manual: bypassBackoff,
+          activeCourseIds: confirmedCourseIds(resolveActiveCleCourses(previous.courses, activeCourses), activeCourses),
+        }).targets.length))) {
       await verifySession();
       if (!context.ownerHash || context.ownerHash !== previous.ownerHash) {
         return { ...storedPrevious, warnings: ["利用者を確認できないため、以前のデータを保持しました。"] };
@@ -4277,7 +4339,7 @@ export async function refreshCle(
           return Boolean(course && focus.courseCode && courseMatchesCode(course, focus.courseCode));
         };
       }
-      return { ...result, resolvedCourses };
+      return { ...result, resolvedCourses, activeCourseIds: confirmedCourseIds(resolvedCourses, activeCourses) };
     });
     const discoveredGrades = new Map<string, CourseGradeEvidence>();
     const tasksPromise =
@@ -4429,17 +4491,17 @@ export async function refreshCle(
       if (completedResources.has("tasks") || partialResources.has("tasks")) preview({ tasks });
       return { ...scope, taskResult: result, tasks };
     });
-    const statusPromise = scopeAndTasks.then(({ courses, resolvedCourses, tasks }) =>
+    const statusPromise = scopeAndTasks.then(({ courses, resolvedCourses, activeCourseIds, tasks }) =>
       refreshTaskStatuses(
         tasks,
         courses,
         discoveredGrades,
         tabId,
-        force,
-        previous?.taskStatusCursor || 0,
-        resolvedCourses.find((course) => courseMatchesCode(course, options.focus?.().courseCode ?? options.priorityCourseCode))?.courseId,
         context,
-        !clePartUpdatedAt(previous, "tasksUpdatedAt"),
+        {
+          kind: "dashboard", force, manual: bypassBackoff, activeCourseIds,
+          priorityCourseId: resolvedCourses.find(course => courseMatchesCode(course, options.focus?.().courseCode ?? options.priorityCourseCode))?.courseId,
+        },
       ),
     ).then(result => {
       if (result.verifiedCount) preview({ tasks: result.tasks });
@@ -4467,22 +4529,23 @@ export async function refreshCle(
       const candidates = activeCourses.length ? resolvedCourses : courses.filter((course) => course.available !== false && recentCourseIds.has(course.courseId));
       onProgress?.("連絡事項を取得中");
       const result = await refreshAnnouncements(candidates, previousCache, recentCourseIds,
-        options.focus?.().courseCode ?? options.priorityCourseCode ?? "", bypassBackoff || Boolean(options.refreshRecent), tabId, context);
+        options.focus?.().courseCode ?? options.priorityCourseCode ?? "", bypassBackoff, tabId, context);
       preview({ announcements: result.announcements });
       return result;
     });
-    const releasesPromise = statusPromise.then(async statusResult => {
+    const releasesPromise = Promise.all([statusPromise, scopePromise]).then(async ([statusResult, { activeCourseIds }]) => {
       // Cached courses and message-only responses can leave the session unidentified.
       // Reuse grade evidence when available, and respect the membership retry window.
+      if (context.serverStop) return statusResult.tasks;
       if (coursesFresh && storedPrevious.ownerHash && !context.ownerHash && !context.ownerConflict &&
           courseRetryAllowed) {
         await verifySession();
       }
-      return discoveredGrades.size && !context.ownerConflict
-        ? await refreshTaskReleases(statusResult.tasks, force, tabId, context)
+      return (discoveredGrades.size || activeCourseIds.size) && !context.ownerConflict
+        ? await refreshTaskReleases(statusResult.tasks, activeCourseIds, force, tabId, context)
         : statusResult.tasks;
     });
-    const [{ courses, updatedAt: coursesUpdatedAt, taskResult }, messagesResult, statusResult, announcementResult, tasks] =
+    const [{ courses, updatedAt: coursesUpdatedAt, taskResult, activeCourseIds }, messagesResult, statusResult, announcementResult, tasks] =
       await allOrDrain([scopeAndTasks, messagesPromise, statusPromise, announcementPromise, releasesPromise]);
     const { messages } = messagesResult;
     let taskStatusesUpdatedAt = clePartUpdatedAt(previous, "taskStatusesUpdatedAt");
@@ -4542,6 +4605,7 @@ export async function refreshCle(
       announcementCourses: announcementResult.cache,
       announcementsPendingCount: announcementResult.pendingCount,
       taskStatusPendingCount: statusResult.pendingCount,
+      taskStatusActiveCourseIds: [...activeCourseIds],
       warnings,
       listCrawls: checkpoints?.listCrawls || {},
       listCrawlHistory: checkpoints?.listCrawlHistory || {},
