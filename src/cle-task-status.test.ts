@@ -73,10 +73,19 @@ describe("published grade and submission evidence", () => {
 
   it.each([
     ["InProgress", "一時保存"],
-    ["NeedsGrading", "提出済み"],
+    ["NeedsGrading", "状態不明"],
     ["NotAttempted", "未着手"],
   ])("prefers current grade status over a previous score: %s", (status, expected) => {
     expect(evidence({ status, score: 20 })).toMatchObject({ status: expected, score: null });
+  });
+
+  it("requires an actual submission and recognizes a resumed draft by last modification", () => {
+    expect(evidence({ status: "NeedsGrading" }, { results: [] }).status).toBe("状態不明");
+    expect(evidence({ status: "Submitted" }, { results: [
+      { status: "IN_PROGRESS_AGAIN", created: "2026-11-01", modified: "2026-11-12" },
+      { status: "Completed", created: "2026-11-07" },
+    ] })).toMatchObject({ status: "一時保存", score: null });
+    expect(evidence({}, { results: [{ status: "NeedsGradingAgain" }] }).status).toBe("提出済み");
   });
 
   it("uses the newest attempt rather than an older graded submission during resubmission", () => {
@@ -178,6 +187,14 @@ describe("task status cache rechecks", () => {
     expect(sendMessage.mock.calls[0][0].request.url).toContain("/users/me");
   });
 
+  it.each(["Submitted", "NeedsGrading"])("checks for a newer draft before trusting %s", async status => {
+    const { previous } = stubStatusRefresh(task({ status: "提出済み" }), { status }, {
+      results: [{ status: "IN_PROGRESS" }],
+    });
+    const result = await refreshCle(previous, undefined, undefined, false, { bypassBackoff: true });
+    expect(result.tasks[0]).toMatchObject({ status: "一時保存", statusSource: "attempt" });
+  });
+
   it("trusts a fully paged attempt history longer than the legacy ten-row limit", async () => {
     const { previous, sendMessage } = stubStatusRefresh(task(), {}, {
       results: Array.from({ length: 12 }, (_, i) => ({ id: String(i), status: "Completed" })),
@@ -208,6 +225,16 @@ describe("task status cache rechecks", () => {
     expect(result.tasks[0].status).toBe(status);
     expect(result.tasks[0].score).toBe(score);
     expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks cached summary-only submissions without invalidating verified attempts", () => {
+    const stale = task({ status: "提出済み", statusSource: "grade-status", statusUpdatedAt: NOW });
+    const verified = task({ id: "verified", status: "提出済み", statusSource: "attempt", statusUpdatedAt: NOW });
+    const loaded = loadCleCache(JSON.stringify({ ...EMPTY_CLE_DATA, tasks: [stale, verified], taskStatusesUpdatedAt: NOW }))!;
+    expect(loaded.tasks[0].status).toBe("状態不明");
+    expect(loaded.tasks[1]).toEqual(verified);
+    expect(selectTaskStatusTargets(loaded.tasks, { force: false }).targets).toEqual([loaded.tasks[0]]);
+    expect(loadCleCache(JSON.stringify(loaded))?.taskStatusPendingCount).toBe(1);
   });
 
   it.each(["採点済み", "提出済み", "未着手", "一時保存", "期限切れ", "状態不明"] as const)("keeps old cache state readable without promoting its evidence: %s", async (status) => {

@@ -16,7 +16,12 @@ export function useSelectionIndicator<T extends HTMLElement>(selection: string |
       return;
     }
     const measure = (animate: boolean) => {
-      const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = button;
+      // Keep fractional grid edges until paint, including in scrollable tab strips.
+      const bounds = group.getBoundingClientRect();
+      const item = button.getBoundingClientRect();
+      const offsetLeft = item.left - bounds.left - group.clientLeft + group.scrollLeft;
+      const offsetTop = item.top - bounds.top - group.clientTop + group.scrollTop;
+      const { width: offsetWidth, height: offsetHeight } = item;
       const style = group.style;
       if (group.dataset.indicator && style.getPropertyValue("--indicator-x") === offsetLeft + "px" &&
           style.getPropertyValue("--indicator-y") === offsetTop + "px" &&

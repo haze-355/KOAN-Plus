@@ -22,12 +22,17 @@ for (const mode of ["welcome", "setup", "edit"]) {
       } } });
     }, { mode, termsVersion: TERMS_VERSION, privacyVersion: PRIVACY_VERSION });
     const button = (name: string) => page.getByRole("button", { name, exact: true });
+    if (mode === "setup") await page.setViewportSize({ width: 1280, height: 960 });
     await page.goto("/");
     if (mode === "welcome") {
       await page.locator(".onboarding-consent input").check();
     } else {
       await button("設定").click();
-      await button(mode === "setup" ? "設定する" : "ログイン情報を変更").click();
+      if (mode === "setup") {
+        await expect(page.locator(".setup-intro li")).toHaveText(["ログイン情報", "二段階認証（任意）", "確認"]);
+        await page.locator(".settings-container").screenshot({ animations: "disabled", path: info.outputPath("setup.png") });
+      }
+      await button(mode === "setup" ? "ログイン情報から設定する" : "ログイン情報を変更").click();
     }
     const input = page.locator('[autocomplete=username]');
     await input.fill("synthetic");
@@ -41,6 +46,13 @@ for (const mode of ["welcome", "setup", "edit"]) {
     const unverified = mode === "welcome" ? "このまま保存して開始" : `このまま${next}`;
     const primary = page.locator(".credential-submit");
     await page.mouse.move(0, 0);
+    await page.evaluate(() => document.fonts.ready);
+    const positions = () => page.locator("[autocomplete=username], [autocomplete=current-password], .onboarding-consent, .credential-submit, .credential-submit + button, .auth-editor .danger-text-action").evaluateAll(
+      elements => elements.map(el => {
+        const rect = el.getBoundingClientRect();
+        return [rect.x, rect.y, rect.width, rect.height];
+      }));
+    const initialPositions = await positions();
     const enabledColor = await primary.evaluate(el => getComputedStyle(el).backgroundColor);
     const assertState = async (phase: keyof typeof checkMessages) => {
       await page.mouse.move(0, 0);
@@ -63,6 +75,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
         expect(style).toMatchObject({ opacity: "1", duration: "0s" });
         expect(style.background).toBe(enabledColor);
       }
+      await expect.poll(positions).toEqual(initialPositions);
       if (process.env.CHECK_SCREENS && info.project.name === "chromium") {
         await page.screenshot({ path: process.env.CHECK_SCREENS + "/" + mode + "-" + phase + ".png" });
       }
@@ -106,6 +119,7 @@ for (const mode of ["welcome", "setup", "edit"]) {
     await page.evaluate(() => (window as any).checkFixture.reply({ phase: "manual", code: "CC-04-D6" }));
     await expect(diagnostic).toHaveText("CC-04-D6");
     await expect(page.locator(".credential-check")).toContainText(mode === "welcome" ? "大学には送信していません" : checkMessages.manual);
+    await expect.poll(positions).toEqual(initialPositions);
     if (mode === "welcome") await expect(button("未確認のまま保存して自動ログイン")).toBeEnabled();
     else await expect(button("大学でのログイン待ち…")).toBeDisabled();
     await expect(input).toBeDisabled();

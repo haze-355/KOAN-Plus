@@ -866,6 +866,28 @@ test("shows CLE messages while a calendar read is pending and commits only after
   await expect.poll(committedCount).toBe(1);
 });
 
+test("cache dialog keeps actions stationary when sync finishes", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await setup(page, { coldDashboard: true, mfaEnabled: false, holdCalendar: true });
+  await page.goto("/");
+  await expect.poll(() => page.evaluate(() => typeof (window as any).releaseCalendar)).toBe("function");
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  await page.getByRole("tab", { name: "データ管理" }).click();
+  await page.getByRole("button", { name: "キャッシュを削除", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const wait = dialog.getByText("更新が終わるまでお待ちください。");
+  const confirm = dialog.getByRole("button", { name: "選択したデータを削除" });
+  await expect(wait).toBeVisible();
+  await expect(confirm).toBeDisabled();
+  const positions = () => dialog.locator("button, input").evaluateAll(nodes =>
+    nodes.map(node => node.getBoundingClientRect().top));
+  const duringSync = await positions();
+  await page.evaluate(() => (window as any).releaseCalendar());
+  await expect(wait).toBeHidden();
+  await expect(confirm).toBeEnabled();
+  expect(await positions()).toEqual(duringSync);
+});
+
 test("opening materials during a live CLE refresh uses its verified tab", async ({ page }) => {
   await setup(page, { materialDuringSync: true, holdCalendar: true, mfaEnabled: false });
   await page.goto("/");

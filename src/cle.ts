@@ -2740,13 +2740,26 @@ function unsubmittedTaskStatus(dueAt: string | null): CleTaskStatus {
   return dueAt && new Date(dueAt).getTime() < Date.now() ? "期限切れ" : "未着手";
 }
 
+// CLE uses both InProgress and IN_PROGRESS across grade and attempt endpoints.
+function submissionCode(value: unknown) {
+  return asString(value).trim().toLowerCase().replace(/[\s_-]/g, "");
+}
+
+function isStudentDraft(code: string) {
+  return ["inprogress", "inprogressagain", "draftsavedstudent", "draft"].includes(code);
+}
+
+function isPendingGrade(code: string) {
+  return ["needsgrading", "needsgradingagain", "submitted"].includes(code);
+}
+
 function taskStatusEvidence(
   attemptsResponse: unknown,
   gradeResponse: unknown,
   dueAt: string | null,
 ): TaskStatusEvidence {
   const grade = asRecord(gradeResponse);
-  const gradeStatus = asString(grade.status).trim().toLowerCase();
+  const gradeStatus = submissionCode(grade.status);
   const score = finiteNumber(grade.score);
   const unknown: TaskStatusEvidence = { status: "状態不明", score: null, source: "unknown" };
   const state = (status: CleTaskStatus, source: TaskStatusEvidence["source"]): TaskStatusEvidence =>
@@ -2754,8 +2767,8 @@ function taskStatusEvidence(
   const published = score !== null &&
     (grade.status === undefined || grade.status === null || typeof grade.status === "string") &&
     ["", "graded", "completed", "posted"].includes(gradeStatus);
-  const draftGrade = gradeStatus === "inprogress";
-  const pendingGrade = ["needsgrading", "submitted"].includes(gradeStatus);
+  const draftGrade = isStudentDraft(gradeStatus);
+  const pendingGrade = isPendingGrade(gradeStatus);
   const unsubmittedGrade = gradeStatus === "notattempted";
   const rawAttempts = asRecord(attemptsResponse).results;
 
@@ -2771,27 +2784,30 @@ function taskStatusEvidence(
       (rawAttempts.length >= 10 && nextPage === undefined)
     ) return unknown;
     let attempts = rawAttempts.map(asRecord);
-    const created = attempts.map((attempt) => Date.parse(asString(attempt.created)));
-    if (attempts.length > 1 && created.every(Number.isFinite)) {
-      const latest = created.reduce((value, timestamp) => Math.max(value, timestamp), -Infinity);
-      attempts = attempts.filter((_, index) => created[index] === latest);
+    const timestamps = attempts.map(attempt => Date.parse(
+      asString(attempt.modified) || asString(attempt.attemptDate) || asString(attempt.created),
+    ));
+    if (attempts.length > 1 && timestamps.every(Number.isFinite)) {
+      const latest = timestamps.reduce((value, timestamp) => Math.max(value, timestamp), -Infinity);
+      attempts = attempts.filter((_, index) => timestamps[index] === latest);
     }
-    const statuses = attempts.map((attempt) => asString(attempt.status).trim().toLowerCase());
-    if (statuses.some((status) => !["inprogress", "notattempted", "needsgrading", "submitted", "completed"].includes(status))) {
+    const statuses = attempts.map((attempt) => submissionCode(attempt.status));
+    if (statuses.some((status) => !isStudentDraft(status) && !isPendingGrade(status) && !["notattempted", "completed"].includes(status))) {
       return unknown;
     }
     // With no reliable ordering, unfinished evidence wins over an older
     // completed attempt. Attempt scores never establish a published grade.
-    if (draftGrade || statuses.includes("inprogress")) {
+    if (draftGrade || statuses.some(isStudentDraft)) {
       return state("一時保存", draftGrade ? "grade-status" : "attempt");
     }
     if (statuses.includes("notattempted") && (pendingGrade || published || statuses.some((status) => status !== "notattempted"))) {
       return unknown;
     }
     if (unsubmittedGrade && statuses.some((status) => status !== "notattempted")) return unknown;
-    if (pendingGrade || statuses.some((status) => ["needsgrading", "submitted"].includes(status))) {
-      return state("提出済み", pendingGrade ? "grade-status" : "attempt");
+    if (statuses.some(isPendingGrade)) {
+      return state("提出済み", "attempt");
     }
+    if (pendingGrade && !statuses.length) return unknown;
     if (published) return { status: "採点済み", score, source: "published-grade" };
     if (statuses.length && statuses.every((status) => status === "completed")) {
       return state("提出済み", "attempt");
@@ -2800,7 +2816,7 @@ function taskStatusEvidence(
   }
   if (attemptsResponse !== null && attemptsResponse !== undefined) return unknown;
   if (draftGrade) return state("一時保存", "grade-status");
-  if (pendingGrade) return state("提出済み", "grade-status");
+  if (pendingGrade) return unknown;
   if (unsubmittedGrade) return state(unsubmittedTaskStatus(dueAt), "grade-status");
   return published ? { status: "採点済み", score, source: "published-grade" } : unknown;
 }
@@ -2872,7 +2888,8 @@ type TaskStatusFetchResult = {
 type StudentGrade = {
   task?: CleTask;
   grade?: JsonRecord;
-  shortcut?: "graded" | "unopened" | "submitted" | "draft";
+  shortcut?: "graded" | "unopened" | "draft";
+  pendingGrade?: boolean;
 };
 
 type CourseGradeEvidence = {
@@ -2922,20 +2939,26 @@ function parseStudentGrade(row: JsonRecord, course: CleCourse, userId: string): 
     return result;
   }
   if (last.userId !== undefined && last.userId !== userId) return result;
+  const attemptStatus = submissionCode(last.status);
+  const rowStatus = submissionCode(row.status);
+  // An earlier submission can still be awaiting grading during a new draft.
+  if ([submissionCode(state), attemptStatus, rowStatus].some(isStudentDraft)) {
+    result.shortcut = "draft";
+    return result;
+  }
+  // Gradebook summaries can describe a previous submission. Only the
+  // current attempt history may establish an ungraded submission.
+  if ([submissionCode(state), attemptStatus, rowStatus].some(isPendingGrade)) {
+    result.pendingGrade = true;
+    return result;
+  }
   if (unopened && (score === null || row.canStudentViewGradeResults === false)) {
     result.shortcut = "unopened";
     if (row.userId === undefined && row.displayGrade === undefined) result.grade ??= {};
   }
-  if (state !== "GRADED") {
-    if (state === "SUBMITTED" || last.status === "NEEDS_GRADING" || row.status === "NEEDS_GRADING") {
-      result.shortcut = "submitted";
-    } else if (state === "DRAFT_SAVED_STUDENT" || last.status === "IN_PROGRESS") {
-      result.shortcut = "draft";
-    }
-  }
   const attemptTime = asString(last.modifiedDate) || asString(last.attemptDate) || asString(last.creationDate);
   if (state === "GRADED" && visible && asString(last.id) && last.userId === userId &&
-    asString(last.status).toLowerCase() === "completed" && Number.isFinite(Date.parse(attemptTime))) {
+    attemptStatus === "completed" && Number.isFinite(Date.parse(attemptTime))) {
     result.shortcut = "graded";
   }
   return result;
@@ -3045,7 +3068,6 @@ function taskGradeFromCourse(task: CleTask, course: CourseGradeEvidence) {
 
 function studentTaskStatus(task: CleTask, student: StudentGrade | undefined, grade: JsonRecord | undefined) {
   if (isYes(grade?.exempt) || isYes(grade?.isExempt)) return null;
-  if (student?.shortcut === "submitted") return "提出済み";
   if (student?.shortcut === "draft") return "一時保存";
   if (!grade) return null;
   if (student?.shortcut === "graded") return "採点済み";
@@ -3097,7 +3119,7 @@ async function fetchTaskStatus(
     gradeResponse: grade,
     gradeSucceeded: Boolean(grade),
   });
-  if (!requiresAttempts && gradeEvidence.status) {
+  if (!requiresAttempts && gradeEvidence.status && !isPendingGrade(submissionCode(grade.status))) {
     return finish(gradeEvidence);
   }
 
@@ -3109,6 +3131,9 @@ async function fetchTaskStatus(
   } catch (error) {
     if (isCleAuthenticationError(error) || error instanceof CleDeadlineError) throw error;
     return { task, verified: false, error };
+  }
+  if (student?.pendingGrade && !attempts.length) {
+    return finish({ status: "状態不明", score: null, source: "unknown" });
   }
   const evidence = resolveTaskStatusEvidence({
     attemptsResponse: { results: attempts, paging: { nextPage: null } },
@@ -3408,11 +3433,20 @@ type TaskStatusOptions = {
   now?: number;
 };
 
-function taskStatusCandidates(tasks: CleTask[], options: TaskStatusOptions) {
+function taskStatusCandidates(
+  tasks: CleTask[], options: TaskStatusOptions, discoveredGrades?: ReadonlyMap<string, CourseGradeEvidence>,
+) {
   const now = options.now ?? Date.now();
+  // Reuse newly published grades without forcing individual reads for incomplete rows.
+  const hasPublishedGrade = (task: CleTask) => {
+    if (task.status !== "提出済み") return false;
+    const student = discoveredGrades?.get(task.courseId)?.student?.get(task.id);
+    return studentTaskStatus(task, student, student?.grade) === "採点済み";
+  };
   const candidates = tasks
     .filter(task => inTaskWindow(task, now, options.activeCourseIds))
     .filter(task => options.force || !isFreshAt(task.statusUpdatedAt, taskStatusTtl(task), now) ||
+      hasPublishedGrade(task) ||
       (options.manual && (options.activeCourseIds?.has(task.courseId) ||
         (task.dueAt && inStatusDateRange(Date.parse(task.dueAt), now))) &&
         (task.statusFailureCount || task.statusNextRetryAt || task.statusReadIssue ||
@@ -3456,7 +3490,7 @@ async function refreshTaskStatuses(
   const activeCourseIds = scope.kind === "course" ? new Set([scope.priorityCourseId]) : scope.activeCourseIds;
   const { candidates, ready } = taskStatusCandidates(released, {
     force, priorityCourseId, now, activeCourseIds, manual: scope.kind === "dashboard" && scope.manual,
-  });
+  }, discoveredGrades);
   const statuses = new Map<string, CleTask>();
   const byId = new Map(courses.map((course) => [course.courseId, course]));
   const byCourse = new Map<string, CleTask[]>();
@@ -3557,9 +3591,10 @@ export async function refreshCourseTaskStatuses(
   if (!course || signal.aborted || !confirmedCourseIds([course], [registration]).has(course.courseId)) return;
   const now = Date.now();
   const targets = data.tasks.filter(task => {
-    if (task.courseId !== course.courseId || !lacksSubmissionEvidence(task) ||
+    const submitted = task.status === "提出済み";
+    if (task.courseId !== course.courseId || (!submitted && !lacksSubmissionEvidence(task)) ||
         (task.release?.start ?? 0) > now || (!manual && (task.statusNextRetryAt || 0) > now)) return false;
-    const old = task.dueAt && Date.parse(task.dueAt) < now - TASK_STATUS_LOOKBACK_MS;
+    const old = !submitted && task.dueAt && Date.parse(task.dueAt) < now - TASK_STATUS_LOOKBACK_MS;
     return manual || !isFreshAt(task.statusUpdatedAt, old ? GRADED_STATUS_TTL_MS : CLE_TASK_STATUSES_TTL_MS, now);
   });
   if (!targets.length) return;

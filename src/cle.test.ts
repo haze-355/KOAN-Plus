@@ -2108,7 +2108,7 @@ describe("CLE status lookup", () => {
 
   function individualRows(count: number) {
     return Array.from({ length: count }, (_, index) =>
-      studentRow(`individual-${index}`, { displayGrade: null, submissionStatus: { status: "DRAFT" } }));
+      studentRow(`individual-${index}`, { displayGrade: null, submissionStatus: { status: "NO_STATUS" } }));
   }
 
   it("checks all historical assignments for enrolled courses and reuses them on open", async () => {
@@ -2170,6 +2170,35 @@ describe("CLE status lookup", () => {
     expect(await open(getTab, true)).toBeUndefined();
     expect(getTab).toHaveBeenCalledOnce();
     expect(storage.has("koan-plus-cle-refresh-lease-v1")).toBe(false);
+  });
+
+  it.each(["course", "manual", "dashboard", "incomplete"])("rechecks a past submission with %s grade data", async mode => {
+    stubLocalStorage();
+    const row = studentRow("past");
+    const dueDate = new Date(Date.now() - 60 * 86400000).toISOString();
+    let published = false;
+    const { run, paths } = stubGradebookCourses(1, () => [{
+      ...row, column: { ...row.column, dueDate },
+      canStudentViewGradeResults: published,
+      displayGrade: mode === "incomplete" ? undefined : row.displayGrade,
+    }], () => cleList([{ status: "Completed" }]));
+    const data = await run();
+    expect(data.tasks[0]).toMatchObject({ status: "提出済み", statusSource: "attempt" });
+    published = true;
+    const open = (manual = false) => refreshCourseTaskStatuses(data,
+      { code: "640000", title: "架空科目 0", year: "2026" }, async () => 1, new AbortController().signal, manual);
+    const before = paths().length;
+    expect(await open()).toBeUndefined();
+    expect(paths()).toHaveLength(before);
+    if (mode === "course") data.tasks[0].statusUpdatedAt = new Date(Date.now() - 31 * 60000).toISOString();
+    const updated = mode === "dashboard" || mode === "incomplete"
+      ? await run({ ...data, tasksUpdatedAt: new Date(0).toISOString() })
+      : (await open(mode === "manual"))?.data;
+    if (mode === "incomplete") expect(updated?.tasks[0]).toEqual(data.tasks[0]);
+    else expect(updated?.tasks[0]).toMatchObject({ status: "採点済み", score: 0, statusSource: "published-grade" });
+    expect(paths().slice(before).filter(path => path.includes("/gradebook/"))).toEqual([
+      "/learn/api/v1/courses/gradebook-course-00/gradebook/grades",
+    ]);
   });
 
   it("respects the retry window for inaccessible history", async () => {
@@ -2300,7 +2329,7 @@ describe("CLE status lookup", () => {
         return {
           ...row,
           displayGrade: null,
-          submissionStatus: { status: index % 2 ? "DRAFT" : "NEEDS_GRADING" },
+          submissionStatus: { status: index % 2 ? "NO_STATUS" : "NEEDS_GRADING" },
           column: { ...row.column, groupContent: index === 0 },
         };
       }),
@@ -2466,7 +2495,26 @@ describe("CLE status lookup", () => {
     expect(paths.some(path => path.includes("/columns/known/"))).toBe(false);
   });
 
-  it("uses private submission and draft evidence without requesting individual scores or attempts", async () => {
+  it("keeps current drafts pending despite submission or grade signals", async () => {
+    const rows = [
+      ["DRAFT_SAVED_STUDENT", "NEEDS_GRADING"],
+      ["DRAFT_SAVED_STUDENT", "COMPLETED", "NEEDS_GRADING"],
+      ["SUBMITTED", "IN_PROGRESS"],
+      ["SUBMITTED", "IN_PROGRESS_AGAIN"],
+      ["DRAFT", "COMPLETED", "NEEDS_GRADING"],
+      ["GRADED", "InProgress"],
+      ["SUBMITTED", "COMPLETED", "IN_PROGRESS"],
+    ].map(([state, attempt, status], i) => studentRow(String(i), {
+      status, submissionStatus: { status: state }, lastAttempt: { status: attempt, userId },
+    }));
+    const { paths, run } = stubGrades({ courseId: "conflicting-drafts", ids: [], student: cleList(rows) });
+    const result = await run();
+    expect(result.tasks.map(task => task.status)).toEqual(rows.map(() => "一時保存"));
+    expect(result.tasks.every(task => task.score === undefined)).toBe(true);
+    expect(paths.filter(path => path.includes("/gradebook/"))).toHaveLength(1);
+  });
+
+  it("verifies submission summaries against actual attempts and keeps explicit drafts pending", async () => {
     const rows = [
       ["SUBMITTED", "COMPLETED"], ["NO_STATUS", "NEEDS_GRADING"],
       ["NO_STATUS", "", "NEEDS_GRADING"], ["DRAFT_SAVED_STUDENT", ""], ["NO_STATUS", "IN_PROGRESS"],
@@ -2474,15 +2522,19 @@ describe("CLE status lookup", () => {
       status, submissionStatus: { status: state }, lastAttempt: { status: attempt, userId },
       canStudentViewGradeResults: false, displayGrade: { score: 99 },
     }));
-    const { paths, run } = stubGrades({ courseId: "submission", ids: [], student: cleList(rows) });
+    const { paths, run } = stubGrades({
+      courseId: "submission", ids: [], student: cleList(rows),
+      attempts: id => cleList([{ status: ["InProgressAgain", "NeedsGrading", "InProgress"][Number(id)] }]),
+    });
     const result = await run();
-    expect(result.tasks.map(task => task.status)).toEqual(["提出済み", "提出済み", "提出済み", "一時保存", "一時保存"]);
+    expect(result.tasks.map(task => task.status)).toEqual(["一時保存", "提出済み", "一時保存", "一時保存", "一時保存"]);
     expect(result.tasks.every(task => task.score === undefined)).toBe(true);
-    expect(paths.filter(path => path.includes("/gradebook/"))).toHaveLength(1);
+    expect(paths.filter(path => path.endsWith("/attempts"))).toHaveLength(3);
   });
 
   it.each([
-    ["draft", { submissionStatus: { status: "DRAFT" } }],
+    ["unopened-pending", { submissionStatus: { status: "UNOPENED" }, lastAttempt: null, status: "NEEDS_GRADING" }],
+    ["unattempted-submission", { submissionStatus: { status: "SUBMITTED" }, lastAttempt: { userId, status: "NOT_ATTEMPTED" } }],
     ["submitted", { submissionStatus: { status: "NEEDS_GRADING" } }],
     ["unknown", { submissionStatus: { status: "FUTURE_STATE" } }],
     ["group", { groupContent: true }],

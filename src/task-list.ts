@@ -1,12 +1,13 @@
 import type { CleTask } from "./cle";
-import { lacksSubmissionEvidence, TASK_STATUS_LOOKBACK_MS } from "./cle-status";
 import { matchesSearch, searchTerms } from "./search";
 
+export const TASK_ARCHIVE_AGE_MS = 30 * 86400000;
 const jaCollator = new Intl.Collator("ja");
 
 export const taskGroups = ["upcoming", "overdue", "undated", "blocked", "done"] as const;
 type TaskGroup = typeof taskGroups[number];
-export type TaskStatusFilter = "all" | TaskGroup;
+export const taskFilters = ["pending", "overdue", "uncertain", "undated", "done", "blocked"] as const;
+export type TaskStatusFilter = typeof taskFilters[number];
 export type FirstSeen = Record<string, number | null>;
 
 function cachedTimestamp(field: "dueAt" | "statusUpdatedAt") {
@@ -60,10 +61,9 @@ function groupForStatus(task: CleTask, status: ReturnType<typeof taskStatus>, no
   return deadline <= now ? "overdue" : "upcoming";
 }
 
-export function isPastTask(task: CleTask, now: number) {
+export function isOldDeadline(task: CleTask, now: number) {
   const due = taskDeadline(task);
-  if (due === null || due > now || task.status === "提出済み" || task.status === "採点済み") return false;
-  return due < now - TASK_STATUS_LOOKBACK_MS || lacksSubmissionEvidence(task, statusTime(task));
+  return due !== null && due <= now - TASK_ARCHIVE_AGE_MS;
 }
 
 export const taskKey = (task: CleTask) => `${task.courseId}:${task.id}`;
@@ -138,55 +138,57 @@ function compareTasks(a: RankedTask, b: RankedTask) {
   return a.rank - b.rank || a.sortKey - b.sortKey;
 }
 
-export function homeTasks(tasks: CleTask[], now: number, seen: FirstSeen, limit: number) {
+export type HomeTaskScope = "pending" | "overdue" | "uncertain";
+
+export function taskFilter(task: CleTask, now: number): TaskStatusFilter {
+  const status = taskStatus(task, now);
+  const group = groupForStatus(task, status, now);
+  if ((group === "upcoming" || group === "overdue") && uncertainStatus(status)) return "uncertain";
+  return group === "upcoming" ? "pending" : group;
+}
+
+export function homeTasks(tasks: CleTask[], now: number, limit: number, selected: HomeTaskScope = "pending") {
   const preview: RankedTask[] = [];
-  let undated = 0;
-  let fresh = 0;
-  let count = 0, overdue = 0, blocked = 0, uncertain = 0;
+  const counts = { pending: 0, overdue: 0, uncertain: 0 };
   for (const task of tasks) {
-    const status = taskStatus(task, now);
-    const group = groupForStatus(task, status, now);
-    if (group === "done" || (group === "overdue" && isPastTask(task, now))) continue;
-    if (group === "blocked") { blocked++; continue; }
-    count++;
-    if (group === "overdue") overdue++;
-    if (uncertainStatus(status)) uncertain++;
-    const row = rankTask(task, group, now, seen);
-    if (group === "undated") {
-      undated++;
-      if (row.fresh) fresh++;
-    }
+    const scope = taskFilter(task, now);
+    if (scope !== "overdue" && scope !== "pending" && scope !== "uncertain") continue;
+    if (isOldDeadline(task, now)) continue;
+    counts[scope]++;
+    if (scope !== selected) continue;
+    const row = rankTask(task, taskGroup(task, now), now);
     let index = preview.length;
     while (index && compareTasks(row, preview[index - 1]) < 0) index--;
     if (index >= limit) continue;
     preview.splice(index, 0, row);
     if (preview.length > limit) preview.pop();
   }
-  return { pendingTasks: preview.map(row => row.task), count, overdue, blocked, uncertain, undated, fresh };
+  return { rows: preview.map(row => row.task), counts };
 }
 
 export function summarize(tasks: CleTask[], seen: FirstSeen, now: number) {
-  const groups: Record<TaskGroup, CleTask[]> = { upcoming: [], overdue: [], undated: [], blocked: [], done: [] };
-  let uncertain = 0;
-  let next = Infinity;
-  let recent = -Infinity;
-  for (const task of tasks) {
-    const status = taskStatus(task, now);
-    const group = groupForStatus(task, status, now);
-    if (uncertainStatus(status) && !isPastTask(task, now)) uncertain++;
-    groups[group].push(task);
-    if (group === "upcoming") next = Math.min(next, taskDeadline(task)!);
-    if (group === "overdue") recent = Math.max(recent, taskDeadline(task)!);
-  }
-  const pending = {
-    upcoming: groups.upcoming,
-    overdue: groups.overdue.filter(task => !isPastTask(task, now)),
-    undated: groups.undated,
+  const groups: Record<TaskStatusFilter, CleTask[]> = {
+    pending: [], overdue: [], uncertain: [], undated: [], done: [], blocked: [],
   };
-  const count = pending.upcoming.length + pending.overdue.length + pending.undated.length;
+  let next = Infinity;
+  let recentOverdue = 0;
+  let upcoming = 0;
+  for (const task of tasks) {
+    const scope = taskFilter(task, now);
+    groups[scope].push(task);
+    if (scope === "pending" || scope === "uncertain" || scope === "overdue") {
+      const due = taskDeadline(task)!;
+      if (due > now) {
+        upcoming++;
+        next = Math.min(next, due);
+      } else if (!isOldDeadline(task, now)) recentOverdue++;
+    }
+  }
+  const count = upcoming + recentOverdue + groups.undated.length;
   const fresh = groups.undated.filter(task => firstSeenRecently(task, seen, now)).length;
-  const rank = groups.upcoming.length ? 0 : pending.overdue.length ? 1 : count ? 2 : 3;
-  return { groups, pending, uncertain, next, recent, count, fresh, rank };
+  const newGrades = groups.done.filter(task => isNewGrade(task, seen, now)).length;
+  const rank = next < Infinity ? 0 : recentOverdue ? 1 : count ? 2 : 3;
+  return { groups, next, count, fresh, newGrades, rank };
 }
 
 export function prepareTaskList(tasks: CleTask[], options: {
@@ -213,13 +215,5 @@ export function filterTaskList(
 ) {
   const course = courses.find(item => item.courseId === courseId);
   const summary = course ?? allSummary;
-  const results = status === "all"
-    ? summary.pending.upcoming.concat(summary.pending.overdue, summary.pending.undated)
-    : summary.groups[status];
-  const sections = status === "all"
-    ? taskGroups.filter(group => group !== "done" && group !== "blocked")
-      .map(group => ({ group, rows: summary.pending[group] }))
-      .filter(section => section.rows.length)
-    : [{ group: null, rows: results }];
-  return { allSummary, courses, course, summary, results, sections };
+  return { allSummary, courses, course, summary, results: summary.groups[status] };
 }

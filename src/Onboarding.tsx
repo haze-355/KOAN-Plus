@@ -3,6 +3,7 @@ import { useLocale } from "./i18n";
 import { OnboardingHeader } from "./OnboardingLayout";
 import { MfaTransfer } from "./LazyMfaTransfer";
 import { Startup } from "./AppBrand";
+import { CredentialFeedback } from "./CredentialFeedback";
 import { useCredentialCheck } from "./useCredentialCheck";
 import { type MouseEvent, useEffect, useEffectEvent, useRef, useState } from "react";
 import { extractLegalSections, selectLegalText } from "./i18n/legal";
@@ -163,13 +164,6 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
               <input autoComplete="current-password" disabled={saving || check.active}
                 onChange={event => { check.reset(); setPassword(event.target.value); }} type="password" value={password} />
             </label>
-            <div className="onboarding-notes">
-              <div role="status" className="credential-check">
-                {check.phase === "manual" ? t("入力したIDとパスワードは未確認です。大学には送信していません。") : autoReady ? "" : check.message}
-                {check.diagnostic && <code> {check.diagnostic}</code>}
-              </div>
-              {check.phase === "manual" && <p>{t("別タブで手動ログインするか、下のボタンで確認タブを閉じて自動ログインを試せます。失敗した場合は設定で修正できます。")}</p>}
-            </div>
           </>
         )}
 
@@ -185,7 +179,6 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
           </span>
         </label>
 
-        {status && <p className="onboarding-status" role="alert">{diagnostic(status, "保存できませんでした。")}</p>}
         <div className="onboarding-actions">
           {check.phase === "manual" ? (
             <button className="primary-action credential-submit" type="button"
@@ -207,6 +200,12 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
             }}>{t("保存せずにはじめる")}</button>
           )}
         </div>
+        <CredentialFeedback
+          message={check.phase === "manual" ? t("入力したIDとパスワードは未確認です。大学には送信していません。") : autoReady ? "" : check.message}
+          diagnostic={check.diagnostic}>
+          {!status && check.phase === "manual" && <p>{t("別タブでログインするか、「未確認のまま保存して自動ログイン」で確認タブを閉じてください。失敗した場合は設定で修正できます。")}</p>}
+          {status && <p className="onboarding-status" role="alert">{diagnostic(status, "保存できませんでした。")}</p>}
+        </CredentialFeedback>
         <footer className="setup-about">
           <p>{t("大阪大学非公式の拡張機能です。データはこのPC内でのみ管理します。")}</p>
           <p>{t("認証情報は暗号化して保存します。共有PCでの利用はおすすめしません。")}</p>

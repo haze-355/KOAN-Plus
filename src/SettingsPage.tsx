@@ -6,6 +6,7 @@ import { MfaTransfer } from "./LazyMfaTransfer";
 import shieldIcon from "./settings-assets/7.svg";
 import folderIcon from "./settings-assets/15.svg";
 import { showTabTransition } from "./tabTransition";
+import { CredentialFeedback } from "./CredentialFeedback";
 import { useCredentialCheck } from "./useCredentialCheck";
 import {
   useContext,
@@ -225,22 +226,19 @@ const Settings = memo(function Settings({
   const canConfirm = !saving && !check.active && Boolean((id.trim() || savedGeneration) && password);
   const canFinishSetup = ready && canConfirm && (!mfaEnabled || (mfaConsent && Boolean(hasSavedMfa || totpSecret.trim())));
   const credentialFields = (
-    <>
-      <div className="settings-grid">
-        <label>
-          <span>{t("大阪大学個人ID")}</span>
-          <input autoComplete="username" disabled={saving || check.active}
-            placeholder={editGeneration ? t("保存済みのIDを使用") + " · " + editRecord?.idHint : ""}
-            onChange={event => { check.reset(); setId(event.target.value); }} value={id} />
-        </label>
-        <label>
-          <span>{t("パスワード")}</span>
-          <input autoComplete="current-password" type="password" disabled={saving || check.active}
-            onChange={event => { check.reset(); setPassword(event.target.value); }} value={password} />
-        </label>
-      </div>
-      <div role="status" className="credential-check">{check.message}{check.diagnostic && <code> {check.diagnostic}</code>}</div>
-    </>
+    <div className="settings-grid">
+      <label>
+        <span>{t("大阪大学個人ID")}</span>
+        <input autoComplete="username" disabled={saving || check.active}
+          placeholder={editGeneration ? t("保存済みのIDを使用") + " · " + editRecord?.idHint : ""}
+          onChange={event => { check.reset(); setId(event.target.value); }} value={id} />
+      </label>
+      <label>
+        <span>{t("パスワード")}</span>
+        <input autoComplete="current-password" type="password" disabled={saving || check.active}
+          onChange={event => { check.reset(); setPassword(event.target.value); }} value={password} />
+      </label>
+    </div>
   );
   const canSaveManualTotp = !saving && Boolean(totpSecret.trim());
 
@@ -248,10 +246,6 @@ const Settings = memo(function Settings({
   useEffect(() => {
     if (dataOpen && storageUsage === null) refreshStorageUsage();
   }, [dataOpen, storageUsage]);
-  const cacheBytes = storageUsage?.entries.reduce(
-    (total, entry) => entry.cache ? total + entry.utf8Bytes : total, 0,
-  ) ?? 0;
-
   const exportCache = () => {
     const result = exportCacheJson();
     if (!result.ok) {
@@ -274,12 +268,17 @@ const Settings = memo(function Settings({
     }
   };
 
-  const cacheSize = (selection: CacheGroup[]) => {
-    if (!storageUsage?.ok) return "—";
+  const cacheBytes = (selection: CacheGroup[]) => {
     const keys = selectedCacheKeys(selection);
-    return formatStorageBytes(storageUsage.entries.reduce((sum, item) =>
-      sum + (keys.includes(item.key) ? item.utf8Bytes : 0), 0));
+    return storageUsage?.entries.reduce((sum, item) =>
+      sum + (keys.includes(item.key) ? item.utf8Bytes : 0), 0) ?? 0;
   };
+  const cacheSize = (selection: CacheGroup[]) => storageUsage?.ok ? formatStorageBytes(cacheBytes(selection)) : "—";
+  const groupLabel = (group: CacheGroup) => group === "koan" || group === "cle" ? groupLabels[group] : t(groupLabels[group]);
+  // Shared metadata removed only on a combined reset is not part of any individual category.
+  const breakdown = cacheGroups.map(group => ({ group, bytes: cacheBytes([group]) }));
+  const totalBytes = breakdown.reduce((sum, item) => sum + item.bytes, 0);
+
   const clearCache = () => {
     if (syncing || !groups.length) return;
     const ok = resetCaches(groups);
@@ -461,9 +460,6 @@ const Settings = memo(function Settings({
         <header className="preferences-title">
           <h1 aria-hidden="true">{t("設定")}</h1>
           <div className="preferences-language" title={t("KOAN Plusの画面と日英併記のKOAN掲示に使う言語を選べます。")}>
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-              <circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" /><path d="M3 12h18" />
-            </svg>
             <LanguageSelect />
           </div>
         </header>
@@ -483,16 +479,19 @@ const Settings = memo(function Settings({
             <EmptyState className="auth-pending" icon="spinner" title={t("KOAN Plus を読み込んでいます…")} />
           ) : <>
           {!settings.configured ? (
-            !setupStarted ? <>
-              <section className="section settings-card settings-entry">
-                <div className="setting-title"><h2>{t("自動ログイン")}</h2><span className="setting-state">{t("未設定")}</span></div>
-                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">{t("設定する")}</button>
+            !setupStarted ? (
+              <section className="section settings-card setup-intro">
+                <h2>{t("自動ログインを設定")}</h2>
+                <p>{t("KOAN Plus を開いている間、KOAN と CLE を自動で同期します。")}<br />
+                  {t("二段階認証の自動入力は、ログイン情報の登録後に選べます。")}</p>
+                <ol>
+                  <li>{t("ログイン情報")}</li>
+                  <li>{hasSavedMfa ? <>{t("二段階認証")}（{t("登録済み")}）</> : t("二段階認証（任意）")}</li>
+                  <li>{t("確認")}</li>
+                </ol>
+                <button className="primary-action" onClick={() => setSetupStarted(true)} type="button">{t("ログイン情報から設定する")}</button>
               </section>
-              <section className="section settings-card settings-entry">
-                <div className="setting-title"><h2>{t("二段階認証")}</h2><span className="setting-state">{hasSavedMfa ? t("登録済み") : t("未登録")}</span></div>
-                <button className="desktop-outline-button" onClick={() => setSetupStarted(true)} type="button">{t("ログイン情報から設定")}</button>
-              </section>
-            </> : (
+            ) : (
               <section className="section settings-card setup-card">
                   <div className="wizard-steps" aria-label={t("初回設定の進行状況")}>
                     {[t("ログイン情報"), t("二段階認証"), t("確認")].map((label, index) => (
@@ -531,6 +530,7 @@ const Settings = memo(function Settings({
                           {t("キャンセル")}
                         </button>
                       </div>
+                      <CredentialFeedback message={check.message} diagnostic={check.diagnostic} />
                     </form>
                   )}
 
@@ -618,14 +618,15 @@ const Settings = memo(function Settings({
               </section>
             )
           ) : (
-            <section className="section settings-card auth-card">
-              <div className="auth-row">
+            <>
+              <section className="section settings-card auth-card">
                 <label className="section-heading toggle-heading">
                   <div>
                     <div className="setting-title"><h2>{t("自動ログイン")}</h2></div>
                     <p>{t("KOAN Plus を開いている間、KOAN と CLE を自動で同期します。")}</p>
                   </div>
                   <div className="switch">
+                    <span className="switch-state" aria-hidden="true">{settings.enabled ? t("オン") : t("オフ")}</span>
                     <input
                       aria-label={t("自動ログインを有効にする")}
                       checked={settings.enabled}
@@ -642,14 +643,15 @@ const Settings = memo(function Settings({
                   <button ref={editLoginButton} className="secondary-action" aria-label={t("ログイン情報を変更")} disabled={saving || check.active}
                     onClick={beginCredentialEdit} type="button">{t("変更")}</button>
                 </div>
-              </div>
-              <div className="auth-row mfa-card">
+              </section>
+              <section className="section settings-card auth-card mfa-card">
                 <label className="section-heading toggle-heading">
                   <div>
                     <div className="setting-title"><h2>{t("二段階認証")}</h2>{!hasSavedMfa && <span className="setting-state">{t("未登録")}</span>}</div>
                     <p>{hasSavedMfa ? t("ログインに使う6桁のコードをこの端末で生成します。") : t("MFAは、パスワードに加えて6桁のコードで本人確認を行う仕組みです。設定すると、このPCでコードを生成して自動ログインに使えます。")}</p>
                   </div>
                   {hasSavedMfa && <div className="switch">
+                    <span className="switch-state" aria-hidden="true">{settings.mfaEnabled ? t("オン") : t("オフ")}</span>
                     <input aria-label={t("二段階認証を有効にする")} checked={settings.mfaEnabled}
                       disabled={saving || check.active} onChange={event => void toggleMfa(event.target.checked)} type="checkbox" />
                     <span className="slider" />
@@ -665,29 +667,32 @@ const Settings = memo(function Settings({
                     </button>
                   </div>
                 </div>
-              </div>
-            </section>
+              </section>
+            </>
           )}
           <section className="privacy-hint">
-            <p>{t("認証情報はこのPCにのみ保存されます。共用PCでは登録しないでください。")}</p>
-            <p>{t("個人ID・パスワード・二段階認証情報は、阪大のログイン入力と6桁コード生成のみに使用します。")}</p>
-            <p>{t("PCを手放す前に登録情報を削除してください。")}</p>
+            <p>{t("認証情報はこのPCだけに保存されます")}</p>
+            <p>{t("認証情報は阪大へのログインと6桁のコード生成にのみ使います。")}</p>
+            <p>{t("共用PCでは登録せず、PCを手放す前に登録情報を削除してください。")}</p>
           </section>
           </>}
         </div>
         <div className="settings-main" role="tabpanel" id="settings-panel-data" aria-labelledby="settings-tab-data" hidden={!dataOpen}>
           <section className="section settings-card storage-management-card">
             <div className="settings-actions-row">
-              <h2>{t("この端末の使用量")}</h2>
+              <h2>{t("キャッシュの使用量")}</h2>
               <button className="secondary-action" onClick={refreshStorageUsage}>{t("使用量を再確認")}</button>
             </div>
             {storageUsage?.ok ? <>
-              <strong className="storage-total">{t("合計")}　{formatStorageBytes(storageUsage.totalUtf8Bytes)}</strong>
-              <meter aria-label={t("キャッシュの割合")} max={storageUsage.totalUtf8Bytes || 1} value={cacheBytes} />
-              <div className="storage-key">
-                <span>{t("KOAN・CLE のキャッシュ")}　{formatStorageBytes(cacheBytes)}</span>
-                <span>{t("その他")}　{formatStorageBytes(storageUsage.totalUtf8Bytes - cacheBytes)}</span>
+              <strong className="storage-total">{formatStorageBytes(totalBytes)}</strong>
+              <div className="storage-bar" aria-hidden="true">
+                {breakdown.map(({ group, bytes }) =>
+                  <span key={group} data-cache={group} style={{ flexGrow: bytes }} />)}
               </div>
+              <ul className="storage-key">
+                {breakdown.map(({ group, bytes }) =>
+                  <li key={group} data-cache={group}>{groupLabel(group)}　{formatStorageBytes(bytes)}</li>)}
+              </ul>
             </> : <p role="alert">{t("保存領域を確認できません。")}{language === "ja" && storageUsage?.error?.message}</p>}
           </section>
           <section className="section settings-card cache-actions">
@@ -728,13 +733,15 @@ const Settings = memo(function Settings({
                   {t("キャンセル")}
                 </button>
               </div>
+              <CredentialFeedback message={check.message} diagnostic={check.diagnostic}>
+                {feedback}
+              </CredentialFeedback>
               <div className="settings-actions-row">
                 <button ref={deleteButton} className="danger-text-action" disabled={saving || check.active} onClick={confirmDelete} type="button">
                   {t("認証情報を削除")}
                 </button>
               </div>
             </form>
-            {feedback}
           </Modal>
         </div>
       )}
@@ -824,12 +831,17 @@ const Settings = memo(function Settings({
             {cacheGroups.map(group => <label key={group}>
               <input type="checkbox" checked={groups.includes(group)} onChange={event =>
                 setGroups(event.target.checked ? [...groups, group] : groups.filter(item => item !== group))} />
-              <span>{group === "koan" || group === "cle" ? groupLabels[group] : t(groupLabels[group])}</span>
+              <span>{groupLabel(group)}</span>
               <small aria-hidden="true">{cacheSize([group])}</small>
             </label>)}
           </div>
-          <p className="cache-selection-total" aria-live="polite">{t("合計")} <strong>{cacheSize(groups)}</strong></p>
-          {syncing && <p role="status">{t("更新が終わるまでお待ちください。")}</p>}
+          <div className="cache-selection-total">
+            <span>{t("合計")}</span>
+            <span role="status" className="cache-sync-status">
+              <span style={{ visibility: syncing ? "visible" : "hidden" }}>{t("更新が終わるまでお待ちください。")}</span>
+            </span>
+            <strong aria-live="polite">{cacheSize(groups)}</strong>
+          </div>
           <p className="modal-note">{t("認証情報・二段階認証情報・テーマ・利用規約への同意は削除されません。")}</p>
           <div className="modal-actions">
             <button data-initial-focus className="modal-btn cancel" onClick={() => setShowCacheDeleteModal(false)} type="button">

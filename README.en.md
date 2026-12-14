@@ -8,11 +8,11 @@ KOAN Plus is an **unofficial browser extension for viewing KOAN and CLE informat
 
 Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean during setup or in Settings. When KOAN Plus detects bilingual text on a KOAN notice detail page, it shows the Japanese or English original to match your selection. Chinese and Korean settings show both originals. KOAN Plus does not translate notices.
 
-The source code is available under the MIT license. This README describes repository version **2.0.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
+The source code is available under the MIT license. This README describes repository version **2.1.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
 
 Chrome **1.6.0** was the published version on December 13, 2026. See the [changelog](./CHANGELOG.md), [Firefox development guide](./docs/firefox-verification.md), and [previous release records](./docs/archive/).
 
-To try the dashboard without a university account, run `npm run demo:store` after installing dependencies and open http://127.0.0.1:4178. The [synthetic demo](./scripts/store-demo/README.md) runs locally with no university requests or live sign-in. See the [sample screens](./assets/store/2.0/screenshots.png).
+To try the dashboard without a university account, run `npm run demo:store` after installing dependencies and open http://127.0.0.1:4178. The [synthetic demo](./scripts/store-demo/README.md) runs locally with no university requests or live sign-in. See the [sample screens](./assets/store/2.1/screenshots.png).
 
 ## What you can do
 
@@ -22,12 +22,12 @@ Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean duri
 | --- | --- |
 | Home (ホーム) | Select a day of the week on the left to see classes and changes. The right displays assignments for all courses, CLE communications, KOAN bulletins, and surveys. |
 | Courses (授業) | Select a class in the timetable to see its room, instructor, changes, and assignments, communications, or materials in the right column. The timetable stays visible. |
-| Assignments (課題) | Search all assignments by course or assignment title, filter by submission status, and sort by priority or deadline. |
+| Assignments (課題) | Search by course or assignment title. The same filters in course details let you find undated, submitted, and past assignments. |
 | Bulletins (掲示) | Search by keyword or category and filter by university importance, attention candidates, unread state, or benefits and rewards. |
 | Grades (成績) | Earned credits, cumulative GPA, a term GPA chart, course grades, and academic history. Select a course category on the left to see its credit details on the right. |
 | Settings (設定) | Optional auto-login and two-factor authentication assistance. Select Data management (データ管理) to export or delete cached academic data. |
 
-Home lets you filter messages by current courses or personal KOAN messages. University and department bulletins appear under Notices. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
+Home shows upcoming pending assignments, including drafts, in deadline order. Filter communications by unread items, course updates, or personal notices. Both lists open with the filter you selected on Home. University and department bulletins appear under Notices. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
 
 **Important (重要) means the university marked the bulletin as important.** Attention (要確認) and Benefits/rewards (特典・謝礼) are discovery aids. They do not establish personal relevance or eligibility; check the original bulletin for conditions.
 

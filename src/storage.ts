@@ -601,7 +601,25 @@ export function saveGradesCache(cache: GradeData): StorageWriteResult {
 export function loadCleCache(raw?: string | null): CleData | null {
   const cache = readJson<CleData>(CLE_CACHE_KEY, raw);
   if (!cache || typeof cache !== "object" || Array.isArray(cache)) return null;
-  return restoreCleAnnouncements(cache);
+  const restored = restoreCleAnnouncements(cache);
+  // Older builds accepted gradebook summaries without checking attempts.
+  // Invalidate only those conclusions, preserving retry limits and other rows.
+  let recheck = 0;
+  if (Array.isArray(restored.tasks)) {
+    for (const task of restored.tasks) {
+      if (task?.status !== "提出済み" || task.statusSource !== "grade-status") continue;
+      task.status = "状態不明";
+      delete task.statusSource;
+      delete task.statusUpdatedAt;
+      delete task.score;
+      recheck++;
+    }
+  }
+  if (recheck) {
+    restored.taskStatusesUpdatedAt = null;
+    restored.taskStatusPendingCount = (restored.taskStatusPendingCount || 0) + recheck;
+  }
+  return restored;
 }
 
 export function saveCleCache(cache: CleData): StorageWriteResult {

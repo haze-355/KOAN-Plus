@@ -172,6 +172,7 @@ test("English labels leave fetched task titles intact", async ({ page }) => {
   }, { cache: cle, key: CLE_CACHE_KEY, termsVersion: TERMS_VERSION, privacyVersion: PRIVACY_VERSION });
   await page.goto("/");
   await page.getByRole("button", { name: "Tasks", exact: true }).click();
+  await page.locator(".task-filters").getByRole("button", { name: /^No deadline/ }).click();
   const row = page.locator(".task-row").filter({ hasText: "設定" });
   await expect(row).toContainText("No deadline");
   await expect(row).toContainText("Not started");

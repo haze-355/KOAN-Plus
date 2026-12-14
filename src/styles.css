@@ -358,8 +358,7 @@ button {
   line-height: 1.4;
   letter-spacing: -.02em;
 }
-.onboarding-notes:has(> .credential-check:empty:only-child) { display: none; }
-.onboarding-notes p, .setup-about { font-size: 13px; color: var(--text-muted); }
+.setup-about { font-size: 13px; color: var(--text-muted); }
 .onboarding-shell .transfer-panel { gap: 12px; }
 .onboarding-shell .transfer-panel :is(p, .transfer-preview, footer) { margin: 0; }
 .transfer-panel .setup-sso { color: var(--onboarding-accent); font-size: 13px; }
@@ -459,12 +458,10 @@ button {
   font-weight: 400;
 }
 
-.onboarding-notes, .onboarding-actions {
+.onboarding-actions {
   display: grid;
   gap: 8px;
 }
-
-.onboarding-notes .credential-check { font-size: var(--fs-body); }
 
 .onboarding-consent button {
   height: auto;
@@ -491,8 +488,6 @@ button {
 }
 
 .onboarding-panel footer.setup-about { line-height: 1.65; text-wrap: pretty; }
-
-.onboarding-status { color: var(--danger); }
 
 .onboarding-actions .credential-submit:disabled {
   background: var(--bg-brand);
@@ -967,14 +962,14 @@ main.page-layout {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: var(--grade-sidebar) repeat(3, minmax(0, 1fr));
   border-radius: var(--r-md);
   overflow: hidden;
   box-shadow: none;
 }
 
-.grade-metrics div + div {
-  border-left: 1px solid var(--border);
+.grade-metrics > div:not(:last-child) {
+  border-right: 1px solid var(--border);
 }
 
 .grade-metrics span {
@@ -1711,19 +1706,21 @@ h2 {
 
 @media (max-width: 900px) {
   .grade-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: subgrid;
   }
 
-  .grade-metrics div + div {
-    border-left: 0;
-  }
-
-  .grade-metrics div:nth-child(even) {
-    border-left: 1px solid var(--border);
+  .grade-metrics > div:nth-child(even) {
+    border-right: 0;
   }
 
   .grade-metrics div:nth-child(n + 3) {
     border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 520px) {
+  .grade-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1910,13 +1907,22 @@ details[open]:not(.sync-details) > :not(summary) {
 .storage-management-summary > span { color: var(--text-muted); font-size: var(--fs-label); line-height: var(--lh-label); }
 .storage-management-summary:hover { color: var(--text); }
 
+/* A centered dialog moves all its controls if a status changes its height. */
+.credential-feedback {
+  block-size: 4.5em;
+  overflow: auto;
+  scrollbar-width: thin;
+  font-size: var(--fs-label);
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.credential-feedback .onboarding-status { color: var(--danger); }
 .credential-check:empty { display: none; }
 
 .credential-check {
-  font-size: var(--fs-label);
-  line-height: var(--lh-ratio);
+  color: var(--text-strong);
   font-weight: 600;
-  overflow-wrap: anywhere;
   white-space: pre-line;
 }
 

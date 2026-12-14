@@ -111,7 +111,10 @@ export function PaneTabs<Id extends string>({ prefix, tabs, selected, onSelect, 
         onSelect(tabs[next].id);
         document.getElementById(`${prefix}-tab-${tabs[next].id}`)?.focus();
       }}
-    >{tab.icon && <img src={tab.icon} alt="" />}{t(tab.label)}{tab.count !== undefined && <small data-count={typeof tab.count === "number" || undefined} data-highlight={!!tab.countLabel || undefined}>{tab.count}</small>}</button>)}
+    >
+      {tab.icon && <img src={tab.icon} alt="" />}{t(tab.label)}
+      {typeof tab.count === "number" ? <b>{tab.count}</b> : tab.count !== undefined && <small>{tab.count}</small>}
+    </button>)}
   </div>;
 }
 
