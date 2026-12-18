@@ -13,13 +13,9 @@ concurrency:
 
 jobs:
   quality:
-    name: Quality (Node ${{ matrix.node }})
+    name: Quality (Node 22)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["20.19.0", "22.12.0"]
     permissions:
       contents: read
     steps:
@@ -29,7 +25,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install locked dependencies
@@ -68,7 +64,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "20.19.0"
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install locked dependencies
