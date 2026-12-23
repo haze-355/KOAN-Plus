@@ -2187,6 +2187,27 @@ test("weekly changes lead to the affected course and the latest semester spans c
   await expect(page.locator("#grade-group-detail")).toContainText("2026");
 });
 
+test("the messages sidebar lists courses by visible count below the fixed groups", async ({ page }) => {
+  const value = fixture();
+  const { koan, cle } = value.data;
+  const base = koan.notices[0];
+  koan.notices = ["統計学", "統計学", "線形代数学"].map((course, i) => ({
+    ...base, genre: "授業", course, unread: i === 2, title: course + "の連絡" + i, href: base.href + i,
+  }));
+  Object.assign(cle, { messages: [], announcements: [] });
+  await seed(page, value);
+  await nav(page, "連絡").click();
+  const options = page.locator(".task-courses .task-option");
+  await expect(options.locator("strong").first()).toHaveText("個別連絡");
+  await expect(options.locator("strong").nth(1)).toHaveText("授業連絡");
+  await expect(options.nth(2)).toHaveText(/^統計学\s*2$/);
+  await expect(options.nth(3)).toHaveText(/^線形代数学\s*1$/);
+  await expect(options.nth(4)).toHaveText(/0$/);
+  await page.locator("#contact-detail").getByRole("button", { name: /^未読/ }).click();
+  await expect(options.nth(2)).toHaveText(/^線形代数学\s*1$/);
+  await expect(options.nth(3)).toHaveText(/0$/);
+});
+
 test("home counts include older contacts and carry course and unread filters into history", async ({ page }) => {
   const value = fixture();
   const { koan, cle } = value.data;

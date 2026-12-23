@@ -3642,8 +3642,11 @@ function ContactsPage({ items, courses, states, noticeState, dashboardBusy, onRe
   const filtered = selected !== groups[0] || unread || Boolean(deferred.trim());
   const relevant = group === "personal" ? [noticeState] : states;
   const ready = relevant.every(collectionReady);
+  const countOf = (entry: typeof selected) => (unread ? entry.unreadRows : entry.rows).length;
+  // Equal counts keep the timetable order.
+  const courseGroups = groups.slice(3).sort((a, b) => countOf(b) - countOf(a));
   const option = (entry: typeof selected) => {
-    const count = (unread ? entry.unreadRows : entry.rows).length;
+    const count = countOf(entry);
     return <button key={entry.id} type="button" className="row-action task-option"
       aria-pressed={selected === entry} aria-controls="contact-detail" data-empty={!count}
       onClick={() => change({ query, unread, group: entry.id })}>
@@ -3654,7 +3657,7 @@ function ContactsPage({ items, courses, states, noticeState, dashboardBusy, onRe
     <ListPanes sidebarId="contact-course-title" sidebarTitle={t("連絡の種類")} detailId="contact-detail"
       title={selected.title} count={rows.length || ready ? msg.count(rows.length) : t("—件")}
       actions={<SearchField label={t("連絡を検索")} query={query} onChange={value => change({ group, unread, query: value })} />}
-      sidebar={<>{option(groups[0])}<div className="task-courses">{groups.slice(1).map(option)}</div></>}>
+      sidebar={<>{option(groups[0])}<div className="task-courses">{[...groups.slice(1, 3), ...courseGroups].map(option)}</div></>}>
       <FilterGroup selected={String(unread)} label={t("状態")} className="task-filters">
         {[false, true].map(value => {
           const count = (value ? selected.unreadRows : selected.rows).length;
