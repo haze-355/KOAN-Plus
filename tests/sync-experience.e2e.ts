@@ -967,3 +967,36 @@ test("returning from the official KOAN link verifies all KOAN rows without resub
 
   await expect.poll(() => gradesCredits(page)).toBe(48);
 });
+
+test("after a long absence, check unresolved sessions once and resume only signed-in services", async ({ page }) => {
+  await page.clock.install();
+  await setup(page, { unconfirmedLogin: true, recentAge: 120_000, cleMessagesAge: 120_000 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "更新", exact: true }).click();
+  const details = page.locator(".sync-details");
+  await expect(details.locator("summary")).toContainText("ログイン結果を確認してください");
+  await details.locator("summary").click();
+  const links = details.getByRole("link", { name: "ログイン画面を開く" });
+  await expect(links).toHaveCount(2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", { value: () => true, configurable: true });
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(10 * 3600_000);
+  expect(await calls(page, "auth-check-login")).toBe(0);
+  await page.evaluate(() => {
+    (window as any).verifiedDashboardLogin = { cleLoggedIn: false };
+    (window as any).confirmed = true;
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(details.getByText(/公式画面でログインを完了/)).toBeVisible();
+  await expect(links).toHaveCount(1);
+  await expect.poll(() => calls(page, "auth-ensure-koan")).toBe(2);
+  expect(await calls(page, "auth-ensure-cle")).toBe(1);
+  expect(await calls(page, "auth-check-login")).toBe(2);
+});

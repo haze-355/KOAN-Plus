@@ -622,6 +622,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const dashboardFailureFallback = useRef<DashboardFailures | null>(null);
   const authCheckLock = useRef(false);
   const verifyLock = useRef(false);
+  const lastForegroundCheck = useRef(Date.now());
   const returnFromLogin = useRef<DashboardSource | null>(null);
   const [verifying, setVerifying] = useState<DashboardSource | null>(null);
   const snapshotLock = useRef(false);
@@ -1380,6 +1381,21 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const currentSyncTarget: SyncTarget = view === "reference" ? "reference" : view === "grades" ? "grades" : "dashboard";
   useAutoSync(async () => {
     if (!serverWaits.ready || showManualLoginModal || authCheckLock.current || verifyLock.current) return;
+    // A suspended tab may miss blur/visibility events. Use the gap between
+    // foreground ticks, and let explicit returns from login take precedence.
+    if (document.hasFocus()) {
+      const now = Date.now();
+      const returning = now - lastForegroundCheck.current >= RETRY_BASE_MS;
+      lastForegroundCheck.current = now;
+      if (returning && autoSyncEnabled.current && !activeSyncs.length && !initialLogin.current) {
+        const checkKoan = koanNeedsLogin || snapshotNeedsLogin || gradesNeedsLogin;
+        if (checkKoan || cleNeedsLogin) {
+          if (checkKoan) await verifyLogin("koan");
+          if (cleNeedsLogin && !document.hidden) await verifyLogin("cle");
+          return;
+        }
+      }
+    }
     const targets = [...new Set<SyncTarget>([...requestedSyncs.current, currentSyncTarget, "dashboard", "grades", "reference"])];
     for (const target of targets) {
       if (initialLogin.current === "failed") {
@@ -1547,6 +1563,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const verifyLogin = useCallback(async (service: DashboardSource) => {
     if (verifyLock.current || navigator.onLine === false) return;
     verifyLock.current = true;
+    lastForegroundCheck.current = Date.now();
     setVerifying(service);
     let result: LoginResult = "unknown";
     try {

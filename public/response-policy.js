@@ -59,6 +59,7 @@
       status: Number.isFinite(error?.status) ? error.status : 0,
       retryAt: Number.isFinite(error?.retryAt) ? error.retryAt : 0 };
   }
+  const oldEnoughToRestart = pending => Number.isFinite(pending.reservedAt) && Date.now() - pending.reservedAt >= 120_000;
   function createRequestState(storage) {
     const waitKey = "koan-plus-server-waits-v1", submissionKey = "koan-plus-auth-send-wait-v1";
     const recoveryKey = "koan-plus-auth-recovery-v1";
@@ -191,18 +192,21 @@
       }),
       // Only one abandoned flow may be restarted before a verified login.
       // Persist the budget first so an interrupted write always fails closed.
-      recoverClosed: expected => run(async () => {
+      recoverAbandoned: (expected, restart) => run(async () => {
         const pending = await load(submissionKey);
         if (!pending || pending.field === "rejected" || pending.generation !== expected.generation
           || pending.tabId !== expected.tabId || pending.token !== expected.token || pending.field !== expected.field) return;
         // Legacy records predate reservedAt. Their tab and both sessions must also be gone.
-        if (pending.reservedAt !== undefined && (!Number.isFinite(pending.reservedAt)
-          || Date.now() - pending.reservedAt < 120_000)) return;
+        if ((restart || pending.reservedAt !== undefined) && !oldEnoughToRestart(pending)) return;
         const previous = await load(recoveryKey);
         if (previous && (typeof previous.generation !== "string" || previous.generation === pending.generation)) return;
         if (await serverDeadline() > Date.now() || pendingWaitWrites) return;
+        // Keep the old reservation while the untouched document navigates.
+        // The next document's credential read must queue behind this decision.
+        if (restart && (!await restart() || pendingWaitWrites)) return;
         await save(recoveryKey, { generation: pending.generation });
         await save(submissionKey, null);
+        return true;
       }),
       pending: () => run(() => load(submissionKey)),
       check: service => idle(service) ? Promise.resolve() : run(async () => {
@@ -247,5 +251,5 @@
       }),
     };
   }
-  globalThis.KoanPlusResponsePolicy = { failure, retryAt, httpFailure, pageFailure, serialize, createRequestState, koanExpired };
+  globalThis.KoanPlusResponsePolicy = { failure, retryAt, httpFailure, pageFailure, serialize, createRequestState, koanExpired, oldEnoughToRestart };
 })();

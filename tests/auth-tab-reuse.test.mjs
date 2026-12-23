@@ -556,6 +556,43 @@ describe("login recovery", () => {
     return h;
   }
 
+  it("keeps CLE ownership until the pending redirect commits", async () => {
+    const h = automatic();
+    const state = vm.runInContext("requestState", h.context);
+    const done = vi.fn();
+    const login = h.login("cle").then(done);
+    await vi.advanceTimersByTimeAsync(0);
+    await state.reserve("fixture", 1, "otp", "fixture-token");
+    h.tabs.get(1).pendingUrl = origins.cle + "/ultra";
+    const probe = vi.spyOn(h.context, "cleApiReady");
+    h.finish("cle");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).toHaveBeenCalledOnce();
+    expect(done).not.toHaveBeenCalled();
+    expect(h.stored["authLoginTab:cle"]).toBe(1);
+    expect(await state.pending()).toMatchObject({ tabId: 1 });
+    delete h.tabs.get(1).pendingUrl;
+    h.finish("cle");
+    await login;
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    expect(await state.pending()).toBeNull();
+    expect(h.stored["authLoginTab:cle"]).toBeUndefined();
+  });
+
+  it.each([true, false])("checks ownership of an OTP created during a CLE tab probe (owned=%s)", async owned => {
+    const h = automatic();
+    const state = vm.runInContext("requestState", h.context);
+    h.tabs.set(1, { id: 1, status: "complete", url: origins.cle + "/ultra" });
+    if (owned) h.stored["authLoginTab:cle"] = 1;
+    await state.reserve("fixture", 1, "password", "first");
+    h.context.chrome.scripting.executeScript.mockImplementationOnce(async () => {
+      await state.reserve("fixture", 1, "otp", "second");
+      return [{ result: { ok: true, contentType: "application/json" } }];
+    });
+    expect(await h.context.cleApiReady(1)).toBe(true);
+    expect((await state.pending())?.token).toBe(owned ? undefined : "second");
+  });
+
   it.each(["koan", "cle"])("restarts only the owned automatic %s tab", async service => {
     const h = automatic();
     await timeOut(h, service);
@@ -776,6 +813,156 @@ describe("session recovery after a worker restart", () => {
     h.restart();
     return { h, state: vm.runInContext("requestState", h.context), generation };
   }
+
+  it.each(["password", "otp", "rejected"])("blocks automatic CLE SAML navigation for %s", async field => {
+    const { h } = await restartWithReservation(field);
+    h.context.decryptCredentials = vi.fn();
+    await expect(h.context.authResponse({ type: "auth-auto-login-state" }, {
+      url: origins.cle + "/webapps/login/", tab: { id: 43 },
+    })).rejects.toMatchObject({ kind: field === "rejected" ? "credentials" : "submission" });
+    expect(h.context.decryptCredentials).not.toHaveBeenCalled();
+  });
+
+  // Run the real content script against a new, empty IdP document. Only the
+  // browser APIs and the form are synthetic. No credentials enter the page.
+  async function blockedForm(service, field = "password", flags = {}) {
+    const { h, state, generation } = await restartWithReservation(field, {
+      url: otpUrl, active: false, service, ...flags,
+    });
+    h.stored[`authLoginTab:${service}`] = 42;
+    h.context.authGeneration = async () => generation;
+    h.context.readAuthRecord = async () => ({ ...record, mfaEnabled: true });
+    const signedOut = () => h.fetch.mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 })
+      .mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 });
+    class Input { value = ""; isConnected = true; }
+    const id = new Input(), password = new Input(), submit = new Input();
+    const replace = vi.fn();
+    const window = new EventTarget();
+    window.top = window;
+    const document = {
+      readyState: "complete", hidden: true, documentElement: { outerHTML: '<input type="password">' },
+      getElementById: key => ({ USER_ID: id, USER_PASSWORD: password })[key],
+      querySelector: key => key === 'input[name="cmdForm.Submit"]' ? submit : null,
+      querySelectorAll: () => [id, password, submit],
+    };
+    const page = vm.createContext({ window, document, Date, HTMLInputElement: Input, HTMLElement: Input,
+      location: { href: otpUrl, origin: new URL(otpUrl).origin, replace },
+      KoanPlusResponsePolicy: h.context.KoanPlusResponsePolicy,
+      chrome: { runtime: { sendMessage: message => h.context.authResponse(message, { url: otpUrl, tab: { id: 42 } })
+        .catch(error => ({ ok: false, kind: error.kind })) } },
+    });
+    vm.runInContext(readFileSync("public/auth-content.js", "utf8"), page);
+    await vi.advanceTimersByTimeAsync(0);
+    const execute = h.context.chrome.scripting.executeScript;
+    const original = execute.getMockImplementation();
+    execute.mockImplementation(async options => {
+      if (options.world === "MAIN") return original(options);
+      page.args = options.args;
+      return [{ result: vm.runInContext("(" + options.func.toString() + ")(...args)", page) }];
+    });
+    return { h, state, generation, signedOut, replace, document, window, id };
+  }
+
+  it.each(["koan", "cle"])("restarts an untouched %s form once in its original tab after two sign-outs", async service => {
+    const { h, state, signedOut, replace, generation } = await blockedForm(service, service === "koan" ? "password" : "otp");
+    await vi.advanceTimersByTimeAsync(119_999);
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 });
+    await expect(h.login(service)).rejects.toMatchObject({ kind: "submission" });
+    expect(replace).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    signedOut();
+    const login = h.login(service);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replace).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(origins[service]));
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.update).not.toHaveBeenCalled();
+    expect(await state.pending()).toBeNull();
+    await state.reserve(generation, 42, "password", "retry");
+    await expect(state.reserve(generation, 42, "password", "duplicate")).rejects.toMatchObject({ kind: "submission" });
+    h.finish(service);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(login).resolves.toMatchObject({ ok: true });
+    expect(await state.pending()).toBeNull();
+  });
+
+  it.each(["koan", "cle"])("transfers the empty peer tab to %s and completes both logins", async service => {
+    const owner = service === "koan" ? "cle" : "koan";
+    const { h, state, signedOut, replace, generation } = await blockedForm(owner);
+    await vi.advanceTimersByTimeAsync(120_000);
+    signedOut();
+    const first = h.login(service);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replace).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(origins[service]));
+    expect(h.stored[`authLoginTab:${owner}`]).toBeUndefined();
+    expect(h.stored[`authLoginTab:${service}`]).toBe(42);
+    h.tabs.get(42).service = service;
+    await state.reserve(generation, 42, "password", "retry");
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 });
+    const second = h.login(owner);
+    await vi.advanceTimersByTimeAsync(0);
+    h.finish(service);
+    if (owner === "koan") h.finish(owner);
+    else h.fetch.mockResolvedValueOnce({
+      ok: true, url: origins.koan, text: async () => '<div id="portal-body"></div>',
+    }).mockResolvedValueOnce(cleResponse());
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(first).resolves.toMatchObject({ ok: true, loginStarted: true });
+    await expect(second).resolves.toMatchObject({ ok: true, loginStarted: false });
+    expect(await state.pending()).toBeNull();
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["koan", "cle"])("rechecks sign-out after waiting for the peer before restarting %s", async service => {
+    const { h, signedOut, replace } = await blockedForm(service);
+    await vi.advanceTimersByTimeAsync(120_000);
+    const peer = service === "koan" ? "cleLoginTask" : "koanLoginTask";
+    vm.runInContext(`${peer} = new Promise(resolve => { globalThis.finishPeer = resolve; })`, h.context);
+    h.fetch.mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 });
+    const login = h.login(service);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replace).not.toHaveBeenCalled();
+    signedOut();
+    vm.runInContext(`${peer} = undefined; finishPeer()`, h.context);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replace).toHaveBeenCalledOnce();
+    h.finish(service);
+    await expect(login).resolves.toMatchObject({ ok: true });
+  });
+
+  it.each(["active", "pinned", "navigating", "visible", "typed", "cleared", "otp", "error", "another tab",
+    "unowned", "peer unavailable", "peer signed in", "newer attempt", "already retried", "disabled during probe"])(
+    "keeps the guard when the IdP form is unsafe: %s", async reason => {
+      const { h, state, generation, signedOut, replace, window, document, id } = await blockedForm("koan");
+      await vi.advanceTimersByTimeAsync(36_000_000);
+      const tab = h.tabs.get(42);
+      if (reason === "active") tab.active = true;
+      if (reason === "pinned") tab.pinned = true;
+      if (reason === "navigating") tab.pendingUrl = otpUrl;
+      if (reason === "visible") document.hidden = false;
+      if (reason === "typed") id.value = "fixture";
+      if (reason === "cleared") window.dispatchEvent(new Event("input"));
+      if (reason === "otp") {
+        const get = document.getElementById;
+        document.getElementById = key => key === "OTP_CODE" ? id : get(key);
+      }
+      if (reason === "error") document.documentElement.outerHTML = "<p>Invalid credentials</p>";
+      if (reason === "another tab") h.tabs.set(43, { id: 43, url: otpUrl });
+      if (reason === "unowned") delete h.stored["authLoginTab:koan"];
+      if (reason === "already retried") await h.context.chrome.storage.local.set({ "koan-plus-auth-recovery-v1": { generation } });
+      if (["peer signed in", "newer attempt", "disabled during probe"].includes(reason)) {
+        h.fetch.mockResolvedValueOnce({ ...cleResponse(), ok: false, status: 401 }).mockImplementationOnce(async () => {
+          if (reason === "peer signed in") return cleResponse();
+          if (reason === "disabled during probe") h.context.readAuthRecord = async () => ({ ...record, enabled: false });
+          else await state.reserve(generation, 42, "otp", "new");
+          return { ...cleResponse(), ok: false, status: 401 };
+        });
+      } else if (reason !== "peer unavailable") signedOut();
+      await expect(h.login("koan")).rejects.toMatchObject({ kind: "submission" });
+      expect(replace).not.toHaveBeenCalled();
+      expect(h.create).not.toHaveBeenCalled();
+      expect(h.update).not.toHaveBeenCalled();
+      expect(await state.pending()).toMatchObject({ token: reason === "newer attempt" ? "new" : "original" });
+    });
 
   describe.each(["koan", "cle"])("%s login during peer validation", service => {
     const peer = service === "koan" ? "cle" : "koan";

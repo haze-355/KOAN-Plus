@@ -1440,6 +1440,24 @@ describe("shared KOAN portal creation", () => {
       expect(tabs.remove).not.toHaveBeenCalled();
     });
 
+  it.each(["idle", "reserved", "active", "pinned", "leaving", "mfa"])(
+    "cleans up a failed temporary portal redirected to the IdP (%s)", async mode => {
+      const { tabs, tab, context } = portalHarness();
+      const result = context.ensureKoanTab(owner(1)).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      tab.url = "https://ou-idp.auth.osaka-u.ac.jp/fixture";
+      delete tab.pendingUrl;
+      if (mode === "reserved") await vm.runInContext('requestState.reserve("fixture", 31, "password", "token")', context);
+      if (mode === "active") tab.active = true;
+      if (mode === "pinned") tab.pinned = true;
+      if (mode === "leaving") tab.pendingUrl = "https://example.invalid/fixture";
+      if (mode === "mfa") tab.pendingUrl = "https://auth-mfa.auth.osaka-u.ac.jp/fixture";
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(await result).toHaveProperty("message");
+      if (["idle", "mfa"].includes(mode)) expect(tabs.remove).toHaveBeenCalledExactlyOnceWith(31);
+      else expect(tabs.remove).not.toHaveBeenCalled();
+    });
+
   it("leaves a timed-out portal with another borrower and preserves unrelated loans", async () => {
     const { tabs, tab, context, stored } = portalHarness();
     await context.borrowGradeTab(32, owner(1), true);

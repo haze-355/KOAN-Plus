@@ -227,8 +227,32 @@
     observer.observe(target, options);
   };
 
+  // Only this isolated document knows that it was refused credentials before
+  // filling anything. Clearing fields on a previously submitted form is not proof.
+  const watchEmptyLogin = (id, password, submit) => {
+    const since = Date.now();
+    let untouched = true;
+    const cancel = () => { untouched = false; };
+    for (const event of ["input", "change", "submit", "pointerdown", "keydown", "pagehide"]) {
+      window.addEventListener(event, cancel, { capture: true, once: true });
+    }
+    return (reservedAt, destination) => {
+      if (!untouched || since < reservedAt || document.readyState !== "complete" || !document.hidden ||
+          !id.isConnected || !password.isConnected || !submit.isConnected || id.value || password.value ||
+          id.disabled || password.disabled || id.readOnly || password.readOnly || submit.disabled ||
+          document.getElementById("USER_ID") !== id || document.getElementById("USER_PASSWORD") !== password ||
+          document.querySelector('input[name="cmdForm.Submit"]') !== submit || findOtpInput(true) ||
+          globalThis.KoanPlusResponsePolicy.pageFailure(document.documentElement.outerHTML, location.href)?.kind !== "authentication") return false;
+      cancel();
+      location.replace(destination);
+      return true;
+    };
+  };
+
   const fillLogin = async (id, password, submit, cle) => {
+    const restart = !cle && !id.value && !password.value && watchEmptyLogin(id, password, submit);
     const response = await readLogin();
+    if (restart && response?.kind === "submission") globalThis.__koanPlusRestartEmptyLogin = restart;
     if (!response?.ok || !response.credentials || !credentialsMatch(id, password, response.credentials)) return;
     if (!id.value) setValue(id, response.credentials.id);
     if (!password.value) setValue(password, response.credentials.password);

@@ -1236,6 +1236,12 @@ const KOAN_PORTAL_PATTERN = /^https:\/\/koan\.osaka-u\.ac\.jp\/campusweb\/campus
 async function closeTemporaryPortal(id, { loadingFailed = false, manual = false } = {}) {
   const tab = await chrome.tabs.get(id).catch(() => null);
   if (!tab || (tab.active && !manual) || tab.pinned) return;
+  if (loadingFailed && isAuthenticationTab(tab)) {
+    if (tab.active !== false || (tab.pendingUrl && !KOAN_PORTAL_PATTERN.test(tab.pendingUrl) &&
+        !isAtOrigin(tab.pendingUrl, AUTH_ORIGIN) && !isAtOrigin(tab.pendingUrl, MFA_ORIGIN))) return;
+    if ((await requestState.pending())?.tabId !== id) await chrome.tabs.remove(id).catch(() => {});
+    return;
+  }
   // A pending navigation away from the portal always belongs to the user.
   if (tab.pendingUrl && (!loadingFailed || !KOAN_PORTAL_PATTERN.test(tab.pendingUrl))) return;
   const uncommitted = loadingFailed && (!tab.url || tab.url === "about:blank" || loginNetworkError(tab));
@@ -1598,11 +1604,40 @@ async function waitForLoginProbe(tabId, origin, probe, milliseconds, timeoutMess
   }
 }
 
+function isAuthenticationTab(tab) {
+  return [tab.url, tab.pendingUrl].some(url => url && (isAtOrigin(url, AUTH_ORIGIN) || isAtOrigin(url, MFA_ORIGIN)));
+}
+
 // A failed query is not proof that the previous tab closed.
 async function loginTabGone(tabId, continuingTabId) {
   const tabs = await chrome.tabs.query({}).catch(() => null);
-  return Array.isArray(tabs) && !tabs.some(tab => tab.id === tabId || (tab.id !== continuingTabId
-    && [tab.url, tab.pendingUrl].some(url => url && (isAtOrigin(url, AUTH_ORIGIN) || isAtOrigin(url, MFA_ORIGIN)))));
+  return Array.isArray(tabs) && !tabs.some(tab => tab.id === tabId || (tab.id !== continuingTabId && isAuthenticationTab(tab)));
+}
+
+async function restartEmptyLogin(service, owner, pending) {
+  const id = pending.tabId;
+  if (checkingCredentials || await loginTabId(owner) !== id || await readManualFlow(id)) return false;
+  const current = await readAuthRecord();
+  if (!current?.enabled || !current.mfaEnabled || current.autoSubmit === false ||
+      await authGeneration(current) !== pending.generation) return false;
+  const tabs = await chrome.tabs.query({}).catch(() => null);
+  const tab = tabs?.find(candidate => candidate.id === id);
+  if (!usableTab(tab) || tab.active !== false || tab.pinned || tab.pendingUrl || tab.status !== "complete" ||
+      !isIdpSender(tab) || tabs.some(other => other.id !== id && isAuthenticationTab(other))) return false;
+
+  // Recheck and navigate in the same isolated-world turn. Never use tabs.update
+  // after inspecting the form: the user could have taken over in between.
+  const [execution] = await withTimeout(chrome.scripting.executeScript({
+    target: { tabId: id },
+    func: (reservedAt, destination) => globalThis.__koanPlusRestartEmptyLogin?.(reservedAt, destination) === true,
+    args: [pending.reservedAt, service === "koan" ? KOAN_PORTAL_URL : CLE_HOME_URL],
+  }), 3000).catch(() => []);
+  if (execution?.result !== true) return false;
+  if (owner !== service) {
+    await rememberLoginTab(owner, null);
+    await rememberLoginTab(service, id);
+  }
+  return true;
 }
 
 async function reconcileStaleSubmissionWithPeer(record, service, checkedSession) {
@@ -1610,22 +1645,32 @@ async function reconcileStaleSubmissionWithPeer(record, service, checkedSession)
   const pending = await requestState.pending();
   if (!pending || pending.field === "rejected" || pending.generation !== await authGeneration(record)) return;
   const peerService = service === "koan" ? "cle" : "koan";
-  if (!await canConfirmFromService(pending.tabId, peerService)) return;
+  const canConfirm = await canConfirmFromService(pending.tabId, peerService);
+  let owner = null;
+  if (!canConfirm) {
+    if (!checkedSession || !record.mfaEnabled || record.autoSubmit === false ||
+        !responsePolicy.oldEnoughToRestart(pending)) return;
+    if (await loginTabId(service) === pending.tabId) owner = service;
+    else if (await loginTabId(peerService) === pending.tabId) owner = peerService;
+    if (!owner) return;
+  }
   // The peer's initial probe can be running before its login task exists.
   // A successful probe confirms the reservation. A restart requires two explicit sign-outs.
   const peer = await (peerService === "cle" ? checkCleSession() : probeKoanLogin()).catch(() => null);
-  if (!checkedSession || !peer || (peerService === "cle" ? peer.loggedIn !== false : peer.ok)) return;
-  if (await loginTabGone(pending.tabId)) await requestState.recoverClosed(pending);
+  if (!checkedSession || !peer || (peerService === "cle" ? peer.loggedIn !== false : peer.ok !== false)) return;
+  if (owner) {
+    if (await requestState.recoverAbandoned(pending, () => restartEmptyLogin(service, owner, pending))) {
+      return { tab: { id: pending.tabId }, manual: false, automatic: true };
+    }
+  } else if (await loginTabGone(pending.tabId)) await requestState.recoverAbandoned(pending);
 }
 
-async function prepareServiceLogin(peer, service, checkedSession = true) {
-  // A failed peer may still leave a reservation. Always check it after waiting.
-  if (peer) await peer.catch(() => {});
+async function prepareServiceLogin(service, checkedSession = true) {
   const record = await readAuthRecord();
   if (record?.enabled && record.payload) await requireAuthenticationInfoPermission();
-  await reconcileStaleSubmissionWithPeer(record, service, checkedSession && !peer);
-  await checkAuthenticationOutcome(record);
-  return record;
+  const restarted = await reconcileStaleSubmissionWithPeer(record, service, checkedSession);
+  if (!restarted) await checkAuthenticationOutcome(record);
+  return { record, restarted };
 }
 
 // A late redirect and a dashboard request can share the same probe. Only one
@@ -1704,16 +1749,17 @@ async function ensureKoanLogin(sender, requireTab = false) {
     let tab;
     try {
       const peer = cleLoginTask;
-      const record = await prepareServiceLogin(peer, "koan");
       if (peer) {
+        await peer.catch(() => {});
         const probe = await probeKoanLogin();
-        if (probe.ok && !(await requestState.pending())) {
+        if (probe.ok) {
+          await checkAuthenticationOutcome(await readAuthRecord());
           const readyTab = await finishKoanLogin(sender, requireTab);
           return { ok: true, loginStarted: false, portalHtml: probe.text, portalUrl: probe.url, tabId: readyTab?.id };
         }
-        await checkAuthenticationOutcome(record);
       }
-      const opened = await openLoginTab(KOAN_PORTAL_URL, record, sender);
+      const { record, restarted } = await prepareServiceLogin("koan");
+      const opened = restarted ?? await openLoginTab(KOAN_PORTAL_URL, record, sender);
       const manual = opened.manual;
       tab = opened.tab;
       const ready = await waitForLoginProbe(tab.id, KOAN_ORIGIN, async () => {
@@ -1830,7 +1876,14 @@ async function cleApiReadyOnce(tabId) {
       args: [CLE_PROBE_URL, CLE_ORIGIN],
     }), 7000);
     if (!await validateCleProbe(execution?.result)) return false;
-    if (submission) await confirmAuthentication(await readAuthRecord(), submission.tabId, "cle", submission.token);
+    const latest = await requestState.pending();
+    if (submission || latest) {
+      const record = await readAuthRecord();
+      if (submission) await confirmAuthentication(record, submission.tabId, "cle", submission.token);
+      if (latest && latest.token !== submission?.token) {
+        await confirmAuthentication(record, latest.tabId, "cle", latest.token, true);
+      }
+    }
     return true;
   } catch (error) {
     throw error?.kind ? error : responsePolicy.failure("network");
@@ -1918,18 +1971,24 @@ async function ensureCleLogin(sender, force = false) {
     let tab;
     try {
       const peer = koanLoginTask;
-      const record = await prepareServiceLogin(peer, "cle", checkedSession);
+      if (peer) await peer.catch(() => {});
       if (peer && !force) {
         const session = await checkCleSession();
+        checkedSession = session.loggedIn === false;
         if (session.loggedIn) {
+          await checkAuthenticationOutcome(await readAuthRecord());
           if (session.tabId) await rememberLoginTab("cle", null);
           return { ok: true, loginStarted: false, ...(session.tabId ? { tabId: session.tabId } : {}) };
         }
       }
-      const existing = await findCleTab(idleCleTab);
-      const opened = await openLoginTab(CLE_HOME_URL, record, sender, false, existing);
+      const { record, restarted } = await prepareServiceLogin("cle", checkedSession);
+      const opened = restarted ?? await openLoginTab(CLE_HOME_URL, record, sender, false, await findCleTab(idleCleTab));
       tab = opened.tab;
-      await waitForLoginProbe(tab.id, CLE_ORIGIN, () => cleApiReady(tab.id), 45_000, opened.manual
+      await waitForLoginProbe(tab.id, CLE_ORIGIN, async () => {
+        if (!await cleApiReady(tab.id)) return false;
+        if (!opened.manual && (await requestState.pending())?.tabId === tab.id) return false;
+        return true;
+      }, 45_000, opened.manual
         ? "CLEの認証が完了していません。開いた認証画面でログインしてください。"
         : "CLEの自動再認証が完了しませんでした。CLEタブを確認してください。", opened.automatic);
       await rememberLoginTab("cle", null);
@@ -2545,7 +2604,7 @@ async function handleAuthResponse(message, sender) {
   }
 
   const record = ["auth-mfa-reconnect", "auth-mfa-totp", "auth-totp-check", "auth-totp-unused", "auth-report-failure",
-    "auth-mfa-pending-save", "auth-credentials", "auth-submit-idp", "auth-submit-cle"].includes(message.type)
+    "auth-mfa-pending-save", "auth-auto-login-state", "auth-credentials", "auth-submit-idp", "auth-submit-cle"].includes(message.type)
     ? await readAuthRecord() : null;
   if (message.type === "auth-mfa-reconnect") return reconnectAfterMfa(record, sender);
 
@@ -2895,7 +2954,8 @@ async function handleAuthResponse(message, sender) {
     await requireAuthenticationInfoPermission();
     await requestState.check("koan");
     await requestState.check("cle");
-    const settings = await readAuthSettings();
+    if (record?.enabled) await checkAuthenticationOutcome(record);
+    const settings = authSettings(record, await authSummary(record));
     return {
       ok: true,
       enabled: Boolean(settings.enabled && settings.configured),
