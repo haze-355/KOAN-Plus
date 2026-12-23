@@ -23,11 +23,12 @@ Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean duri
 | Home (ホーム) | Select a day of the week on the left to see classes and changes. The right displays assignments for all courses, CLE communications, KOAN bulletins, and surveys. |
 | Courses (授業) | Select a class in the timetable to see its room, instructor, changes, and assignments, communications, or materials in the right column. The timetable stays visible. |
 | Assignments (課題) | Search by course or assignment title. The same filters in course details let you find undated, submitted, and past assignments. |
+| Messages (連絡) | CLE communications plus KOAN course and personal notices. Browse by course, search, or show only unread items. Older messages stay here. |
 | Bulletins (掲示) | Search by keyword or category and filter by university importance, attention candidates, unread state, or benefits and rewards. |
 | Grades (成績) | Earned credits, cumulative GPA, a term GPA chart, course grades, and academic history. Select a course category on the left to see its credit details on the right. |
 | Settings (設定) | Optional auto-login and two-factor authentication assistance. Select Data management (データ管理) to export or delete cached academic data. |
 
-Home shows upcoming pending assignments, including drafts, in deadline order. Filter communications by unread items, course updates, or personal notices. Both lists open with the filter you selected on Home. University and department bulletins appear under Notices. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
+Home shows upcoming pending assignments, including drafts, in deadline order. Filter communications by unread items, course updates, or personal notices. Both lists open with the filter you selected on Home. Messages past their posting period, or older than 30 days when no end date is given, leave Home but remain under Messages. University and department bulletins appear under Notices. The course detail panel shows related communications. CLE materials can be downloaded individually or in a batch from the Materials (資料) tab. Light and dark themes are available.
 
 **Important (重要) means the university marked the bulletin as important.** Attention (要確認) and Benefits/rewards (特典・謝礼) are discovery aids. They do not establish personal relevance or eligibility; check the original bulletin for conditions.
 
