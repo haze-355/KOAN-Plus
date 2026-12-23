@@ -2308,7 +2308,19 @@ async function submitIdp(auth, mode) {
     }
     if (mode === "available") return { available: typeof globalThis.LoginSubmit === "function" || button instanceof HTMLInputElement };
     if (!user.value || !pass.value) return stopped;
-  } else if (mode !== "saved") return stopped;
+  } else if (mode === "saved") {
+    // Never send saved credentials when the page posts them somewhere unexpected.
+    const form = document.forms?.namedItem?.("cmdForm") || button?.form;
+    if (form instanceof HTMLFormElement) {
+      try {
+        if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+            new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== auth ||
+            (button?.hasAttribute("formaction") && new URL(button.formAction).origin !== auth)) return stopped;
+      } catch {
+        return stopped;
+      }
+    }
+  } else return stopped;
 
   if (typeof globalThis.LoginSubmit === "function") {
     const before = globalThis._submitCtrl;
@@ -2994,6 +3006,18 @@ async function handleAuthResponse(message, sender) {
         if (location.origin !== origin) return { started: false, method: "wrong-origin" };
         const submit = document.getElementById("entry-login") || document.querySelector('button[name="login"], input[name="login"]');
         if (!(submit instanceof HTMLElement)) return { started: false, method: "no-target" };
+        const form = submit.form;
+        if (form instanceof HTMLFormElement) {
+          try {
+            if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+                new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== origin ||
+                (submit.hasAttribute("formaction") && new URL(submit.formAction).origin !== origin)) {
+              return { started: false, method: "wrong-destination" };
+            }
+          } catch {
+            return { started: false, method: "wrong-destination" };
+          }
+        }
         submit.click();
         return { started: true, method: "button-click" };
       } : submitIdp,

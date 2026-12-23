@@ -1,7 +1,7 @@
 import { useBatchedPreview } from "./preview-batch";
 import { fingerprint } from "./cle-crawl";
 import { courseSlots, courseTeacherRoom, indexChanges, matchesScheduleChange, normalizeCourseTitle, periodNumber, sameSubject, weekdayForChange } from "./course-display";
-import { withoutInlineHandlers } from "./parser-html";
+import { announcementHtml } from "./announcement-html";
 import { DialogPresence, useResultReveal, useSelectionIndicator } from "./motion";
 import { noticeRowMinHeight as listRowMinHeight, useNoticeWindow } from "./useNoticeWindow";
 import { maxPreviewRows, periodTimes, previewCounts } from "./home-layout";
@@ -2072,7 +2072,7 @@ const AnnouncementModal = memo(function AnnouncementModal({
   useEffect(() => {
     let active = true;
     void import("dompurify").then(({ default: purifier }) => {
-      if (active) setSanitization({ body, html: purifier.sanitize(withoutInlineHandlers(body)) });
+      if (active) setSanitization({ body, html: announcementHtml(purifier, body) });
     }).catch(() => {
       if (active) setSanitization({ body, html: null });
     });

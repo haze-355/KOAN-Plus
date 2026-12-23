@@ -750,6 +750,39 @@ test("long CLE announcements scroll by keyboard with the close action in view", 
   await expect(trigger).toBeFocused();
 });
 
+test("opening a CLE announcement contacts no third party and keeps its content readable", async ({ page }) => {
+  const requests: string[] = [];
+  await page.route(url => url.hostname.endsWith(".example") || url.hostname === "www.cle.osaka-u.ac.jp", route => {
+    requests.push(new URL(route.request().url()).hostname);
+    return route.fulfill({ status: 204 });
+  });
+  const value = courseOverviewFixture();
+  Object.assign(value.cle, { announcements: [{
+    id: "media", courseId: "cle-0", courseName: "基礎神経科学", title: "画像つきの連絡", created: new Date().toISOString(),
+    body: `<style>@import "https://css.example/a.css"; p { background: url(https://css.example/b) }</style>
+      <p style="color: red; background: url(https://bg.example/a)">強調した本文</p>
+      <table background="https://bg.example/t"><tr><td>表</td></tr></table>
+      <img src="https://img.example/a.png" srcset="https://img.example/b.png 2x" alt="外部の図">
+      <a href="https://link.example/"><img src="https://img.example/c.png" alt="図つきリンク"></a>
+      <picture><source srcset="https://img.example/d.png"><img src="//img.example/e.png" alt="別の図"></picture>
+      <video src="https://video.example/a.mp4" poster="https://video.example/p.png"></video>
+      <svg><image href="https://svg.example/a.png"/></svg>
+      <img src="/fixture.png" alt="CLEの図">`,
+  }] });
+  await seed(page, value);
+  await page.goto("/");
+  await page.locator(".home-content").getByRole("button", { name: "画像つきの連絡" }).click();
+  const body = page.getByRole("dialog").getByRole("region");
+  await expect(body.getByText("強調した本文")).toHaveCSS("color", "rgb(255, 0, 0)");
+  await expect(body.getByRole("link", { name: "外部の図" })).toHaveAttribute("href", "https://img.example/a.png");
+  await expect(body.getByRole("link", { name: "図つきリンク" })).toHaveAttribute("target", "_blank");
+  await expect(body.getByRole("link", { name: "https://video.example/a.mp4" })).toBeVisible();
+  await expect(body.locator("img")).toHaveAttribute("src", "https://www.cle.osaka-u.ac.jp/fixture.png");
+  await expect.poll(() => requests).toContain("www.cle.osaka-u.ac.jp");
+  await page.waitForLoadState("networkidle");
+  expect(requests.filter(host => host !== "www.cle.osaka-u.ac.jp")).toEqual([]);
+});
+
 test("desktop scrolling keeps both home panes and top navigation independent", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 600 });
   const value = courseOverviewFixture();

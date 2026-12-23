@@ -698,7 +698,7 @@ describe("IdP page initialization and password reservations", () => {
     const events = new EventTarget();
     const page = vm.createContext({
       location, document: { readyState: "interactive", querySelector: () => null },
-      Date, setTimeout, clearTimeout,
+      Date, setTimeout, clearTimeout, HTMLFormElement: class {},
       addEventListener: events.addEventListener.bind(events),
       removeEventListener: events.removeEventListener.bind(events),
       _submitCtrl: outcome !== "waiting",
@@ -720,6 +720,26 @@ describe("IdP page initialization and password reservations", () => {
     await Promise.race([ready, result]);
     return { page, events, state, result, context };
   }
+
+  it.each([
+    ["the CLE form", "https://www.cle.osaka-u.ac.jp/webapps/login/", "post", true],
+    ["another origin", "https://example.invalid/", "post", false],
+    ["GET", "https://www.cle.osaka-u.ac.jp/webapps/login/", "get", false],
+  ])("checks the destination before submitting saved CLE credentials: %s", async (_, action, method, started) => {
+    class Form { get action() { return action; } get method() { return method; } }
+    class Button { form = new Form(); click = vi.fn(); hasAttribute() { return false; } }
+    const button = new Button();
+    const url = "https://www.cle.osaka-u.ac.jp/webapps/login/";
+    const page = vm.createContext({ URL, HTMLElement: Button, HTMLFormElement: Form, location: new URL(url),
+      document: { getElementById: () => button, querySelector: () => null } });
+    const { context } = backgroundHarness({ execute: async ({ func, args }) =>
+      [{ result: vm.runInContext(`(${func})`, page)(...args) }] });
+    const state = vm.runInContext("requestState", context);
+    const result = await context.authResponse({ type: "auth-submit-cle" }, { ...sender, url, tab: { id: 17 }, frameId: 0 });
+    expect(result).toMatchObject({ ok: true, started });
+    expect(button.click).toHaveBeenCalledTimes(started ? 1 : 0);
+    expect(Boolean(await state.pending())).toBe(started);
+  });
 
   it("leaves a new manual sign-in form untouched during an unresolved submission", async () => {
     const { context, result, state } = await start("submitted");
@@ -1084,6 +1104,17 @@ describe("one-shot credential check", () => {
     expect(LoginSubmit).not.toHaveBeenCalled();
     expect(await context.submitIdp(origin, "saved")).toEqual({ started: true, method: "LoginSubmit" });
     expect(LoginSubmit).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["another origin", f => { f.form.actualAction = "https://example.invalid/"; }],
+    ["GET", f => { f.form.actualMethod = "get"; }],
+    ["a button override", f => { f.action.formAction = "https://example.invalid/"; f.action.hasAttribute = key => key === "formaction"; }],
+  ])("does not send saved credentials to an unexpected destination (%s)", async (_, mutate) => {
+    const fixture = makeForm();
+    mutate(fixture);
+    expect((await fixture.context.submitIdp(fixture.origin, "saved")).started).toBe(false);
+    expect(fixture.LoginSubmit).not.toHaveBeenCalled();
   });
 
   it("does not overwrite autofill triggered by the ID change", async () => {
