@@ -123,10 +123,10 @@ for (const [field, teacherAndRoom, period] of [
   });
 }
 
-test("top navigation keeps all six destinations clear of sync controls", async ({ page }) => {
+test("top navigation keeps all seven destinations clear of sync controls", async ({ page }) => {
   await seed(page);
   const navigation = page.getByRole("navigation", { name: "画面切替" });
-  await expect(navigation.getByRole("button")).toHaveText(["ホーム", "授業", "課題", "掲示", "成績", "設定"]);
+  await expect(navigation.getByRole("button")).toHaveText(["ホーム", "授業", "課題", "連絡", "掲示", "成績", "設定"]);
   for (const width of [1280, 1121, 1051, 811, 720]) {
     await page.setViewportSize({ width, height: 720 });
     const last = await nav(page, "設定").boundingBox();
@@ -134,6 +134,25 @@ test("top navigation keeps all six destinations clear of sync controls", async (
     expect(last!.x + last!.width).toBeLessThanOrEqual(width);
     expect(last!.y >= sync!.y + sync!.height || last!.x + last!.width <= sync!.x).toBeTruthy();
   }
+});
+
+test("English navigation fits at minimum desktop width and opens course contacts", async ({ page }) => {
+  await page.setViewportSize({ width: 811, height: 800 });
+  await page.addInitScript(() => localStorage.setItem("koan-plus-display-language", "en"));
+  await seed(page);
+  const buttons = page.locator(".app-nav button");
+  await expect(buttons).toHaveCount(7);
+  await expect(buttons.nth(3)).toHaveText("Messages");
+  const last = (await buttons.last().boundingBox())!;
+  expect(last.x + last.width).toBeLessThanOrEqual((await page.locator(".topbar-actions").boundingBox())!.x);
+  await buttons.nth(3).press("Enter");
+  const course = page.locator(".task-sidebar").getByRole("button", { name: /^データサイエンス入門/ });
+  await course.click();
+  await expect(course.locator("b")).toHaveText("3");
+  await expect(page.locator(".communication-item")).toHaveCount(3);
+  await page.getByRole("button", { name: /^Unread/ }).click();
+  await expect(course.locator("b")).toHaveText("1");
+  await expect(page.locator(".communication-item")).toHaveText([/Unread messages/]);
 });
 
 async function expectFullWidthCourseTabs(page: Page) {
@@ -161,7 +180,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
         await page.screenshot({ animations: "disabled", path: testInfo.outputPath(`${name}-${viewport.width}.png`) });
       }
     };
-    await expect(page.getByRole("navigation", { name: "画面切替" }).getByRole("button")).toHaveCount(6);
+    await expect(page.getByRole("navigation", { name: "画面切替" }).getByRole("button")).toHaveCount(7);
     await expect(page.getByRole("button", { name: "10月5日月曜日" })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByLabel("日別時間割")).toContainText("教室変更");
     await shot("01-home");
@@ -170,7 +189,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
     const allCommunications = page.getByRole("region", { name: "連絡一覧", exact: true });
     await expect(allCommunications.getByRole("link", { name: /未読メッセージ/ })).toHaveCount(4);
     await shot("19-home-communications");
-    await allCommunications.getByRole("button", { name: "閉じる" }).click();
+    await page.goBack();
     const tuesday = page.getByRole("button", { name: "10月6日火曜日" });
     await tuesday.click();
     const classRow = page.getByRole("button", { name: /情報科学概論/ });
@@ -458,7 +477,7 @@ test("filter pills slide while rows transfer their fill and underlined tabs stay
     expect(fills[0]).toBe(clear);
   };
   await page.getByRole("button", { name: /連絡一覧/ }).click();
-  await check(".contact-filters button", "pill");
+  await check(".task-detail .task-filters button", "pill");
   await nav(page, "授業").click();
   await page.locator(".weekly-course-button").first().click();
   await check(".pane-tabs button", "underline");
@@ -536,8 +555,8 @@ test("reveal only the changed results, never replay a search or stack animations
   const count = (selector: string) => page.locator(selector).evaluate(el =>
     el.getAnimations().filter(animation => animation.id === "result-reveal").length);
   await page.getByRole("button", { name: /連絡一覧/ }).click();
-  await page.locator(".contact-filters button").nth(1).click();
-  expect(await count("#contact-results")).toBe(1);
+  await page.locator(".task-detail .task-filters button").nth(1).click();
+  expect(await count("#contact-detail .task-list-scroll")).toBe(1);
   await nav(page, "課題").click();
   const search = page.getByRole("textbox", { name: /課題名・科目名/ });
   await search.fill("可視化");
@@ -1570,7 +1589,7 @@ test("browser history returns to the same home position and branches after going
   const position = await home.evaluate(el => el.scrollTop);
   expect(position).toBeGreaterThan(0);
   await communications.click();
-  await expect(page.locator(".home-communications-all")).toBeVisible();
+  await expect(page.locator("#contact-detail")).toBeVisible();
   await page.goBack();
   await expect(home).toHaveJSProperty("scrollTop", position);
   await nav(page, "掲示").click();
@@ -1610,12 +1629,13 @@ test("home contact chips filter in place and preserve selection in the full list
   await expect(filters.getByRole("button", { name: /^すべて/, pressed: true })).toBeVisible();
   await personal.click();
   await expect(home.getByText("合成の個別通知")).toBeVisible();
+  await expect(home.getByRole("button", { name: "連絡一覧 ›", exact: true })).toBeVisible();
   await expect(home.locator(".communication-item")).toHaveCount(Number(await personal.locator("b").innerText()));
   await expect(page.locator(".next-actions")).toBeVisible();
   await home.getByRole("button", { name: /連絡一覧/ }).click();
-  await expect(personal).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator(".home-communications-all")).toContainText("合成の個別通知");
-  await page.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(page.locator(".task-sidebar").getByRole("button", { name: /^個別連絡/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#contact-detail")).toContainText("合成の個別通知");
+  await page.goBack();
   await expect(personal).toHaveAttribute("aria-pressed", "true");
   await filters.getByRole("button", { name: /^授業連絡/ }).press("Enter");
   await expect(home).not.toContainText("合成の個別通知");
@@ -1629,7 +1649,7 @@ test("unmatched course notices stay visible in course communications", async ({ 
   Object.assign(value.data.koan.notices[0], { genre: "授業", title: "休講のお知らせ", course: "合成未登録演習" });
   await seed(page, value);
   await page.getByRole("button", { name: /連絡一覧/ }).click();
-  const filters = page.getByRole("group", { name: "連絡の種類" });
+  const filters = page.locator(".task-sidebar");
   await filters.getByRole("button", { name: /^授業連絡/ }).click();
   const list = page.getByRole("region", { name: "連絡一覧", exact: true });
   const row = list.getByRole("button", { name: /休講のお知らせ/ });
@@ -1650,7 +1670,7 @@ test("browser history restores daily schedules and communication filters without
   await expect(tuesday).toHaveAttribute("aria-pressed", "true");
   const open = page.getByRole("button", { name: /連絡一覧/ });
   await open.click();
-  const filters = page.getByRole("group", { name: "連絡の種類" });
+  const filters = page.locator(".task-sidebar");
   const personal = filters.getByRole("button", { name: /^個別連絡/ });
   const course = filters.getByRole("button", { name: /^授業連絡/ });
   await personal.click();
@@ -1662,8 +1682,11 @@ test("browser history restores daily schedules and communication filters without
   await expect(filters.getByRole("button", { name: /^すべて/ })).toHaveAttribute("aria-pressed", "true");
   await page.goForward();
   await expect(personal).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "閉じる", exact: true }).click();
-  await expect(open).toBeFocused();
+  await page.goBack();
+  await expect(filters.getByRole("button", { name: /^すべて/ })).toHaveAttribute("aria-pressed", "true");
+  await page.goBack();
+  await expect(open).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "ホーム" })).toBeFocused();
   await expect(tuesday).toHaveAttribute("aria-pressed", "true");
   await page.goBack();
   await expect(monday).toHaveAttribute("aria-pressed", "true");
@@ -1904,8 +1927,8 @@ test("empty lists stay centered below their controls", async ({ page }) => {
   await expect(page.locator(".next-actions .home-task-empty")).toHaveText("課題はありません");
   await centered('[aria-labelledby="home-communications-title"]', ".pane-heading");
   await page.getByRole("button", { name: /連絡一覧/ }).click();
-  await centered(".home-content", ".contact-filters");
-  await expect(page.locator('.contact-filters button[data-empty="true"]')).toHaveCount(4);
+  await centered(".task-detail", ".task-filters");
+  await expect(page.locator('.task-detail .task-filters button[data-empty="true"]')).toHaveCount(2);
   await nav(page, "授業").click();
   await page.getByRole("button", { name: "データサイエンス入門" }).click();
   const emptyLayout = () => page.locator(".course-scroll-panel:visible .empty-state").evaluate(state => {
@@ -2162,4 +2185,37 @@ test("weekly changes lead to the affected course and the latest semester spans c
   await page.locator(".latest-semester").click();
   await expect(page.locator("#grade-group-detail")).not.toContainText("2025");
   await expect(page.locator("#grade-group-detail")).toContainText("2026");
+});
+
+test("home counts include older contacts and carry course and unread filters into history", async ({ page }) => {
+  const value = fixture();
+  const { koan, cle } = value.data;
+  const base = koan.notices[0];
+  koan.notices = ["授業", "個別連絡"].map((genre, i) => ({
+    ...base, genre, period: "2025/01/01", unread: true, title: "合成連絡" + i, href: base.href + i,
+  }));
+  Object.assign(cle, { messages: [], announcements: [] });
+  await seed(page, value);
+  const home = page.getByRole("region", { name: "連絡", exact: true });
+  await expect(home.getByRole("button", { name: /0 \/ 2\s+連絡一覧/ })).toBeVisible();
+  await expect(home).toContainText("最近の連絡はありません");
+  await home.getByRole("button", { name: /^授業連絡\s*1/ }).click();
+  await home.getByRole("button", { name: /0 \/ 1\s+連絡一覧/ }).press("Enter");
+  await expect(nav(page, "連絡")).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".communication-item")).toHaveText([/合成連絡0/]);
+  await page.goBack();
+  await home.getByRole("button", { name: "期間を過ぎた未読 1件" }).click();
+  await expect(page.getByRole("button", { name: /^未読/, pressed: true })).toBeVisible();
+  await expect(page.locator(".communication-item")).toHaveText([/合成連絡0/]);
+  const search = page.getByRole("textbox", { name: "連絡を検索" });
+  await search.fill("合成連絡1");
+  await expect(page.locator(".communication-item")).toHaveCount(0);
+  await page.getByRole("button", { name: /^個別連絡/ }).click();
+  await expect(page.locator(".communication-item")).toHaveText([/合成連絡1/]);
+  await page.goBack();
+  await expect(search).toHaveValue("合成連絡1");
+  await expect(page.locator(".communication-item")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "条件に一致する連絡はありません" })).toBeVisible();
+  await page.getByRole("button", { name: "絞り込みを解除" }).click();
+  await expect(page.locator(".communication-item")).toHaveCount(2);
 });

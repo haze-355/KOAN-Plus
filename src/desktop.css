@@ -507,8 +507,7 @@
 
 .empty-state:last-child,
 [role="status"]:last-child:has(> .empty-state) { flex: 1 0 auto; }
-.home-content:has(> section > .empty-state, > section > .collection-feedback:last-child),
-.home-content:has(#contact-results > :is(.empty-state, .collection-feedback):last-child) {
+.home-content:has(> section > .empty-state, > section > .collection-feedback:last-child) {
   display: flex;
   flex-direction: column;
 }
@@ -518,13 +517,6 @@
 }
 .home-content > section > .loading-placeholder.subtle { min-height: 126px; }
 .home-content > section:has(> .empty-state, > .collection-feedback:last-child) { flex: 1 0 auto; }
-
-.home-communications-all:has(#contact-results > :is(.empty-state, .collection-feedback):last-child),
-#contact-results:has(> :is(.empty-state, .collection-feedback):last-child) {
-  display: flex;
-  flex-direction: column;
-  flex: 1 0 auto;
-}
 
 /* Center against the same panel as tasks and messages, keeping room for the toolbar. */
 .course-scroll-panel > .course-materials:has(> .empty-state:last-child) {
@@ -903,7 +895,7 @@
 .home-pane-heading:has(.home-filters) > button { margin-inline-start: auto; }
 .task-status-tabs.home-filters { padding: 0; border: 0; }
 .home-filters button { white-space: nowrap; }
-.task-status-tabs.contact-filters, .course-scroll-panel .task-filters { padding-top: 12px; }
+.course-scroll-panel .task-filters { padding-top: 12px; }
 .course-scroll-panel .task-filters {
   position: sticky;
   top: 0;
@@ -1177,6 +1169,10 @@
 .gpa-term-line { stroke: var(--brand-strong); stroke-width: 2; }
 .gpa-point circle { fill: var(--brand-strong); }
 .gpa-point .gpa-value { fill: var(--text-strong); }
+
+@media (min-width: 1121px) and (max-width: 1240px) {
+  .app-nav button { padding-inline: 8px; }
+}
 
 @media (max-width: 1120px) {
   .app-nav svg { display: none; }

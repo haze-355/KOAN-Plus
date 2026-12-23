@@ -36,10 +36,38 @@ export function isPersonalContact(item: CommunicationItem) {
   return item.kind === "notice" && noticeCategory(item.notice.genre) === "personal";
 }
 
+const day = 86400000;
+const jst = 9 * 3600000;
+
+function midnight(year: number, month: number, date: number) {
+  const utc = new Date(Date.UTC(year, month - 1, date));
+  return utc.getUTCFullYear() === year && utc.getUTCMonth() === month - 1 && utc.getUTCDate() === date
+    ? utc.getTime() - jst : 0;
+}
+
 export function noticeTimestamp(notice: Notice) {
   const match = notice.period.match(NOTICE_DATE);
-  if (!match) return 0;
-  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+  return match ? midnight(+match[1], +match[2], +match[3]) : 0;
+}
+
+function expired(item: CommunicationItem, now: number) {
+  if (item.kind === "message") return false;
+  if (item.kind === "notice") {
+    const [start, end, ...extra] = item.notice.period.trim().split(/[～~〜]/).map(part => part.trim());
+    if (extra.length) return false;
+    const from = start.match(NOTICE_DATE);
+    if (end) {
+      const until = end.match(/^(?:(\d{4})[\/年.-])?(\d{1,2})[\/月.-](\d{1,2})日?$/);
+      if (!until || (!until[1] && (!from || !item.timestamp))) return false;
+      const rollover = from && (+until[2] < +from[2] || (+until[2] === +from[2] && +until[3] < +from[3]));
+      const year = until[1] ? +until[1] : Number(from?.[1]) + Number(rollover);
+      const last = midnight(year, +until[2], +until[3]);
+      return !!last && last >= item.timestamp && now >= last + day;
+    }
+    if (!from || start.replace(NOTICE_DATE, "").replace("日", "").trim()) return false;
+  }
+  // Compare JST calendar days, including day 30.
+  return !!item.timestamp && Math.floor((now + jst) / day) - Math.floor((item.timestamp + jst) / day) > 30;
 }
 
 function noticeItem(notice: Notice): CommunicationItem {
@@ -87,10 +115,25 @@ export function homeCommunicationFeed(
   });
   const chronological = [...contacts, ...announcements.map(announcementItem)]
     .sort((left, right) => right.timestamp - left.timestamp || right.unreadCount - left.unreadCount);
-  const unread = unreadMessageItems(messages);
+  const unique = new Map<string, CommunicationItem>();
+  for (const item of [...unreadMessageItems(messages), ...chronological]) {
+    if (!unique.has(item.key)) unique.set(item.key, item);
+  }
+  return [...unique.values()];
+}
+
+export function communicationPreview(items: CommunicationItem[], now: number) {
+  let expiredUnread = 0;
+  const recent = items.filter(item => {
+    if (!expired(item, now)) return true;
+    if (item.unreadCount) expiredUnread++;
+    return false;
+  });
+  const unread = recent.filter(item => item.kind === "message");
+  const chronological = recent.filter(item => item.kind !== "message");
   const personal = chronological.find(item => item.unreadCount && isPersonalContact(item));
   const change = chronological.find(isClassChange);
-  const important = chronological.find((item) => item.kind === "notice" && isUniversityImportant(item.notice));
+  const important = chronological.find((item) => item.kind === "notice" && item.unreadCount && isUniversityImportant(item.notice));
   // Reserve a place for each available kind before adding the remaining unread messages.
   const leading = unread.length ? [
     unread[0],
@@ -98,16 +141,16 @@ export function homeCommunicationFeed(
     chronological.find((item) => item.kind === "announcement"),
   ] : [personal, change, important];
   const byKey = new Map<string, CommunicationItem>();
-  for (const item of [...leading, change, ...unread, ...chronological]) {
+  for (const item of [...leading, change, important, ...chronological, ...unread]) {
     if (item && !byKey.has(item.key)) byKey.set(item.key, item);
   }
-  const items = [...byKey.values()];
-  const preview = items.slice(0, 3);
+  const ordered = [...byKey.values()];
+  const preview = ordered.slice(0, 3);
   if (!unread.length && preview.length === 3) {
     const onlyNotices = preview.every((item) => item.kind === "notice");
     const onlyCle = preview.every((item) => item.kind !== "notice");
-    const other = (onlyNotices || onlyCle) && items.find((item) => (item.kind === "notice") === onlyCle);
+    const other = (onlyNotices || onlyCle) && ordered.find((item) => (item.kind === "notice") === onlyCle);
     if (other) preview[2] = other;
   }
-  return { items, preview };
+  return { expiredUnread, rows: [...preview, ...ordered.filter(item => !preview.includes(item))] };
 }

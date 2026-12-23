@@ -107,7 +107,7 @@ import { changeTimestamp, isUniversityImportant, upcomingChanges } from "./dashb
 import { needsMessageRecoveryUpgrade } from "./cle";
 import { cleCacheIssue, cleCollectionIssue } from "./cle-status";
 import { noticeBenefit } from "./notice-benefits";
-import { communicationItems, courseNoticeTargets, homeCommunicationFeed, isPersonalContact, noticeCategory, type CommunicationItem } from "./communications";
+import { communicationItems, courseNoticeTargets, communicationPreview, homeCommunicationFeed, isPersonalContact, noticeCategory, type CommunicationItem } from "./communications";
 import {
   taskFilters, prepareTaskList, filterTaskList, isOldDeadline, TASK_ARCHIVE_AGE_MS, taskFilter, taskGroup, taskKey, isNewUndated, updateFirstSeen, homeTasks, type HomeTaskScope, summarize, isNewGrade, selectTasks, taskDeadline, taskStatus,
   type FirstSeen, type TaskStatusFilter,
@@ -369,12 +369,13 @@ function materialLabels(material: CleMaterial) {
   };
 }
 
-type AppView = "dashboard" | "courses" | "tasks" | "reference" | "grades" | "settings";
+type AppView = "dashboard" | "courses" | "tasks" | "contacts" | "reference" | "grades" | "settings";
 
 const appViews = {
   dashboard: "ホーム",
   courses: "授業",
   tasks: "課題",
+  contacts: "連絡",
   reference: "掲示",
   grades: "成績",
   settings: "設定",
@@ -473,7 +474,7 @@ export type NavigationState = {
   choice?: { today: string; date: string };
   taskScope: HomeTaskScope;
   contactScope: keyof typeof contactScopes;
-  showCommunications: boolean;
+  contacts: typeof defaultContacts;
   gradeTab: typeof gradeTabs[number]["id"];
   selectedGroup: string;
   dataOpen: boolean;
@@ -535,7 +536,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const navigation = useNavigation<NavigationState>({
     view: initialView, selectedCourseCode: "", tasks: defaultTaskOptions,
     reference: { query: "", genre: "", scope: "all" },
-    taskScope: "pending", contactScope: "all", showCommunications: false, gradeTab: "categories", selectedGroup: "", dataOpen: false,
+    taskScope: "pending", contactScope: "all", contacts: defaultContacts, gradeTab: "categories", selectedGroup: "", dataOpen: false,
   });
   const { state: { view, selectedCourseCode, announcement }, navigate, close, restoration } = navigation;
   const currentView = useRef(view);
@@ -592,10 +593,9 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
   const changeView = useCallback((next: AppView) => {
     if (next === view) return;
     navigate({ view: next, selectedCourseCode: "", courseTab: undefined,
-      choice: undefined, taskScope: "pending", contactScope: "all", showCommunications: false,
+      choice: undefined, taskScope: "pending", contactScope: "all",
       gradeTab: "categories", selectedGroup: "", dataOpen: false });
   }, [navigate, view]);
-  const showNotices = useCallback(() => changeView("reference"), [changeView]);
   const showTasks = useCallback((status: HomeTaskScope) => {
     navigate({ view: "tasks", selectedCourseCode: "", courseTab: undefined, tasks: { ...defaultTaskOptions, status } });
   }, [navigate]);
@@ -1677,7 +1677,7 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     ...cleData.messages.map(item => item.courseName),
     ...(cleData.announcements ?? []).map(item => item.courseName),
   ]), [data.courses, data.schedule, data.changes, data.surveys, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements]);
-  const showCourseContext = view === "dashboard" || view === "courses" || view === "tasks";
+  const showCourseContext = view === "dashboard" || view === "courses" || view === "tasks" || view === "contacts";
   const getCourses = useMemo(() => lazyValue(() => buildCourseSummaries(data, cleData)),
     [data.courses, data.changes, data.notices, cleData.courses, cleData.tasks, cleData.messages, cleData.announcements]);
   const courses = showCourseContext ? getCourses() : [];
@@ -1685,13 +1685,13 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
     const courses = getCourses();
     const ids = registeredCleIds(cleData.courses, courses.map(course => course.koan));
     const related = new Set(courses.flatMap(course => course.notices));
-    const feed = homeCommunicationFeed(
+    const items = homeCommunicationFeed(
       data.notices,
       (cleData.announcements ?? []).filter(item => ids.has(item.courseId)),
       cleData.messages.filter(item => ids.has(item.courseId)),
       related,
     );
-    return { ...feed, personalCount: feed.items.filter(isPersonalContact).length };
+    return { items, personalCount: items.filter(isPersonalContact).length };
   }), [getCourses, data.notices, cleData.courses, cleData.announcements, cleData.messages]);
   const selectedCourse = courses.find((course) => course.code === selectedCourseCode);
   const selectedCleId = selectedCourse?.cleCourse?.courseId;
@@ -1957,7 +1957,6 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
             detail={detail}
             selectedCode={selectedCourse?.code}
             onRetry={update}
-            onShowNotices={showNotices}
             onShowTasks={showTasks}
             seen={seen}
             data={data}
@@ -1978,6 +1977,10 @@ function App({ initialView = "dashboard", unverifiedStart = false }: { initialVi
         ) : view === "tasks" ? (
           <TasksPage dashboardBusy={dashboardBusy} tasks={cleData.tasks} state={tasksState} onRetry={update}
             key={restoration} seen={seen} courses={courses} onSelectCourse={selectCourse} />
+        ) : view === "contacts" ? (
+          <ContactsPage items={getHomeFeed().items} courses={courses} states={dashboardStates} noticeState={noticeState}
+            dashboardBusy={dashboardBusy} onRetry={update} snapshotNotices={data.notices}
+            onOpenNotice={markNoticeRead} onOpenAnnouncement={openAnnouncement} />
         ) : view === "reference" ? (
           <ReferenceDesk
             key={restoration}
@@ -2129,6 +2132,7 @@ const navigationIcons = {
     <rect x="3" y="3" width="18" height="18" rx="4" />
     <path className="nav-check" pathLength="1" d="m7 12 3.5 3.5L17 9" />
   </>,
+  contacts: <path d="M2 5h20v14H2z M2 5l10 8L22 5" />,
   reference: <>
     <path d="M6 16H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h3l11-5v18L7 16H6Zm1-8v8l1 5h3l-1-3.5" />
     <path className="nav-wave" d="M21 10v4" />
@@ -3026,11 +3030,11 @@ const contactScopes = { all: "すべて", unread: "未読", course: "授業連�
 const Dashboard = memo(function Dashboard({
   feed, dashboardBusy,
   cleData, data, tasksState, surveyState, scheduleState, futureScheduleState, communicationStates, noticeState, courses,
-  onRetry, onShowNotices, onShowTasks, seen, onOpenNotice, onOpenAnnouncement, onSelectCourse,
+  onRetry, onShowTasks, seen, onOpenNotice, onOpenAnnouncement, onSelectCourse,
   selectedCode, detail,
 }: {
   dashboardBusy: boolean;
-  feed: ReturnType<typeof homeCommunicationFeed> & { personalCount: number };
+  feed: { items: CommunicationItem[]; personalCount: number };
   cleData: CleData;
   data: KoanData;
   tasksState: CollectionState;
@@ -3041,7 +3045,6 @@ const Dashboard = memo(function Dashboard({
   communicationStates: CollectionState[];
   courses: CourseSummary[];
   onRetry: () => void;
-  onShowNotices: () => void;
   onShowTasks: (scope: HomeTaskScope) => void;
   seen: FirstSeen;
   onOpenNotice: (notice: Notice) => void;
@@ -3056,7 +3059,7 @@ const Dashboard = memo(function Dashboard({
   const localTime = japanTime(now);
   const today = localTime.slice(0, 10);
   const time = localTime.slice(11, 16);
-  const { state: { choice, taskScope, contactScope, showCommunications }, navigate, close } = useContext(NavigationContext)!;
+  const { state: { choice, taskScope, contactScope }, navigate } = useContext(NavigationContext)!;
   const scheduleTimestamp = Date.parse(data.scheduleUpdatedAt || data.lightUpdatedAt || "");
   const portalDate = Number.isFinite(scheduleTimestamp) ? japanTime(scheduleTimestamp).slice(0, 10) : "";
   const selectedByUser = choice?.today === today;
@@ -3124,18 +3127,11 @@ const Dashboard = memo(function Dashboard({
   const dayKnown = dayState.loaded && !beforeCurrentMonth &&
     (!onlyPortalSchedule || selectedDate === portalDate);
   const tentativeChanges = selectedDate === today ? data.changes.filter((item) => item.date === "今週") : [];
-  const communicationsTrigger = useRef<HTMLButtonElement>(null);
-  const communicationsHeading = useRef<HTMLHeadingElement>(null);
-  const wasShowingCommunications = useRef(false);
-  useLayoutEffect(() => {
-    if (showCommunications) communicationsHeading.current?.focus({ preventScroll: true });
-    else if (wasShowingCommunications.current) communicationsTrigger.current?.focus({ preventScroll: true });
-    wasShowingCommunications.current = showCommunications;
-  }, [showCommunications]);
-  const closeCommunications = () => {
-    close(state => state.showCommunications);
-  };
-  const { items, preview, personalCount } = feed;
+  const openContacts = (expired = false) => navigate({
+    view: "contacts", selectedCourseCode: "", courseTab: undefined,
+    contacts: { query: "", group: contactScope === "unread" ? "all" : contactScope, unread: expired || contactScope === "unread" },
+  });
+  const { items, personalCount } = feed;
   const ready = communicationStates.every(collectionReady);
   const counts = {
     all: items.length || (ready ? 0 : "—"),
@@ -3153,8 +3149,6 @@ const Dashboard = memo(function Dashboard({
   const showTaskResults = count > 0 || collectionReady(tasksState);
   const surveys = useMemo(() => actionableSurveys(data.surveys, now), [data.surveys, now]);
   const content = useRef<HTMLDivElement>(null);
-  const contactResults = useRef<HTMLDivElement>(null);
-  useResultReveal(contactResults, contactScope);
   const [height, setHeight] = useState(0);
   useLayoutEffect(() => {
     const pane = content.current!;
@@ -3164,20 +3158,17 @@ const Dashboard = memo(function Dashboard({
     observer.observe(pane);
     return () => observer.disconnect();
   }, []);
-  const { taskCount, contactCount } = previewCounts(height, taskRows.length, filteredItems.length);
+  const { rows, expiredUnread } = useMemo(() => communicationPreview(filteredItems, now), [filteredItems, now]);
+  const { taskCount, contactCount } = previewCounts(height, taskRows.length, rows.length);
   const previewTasks = taskRows.slice(0, taskCount);
-  // The reserved KOAN or CLE item may come from outside the first three.
-  const communicationPreview = useMemo(() => contactScope === "all" ? [
-    ...preview, ...items.slice(0, contactCount).filter(item => !preview.includes(item)),
-  ].slice(0, contactCount) : filteredItems.slice(0, contactCount), [preview, items, filteredItems, contactScope, contactCount]);
+  const preview = rows.slice(0, contactCount);
   const contactFilters = <FilterGroup selected={contactScope} label={t("連絡の種類")}
-    className={showCommunications ? "contact-filters" : "home-filters"}>
+    className="home-filters">
     {(Object.keys(contactScopes) as (keyof typeof contactScopes)[]).map(scope =>
       <button key={scope} type="button" aria-pressed={contactScope === scope}
-        aria-controls={showCommunications ? "contact-results" : "home-contact-results"} data-empty={counts[scope] === 0} onClick={() => {
+        aria-controls="home-contact-results" data-empty={counts[scope] === 0} onClick={() => {
           if (contactScope === scope) return;
-          navigate({ contactScope: scope }, showCommunications ? "push" : "replace");
-          if (showCommunications && content.current) content.current.scrollTop = 0;
+          navigate({ contactScope: scope }, "replace");
         }}>
         {t(contactScopes[scope])}<b>{counts[scope]}</b>
       </button>)}
@@ -3229,22 +3220,7 @@ const Dashboard = memo(function Dashboard({
         </div>
       </aside>
       <div className="home-content" ref={content}>
-        {detail || (showCommunications ? <section className="home-communications-all" aria-labelledby="all-communications-title">
-          <div className="pane-heading home-pane-heading">
-            <div><h2 tabIndex={-1} id="all-communications-title" ref={communicationsHeading}>{t("連絡一覧")}</h2></div>
-            <div className="pane-actions">
-              <button className="text-action" type="button" onClick={onShowNotices}>{t("掲示 ›")}</button>
-              <button className="desktop-outline-button" type="button" onClick={closeCommunications}>{t("閉じる")}</button>
-            </div>
-          </div>
-          {contactFilters}
-          <div id="contact-results" ref={contactResults}>
-            <CollectionFeedback actionBusy={dashboardBusy} states={filteredStates} onRetry={onRetry} hasContent={!!filteredItems.length} />
-            <CommunicationList items={filteredItems} snapshotNotices={data.notices}
-              onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
-            {!filteredItems.length && filteredStates.every(collectionReady) && <EmptyState icon="mail-open" title={t("連絡はありません")} variant="dashboard" />}
-          </div>
-        </section> : <>
+        {detail || (<>
           <section className="next-actions" aria-labelledby="home-tasks-title">
             <div className="pane-heading home-pane-heading">
               <div><h2 id="home-tasks-title">{t("課題")}</h2>
@@ -3272,15 +3248,19 @@ const Dashboard = memo(function Dashboard({
           <section aria-labelledby="home-communications-title">
             <div className="pane-heading home-pane-heading">
               <div><h2 id="home-communications-title">{t("連絡")}</h2>{contactFilters}</div>
-              <button className="text-action" type="button" ref={communicationsTrigger}
-                onClick={() => navigate({ showCommunications: true })}>{t("連絡一覧 ›")}</button>
+              <button className="text-action" type="button" onClick={() => openContacts()}>
+                {filteredItems.length > preview.length && `${preview.length} / ${filteredItems.length}　`}{t("連絡一覧 ›")}</button>
             </div>
             <CollectionFeedback actionBusy={dashboardBusy} states={filteredStates} onRetry={onRetry} hasContent={!!filteredItems.length} />
             <div id="home-contact-results">
-              <CommunicationList items={communicationPreview} snapshotNotices={data.notices}
+              <CommunicationList items={preview} snapshotNotices={data.notices}
                 onOpenNotice={onOpenNotice} onOpenAnnouncement={onOpenAnnouncement} />
             </div>
-            {!filteredItems.length && filteredStates.every(collectionReady) && <EmptyState icon="mail-open" title={t("連絡はありません")} variant="dashboard" />}
+            {!preview.length && (!!filteredItems.length || filteredStates.every(collectionReady)) &&
+              <EmptyState icon="mail-open" title={filteredItems.length ? t("最近の連絡はありません") : t("連絡はありません")} variant="dashboard" />}
+            {expiredUnread > 0 && <button className="text-action" type="button" onClick={() => openContacts(true)}>
+              {t("期間を過ぎた未読")} {msg.count(expiredUnread)}
+            </button>}
           </section>
           {(surveys.length > 0 || Boolean(surveyState.issue) || (!surveyState.loaded && !surveyState.loading)) && <section aria-labelledby="home-surveys-title">
             <div className="pane-heading home-pane-heading"><h2 id="home-surveys-title">{t("アンケート")}</h2></div>
@@ -3608,6 +3588,94 @@ function addDays(date: Date, days: number) {
 function dateFromKey(value: string) {
   const [year, month, day] = value.split("-").map(Number);
   return new Date(year, month - 1, day);
+}
+
+const defaultContacts = { group: "all", unread: false, query: "" };
+
+function ContactsPage({ items, courses, states, noticeState, dashboardBusy, onRetry, ...links }: {
+  items: CommunicationItem[]; courses: CourseSummary[]; states: CollectionState[]; noticeState: CollectionState;
+  dashboardBusy: boolean; onRetry: () => void; snapshotNotices: Notice[];
+  onOpenNotice: (notice: Notice) => void; onOpenAnnouncement: (ann: CleAnnouncement) => void;
+}) {
+  const { t, msg } = useLocale();
+  const courseName = useContext(CourseNames);
+  const { state: { contacts: options }, navigate } = useContext(NavigationContext)!;
+  const { group, unread } = options;
+  const [query, setQuery] = useState(options.query);
+  useLayoutEffect(() => setQuery(options.query), [options]);
+  const deferred = useDeferredValue(query);
+  const scroller = useRef<HTMLDivElement>(null);
+  useResultReveal(scroller, group, String(unread));
+  const change = (next: typeof options) => {
+    const changed = next.group !== group || next.unread !== unread;
+    if (!changed && next.query === query) return;
+    setQuery(next.query);
+    navigate({ contacts: next }, changed ? "push" : "replace", changed ? 0 : 180);
+    if (scroller.current) scroller.current.scrollTop = 0;
+  };
+  const groups = useMemo(() => {
+    const terms = searchTerms(deferred);
+    const found = items.filter(item => item.kind === "notice"
+      ? matchesSearch(terms, item, item.notice.title, item.notice.course ?? "", item.notice.department, item.notice.author)
+      : item.kind === "announcement"
+        ? matchesSearch(terms, item, item.announcement.title, item.announcement.courseName, item.announcement.body)
+        : matchesSearch(terms, item, item.message.courseName, t("未読")));
+    const make = (id: string, title: string, rows: CommunicationItem[]) =>
+      ({ id, title, rows, unreadRows: rows.filter(item => item.unreadCount) });
+    const classes = found.filter(item => !isPersonalContact(item));
+    const other = (item: CommunicationItem) => item.kind === "notice" && item.unmatchedCourse;
+    return [
+      make("all", t("すべて"), found),
+      make("personal", t("個別連絡"), found.filter(isPersonalContact)),
+      make("course", t("授業連絡"), classes),
+      ...courses.map(course => {
+        const notices = new Set(course.notices);
+        return make("course:" + course.code, courseName(course.koan.title), classes.filter(item =>
+          item.kind === "notice" ? notices.has(item.notice)
+            : (item.kind === "announcement" ? item.announcement : item.message).courseId === course.cleCourse?.courseId));
+      }),
+      ...(items.some(other) ? [make("other", t("その他の授業連絡"), classes.filter(other))] : []),
+    ];
+  }, [items, courses, deferred, courseName, t]);
+  const selected = groups.find(entry => entry.id === group) ?? groups[0];
+  const rows = unread ? selected.unreadRows : selected.rows;
+  const filtered = selected !== groups[0] || unread || Boolean(deferred.trim());
+  const relevant = group === "personal" ? [noticeState] : states;
+  const ready = relevant.every(collectionReady);
+  const option = (entry: typeof selected) => {
+    const count = (unread ? entry.unreadRows : entry.rows).length;
+    return <button key={entry.id} type="button" className="row-action task-option"
+      aria-pressed={selected === entry} aria-controls="contact-detail" data-empty={!count}
+      onClick={() => change({ query, unread, group: entry.id })}>
+      <strong>{entry.title}</strong><b>{count || (ready ? 0 : "—")}</b>
+    </button>;
+  };
+  return <section className="all-tasks" aria-label={t("連絡一覧")}>
+    <ListPanes sidebarId="contact-course-title" sidebarTitle={t("連絡の種類")} detailId="contact-detail"
+      title={selected.title} count={rows.length || ready ? msg.count(rows.length) : t("—件")}
+      actions={<SearchField label={t("連絡を検索")} query={query} onChange={value => change({ group, unread, query: value })} />}
+      sidebar={<>{option(groups[0])}<div className="task-courses">{groups.slice(1).map(option)}</div></>}>
+      <FilterGroup selected={String(unread)} label={t("状態")} className="task-filters">
+        {[false, true].map(value => {
+          const count = (value ? selected.unreadRows : selected.rows).length;
+          return <button key={String(value)} type="button" aria-pressed={value === unread} data-empty={!count}
+            aria-controls="contact-detail" onClick={() => change({ group, query, unread: value })}>
+            {t(value ? "未読" : "すべて")}<b>{count || (ready ? 0 : "—")}</b>
+          </button>;
+        })}
+      </FilterGroup>
+      <div className="task-list-scroll" ref={scroller} tabIndex={0} role="region" aria-label={t("連絡")}>
+        <CollectionFeedback actionBusy={dashboardBusy} states={relevant} onRetry={onRetry} hasContent={!!rows.length} />
+        <CommunicationList items={rows} {...links} />
+        {!rows.length && (ready || (filtered && items.length > 0)) && <EmptyState icon={filtered && items.length ? "search" : "mail-open"} headingLevel={2}
+          title={filtered && items.length ? t("条件に一致する連絡はありません") : t("連絡はありません")}
+          action={filtered && items.length > 0 && <button className="desktop-outline-button" type="button" onClick={() => {
+            change(defaultContacts);
+            scroller.current?.focus();
+          }}>{t("絞り込みを解除")}</button>} />}
+      </div>
+    </ListPanes>
+  </section>;
 }
 
 const CommunicationList = memo(function CommunicationList({ items, snapshotNotices, onOpenNotice, onOpenAnnouncement }: {

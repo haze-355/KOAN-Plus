@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
-import { communicationItems, courseNoticeTargets, homeCommunicationFeed } from "./communications";
+import { communicationPreview, communicationItems, courseNoticeTargets, homeCommunicationFeed as feed } from "./communications";
 import type { Notice } from "./koan";
+
+function homeCommunicationFeed(...args: Parameters<typeof feed>) {
+  const items = feed(...args);
+  return { items, preview: communicationPreview(items, Date.parse("2026-09-08T00:00+09:00")).rows.slice(0, 3) };
+}
 
 const notice: Notice = { title: "授業の連絡", href: "https://koan.osaka-u.ac.jp/notice?keijino=1", genre: "授業", priority: "", unread: false,
   department: "", author: "", period: "2026/09/05 ～ 2026/10/05", live: true };
@@ -44,12 +49,12 @@ it("reserves preview slots for unread messages, important notices, and course an
     [announcement, announcement, { ...announcement, id: "new", created: "2026-09-07T12:00:00+09:00" }],
     messages,
   );
-  expect(preview).toEqual(items.slice(0, 3));
+  expect(communicationPreview(items, Date.parse("2026-09-08")).expiredUnread).toBe(400);
   expect(preview[0]).toMatchObject({ kind: "message", message: firstMessage, unreadCount: 2, timestamp: 0 });
   expect(preview[1]).toMatchObject({ notice: related });
   expect(preview[2]).toMatchObject({ kind: "announcement", announcement: { id: "new" }, unreadCount: 0 });
-  expect(items.slice(3, 6).map((item) => item.key)).toEqual(["message:d", "message:e", "message:f"]);
-  expect(items[6]).toMatchObject({ notice: latest });
+  expect(items.slice(1, 4).map((item) => item.key)).toEqual(["message:d", "message:e", "message:f"]);
+  expect(items[5]).toMatchObject({ notice: latest });
   expect(items).toHaveLength(408);
   expect(new Set(items.map((item) => item.key)).size).toBe(items.length);
 });
@@ -75,7 +80,7 @@ it("uses remaining preview slots for unread subjects when other kinds are absent
     { kind: "notice", notice },
     { kind: "message", message: { courseId: "second" } },
   ]);
-  expect(items.map((item) => item.kind)).toEqual(["message", "notice", "message", "message"]);
+  expect(items.map((item) => item.kind)).toEqual(["message", "message", "message", "notice"]);
 });
 
 it("returns an empty preview and list with no notices, announcements, or unread messages", () => {
@@ -129,4 +134,36 @@ it("uses the legacy title matcher for snapshots without course columns", () => {
   const legacy = { ...notice, title: "合成演習Ａの休講" };
   expect(courseNoticeTargets(legacy, value => value === legacy.title ? [monday, friday] : []))
     .toEqual([monday, friday]);
+});
+
+it.each([
+  ["2026/09/05 ～ 2026/10/05", "2026-10-05"],
+  ["2026/12/28~1/3", "2027-01-03"],
+  ["2026/12/28 〜 2027/01/04", "2027-01-04"],
+  ["2026/09/05", "2026-10-05"],
+  ["2026/09/05 ～", "2026-10-05"],
+])("keeps %s through the last JST day", (period, date) => {
+  const items = feed([{ ...notice, period, unread: true, priority: "○" }], [], []);
+  const last = Date.parse(date + "T23:59:59.999+09:00");
+  expect(communicationPreview(items, last)).toEqual({ rows: items, expiredUnread: 0 });
+  expect(communicationPreview(items, last + 1)).toEqual({ rows: [], expiredUnread: 1 });
+});
+
+it("keeps invalid dates and counts 30 calendar days from a CLE post in Japan", () => {
+  const items = feed(["不明", "2024/02/30", "2024/01/01 ~ 不明"].map((period, i) =>
+    ({ ...notice, period, href: notice.href + i })), [
+    { ...announcement, created: "2026-09-05T15:00:00Z" }, { ...announcement, id: "unknown", created: "" },
+  ], []);
+  const next = Date.parse("2026-10-07T00:00:00+09:00");
+  expect(communicationPreview(items, next - 1).rows).toHaveLength(5);
+  const remaining = communicationPreview(items, next).rows;
+  expect(remaining).toHaveLength(4);
+  expect(remaining[2].key).toBe("cle:c:unknown");
+  expect(new Set(remaining)).toEqual(new Set(items.filter(item => item.key !== "cle:c:a")));
+});
+
+it("pins only one message and leaves read important notices in chronological order", () => {
+  const items = feed([{ ...notice, priority: "○" }, { ...notice, href: notice.href + "2", period: "2026/09/08" }],
+    [], ["a", "b"].map(courseId => ({ courseId, courseName: "合成", unreadCount: 1 })));
+  expect(communicationPreview(items, Date.parse("2026-09-09")).rows).toEqual([items[0], items[2], items[3], items[1]]);
 });

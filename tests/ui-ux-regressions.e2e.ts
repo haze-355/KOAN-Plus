@@ -714,14 +714,14 @@ test("home shows tasks and both communication sources at the same time", async (
   await expect(communications.getByText("未読メッセージ 2件")).toBeVisible();
   await expect(home.locator(".communication-source, .selected-deadline-panel")).toHaveCount(0);
   await home.getByRole("button", { name: /連絡一覧/ }).click();
-  await expect(home.getByRole("heading", { name: "連絡一覧" })).toBeFocused();
-  const body = home.getByRole("button", { name: /CLEからの授業連絡/ });
+  await expect(page.getByRole("heading", { level: 1, name: "連絡" })).toBeFocused();
+  const body = page.getByRole("button", { name: /CLEからの授業連絡/ });
   await body.click();
   await expect(page.getByRole("dialog")).toContainText("連絡の本文です。");
   await page.keyboard.press("Escape");
   await expect(body).toBeFocused();
-  await home.getByRole("button", { name: "閉じる", exact: true }).click();
-  await expect(home.getByRole("button", { name: /連絡一覧/ })).toBeFocused();
+  await page.goBack();
+  await expect(page.getByRole("heading", { level: 1, name: "ホーム" })).toBeFocused();
 });
 
 test("long CLE announcements scroll by keyboard with the close action in view", async ({ page }) => {
@@ -769,10 +769,13 @@ test("desktop scrolling keeps both home panes and top navigation independent", a
   const home = page.locator(".home-content");
   const schedule = page.locator(".daily-schedule");
   const headerY = (await header.boundingBox())!.y;
+  expect(await schedule.evaluate(element => element.scrollTop)).toBe(0);
   await home.getByRole("button", { name: /連絡一覧/ }).click();
-  await home.getByRole("button", { name: /確認用の長い掲示 24/ }).focus();
-  await expect(home.getByRole("button", { name: /確認用の長い掲示 24/ })).toBeInViewport();
-  expect(await home.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const results = page.locator(".task-list-scroll");
+  await results.getByRole("button", { name: /確認用の長い掲示 24/ }).focus();
+  await expect(results.getByRole("button", { name: /確認用の長い掲示 24/ })).toBeInViewport();
+  expect(await results.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await page.goBack();
   expect(await schedule.evaluate((element) => element.scrollTop)).toBe(0);
 
   await schedule.hover();
@@ -813,9 +816,9 @@ test("personal notices are independent of enrollment and separate from universit
   await expect(list.locator(".communication-item")).toHaveCount(4);
   await expect(list).not.toContainText(/書類の確認依頼|公開講座/);
   await expect(list.locator(".communication-item").filter({ hasText: "履修済み科目の補講" })).toContainText("その他の授業連絡");
-  await list.getByRole("button", { name: /^すべて/ }).click();
+  await list.locator(".task-option").filter({ hasText: /^すべて/ }).click();
   await expect(list.locator(".communication-item")).toHaveCount(5);
-  await list.getByRole("button", { name: "掲示 ›", exact: true }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "掲示", exact: true }).click();
   await expect(page.locator(".desktop-notice-row")).toHaveCount(1);
   await expect(page.locator(".desktop-notice-row")).toContainText("統計学の公開講座");
 });
@@ -843,7 +846,7 @@ test("home limits messages, announcements and notices to registered courses", as
   Object.assign(value.koan, { notices: [
     { ...general[0], href: "https://koan.osaka-u.ac.jp/campusweb/notice?keijino=new", title: "【重要】件名だけの新しい案内", unread: false, period: "2026/09/08" },
     ...general,
-    { ...general[0], title: "統計学の重要連絡", genre: "授業", priority: "○", href: "https://koan.osaka-u.ac.jp/notice?keijino=100" },
+    { ...general[0], title: "統計学の重要連絡", period: value.koan.notices[0].period, genre: "授業", priority: "○", href: "https://koan.osaka-u.ac.jp/notice?keijino=100" },
   ] });
   const unread = [{ courseId: "cle-0", courseName: "基礎神経科学", unreadCount: 2 },
     { courseId: "cle-1", courseName: "統計学", unreadCount: 1 },
@@ -871,9 +874,9 @@ test("home limits messages, announcements and notices to registered courses", as
   const allRows = list.locator(".communication-item");
   await expect(allRows).toHaveCount(4);
   await expect(allRows.nth(0)).toContainText("未読メッセージ 2件");
-  await expect(allRows.nth(1)).toContainText("統計学の重要連絡");
+  await expect(allRows.nth(3)).toContainText("統計学の重要連絡");
   await expect(allRows.nth(2)).toContainText("CLEからの授業連絡");
-  await expect(allRows.nth(3)).toContainText(unread[1].courseName);
+  await expect(allRows.nth(1)).toContainText(unread[1].courseName);
   await expect(allRows.nth(3)).toBeInViewport();
   await expect(list).not.toContainText(/数学|情報科学|前年度の連絡|大学からの合成お知らせ/);
   await expect(list.getByText("未読メッセージ 2件", { exact: true })).toHaveCount(1);
