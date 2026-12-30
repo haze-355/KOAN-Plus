@@ -174,10 +174,11 @@
     stroke-dasharray: 1 2;
     animation: nav-check 460ms ease-in-out;
   }
-  .app-nav button:is(:hover, :focus-visible) .nav-flap {
-    transform-origin: 12px 5px;
-    animation: nav-flap 540ms ease-in-out;
-  }
+  .nav-envelope { transform-origin: 12px 15px; }
+  .nav-letter { transform-origin: 12px 7.4px; }
+  .app-nav button:is(:hover, :focus-visible) .nav-envelope { animation: nav-envelope 700ms ease-in-out; }
+  .app-nav button:is(:hover, :focus-visible) .nav-seal { animation: nav-seal 700ms ease-in-out; }
+  .app-nav button:is(:hover, :focus-visible) .nav-letter { animation: nav-letter 700ms ease-in-out; }
   .app-nav button:is(:hover, :focus-visible) .nav-wave { animation: nav-wave 520ms ease-in-out; }
   .app-nav button:is(:hover, :focus-visible) .nav-bar { animation: nav-bar 440ms ease-in-out; }
   .app-nav button:is(:hover, :focus-visible) .nav-track { animation: nav-track 540ms ease-in-out; }
@@ -213,9 +214,21 @@
   40% { opacity: 1; }
   100% { stroke-dashoffset: 0; }
 }
-@keyframes nav-flap {
-  44% { transform: scaleY(-.55); }
-  78% { transform: scaleY(1.1); }
+@keyframes nav-envelope {
+  16% { transform: translateY(1.6px) rotate(-6deg); }
+  39% { transform: translateY(-2px) rotate(5deg); }
+  60% { transform: rotate(-2deg); }
+  82% { transform: translateY(1px); }
+}
+@keyframes nav-seal {
+  0%, 12%, 88%, 100% { opacity: 1; }
+  23%, 77% { opacity: 0; }
+}
+@keyframes nav-letter {
+  0%, 16%, 84%, 100% { transform: scaleY(0); opacity: 0; }
+  30%, 70% { opacity: 1; }
+  43% { transform: scaleY(1.1); }
+  60% { transform: scaleY(1); }
 }
 @keyframes nav-wave {
   35% { transform: translateX(1.5px) scaleY(2.2); opacity: .25; }

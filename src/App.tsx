@@ -2132,10 +2132,11 @@ const navigationIcons = {
     <rect x="3" y="3" width="18" height="18" rx="4" />
     <path className="nav-check" pathLength="1" d="m7 12 3.5 3.5L17 9" />
   </>,
-  contacts: <>
-    <path d="M2 5h20v14H2z" />
-    <path className="nav-flap" d="M2 5l10 8L22 5" />
-  </>,
+  contacts: <g className="nav-envelope">
+    <path d="M2 5v14h20V5L12 13Z" />
+    <path className="nav-seal" d="M2 5h20" />
+    <path className="nav-letter" opacity="0" d="M5 7.4V-2h14v9.4M9 2h6m-6 4h4" />
+  </g>,
   reference: <>
     <path d="M6 16H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h3l11-5v18L7 16H6Zm1-8v8l1 5h3l-1-3.5" />
     <path className="nav-wave" d="M21 10v4" />

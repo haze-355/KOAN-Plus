@@ -166,7 +166,7 @@ test("navigation animates the grade bars in sequence and respects reduced motion
   expect(await delays()).toEqual([]);
 });
 
-test("contacts animates the envelope flap on hover and keyboard focus unless motion is reduced", async ({ page }) => {
+test("contacts lifts a letter from the envelope on hover and keyboard focus unless motion is reduced", async ({ page }) => {
   await start(page);
   await page.addStyleTag({ content: ".app-nav svg * { animation-play-state: paused !important; }" });
   const nav = page.locator(".app-nav");
@@ -174,13 +174,17 @@ test("contacts animates the envelope flap on hover and keyboard focus unless mot
   const icon = contacts.locator("svg");
   const count = () => icon.evaluate(svg => svg.getAnimations({ subtree: true }).length);
   await contacts.hover();
-  expect(await count()).toBe(1);
+  expect(await count()).toBe(3);
+  await icon.evaluate(svg => svg.getAnimations({ subtree: true }).forEach(a => { a.currentTime = 300; }));
+  await expect(icon.locator(".nav-letter")).toHaveCSS("opacity", "1");
+  await expect(icon.locator(".nav-seal")).toHaveCSS("opacity", "0");
   await expect(icon).toHaveCSS("transform", "none");
   await page.mouse.move(0, 0);
   await nav.getByRole("button", { name: "課題", exact: true }).focus();
   await page.keyboard.press("Tab");
   await expect(contacts).toBeFocused();
-  expect(await count()).toBe(1);
+  expect(await count()).toBe(3);
   await page.emulateMedia({ reducedMotion: "reduce" });
   expect(await count()).toBe(0);
+  await expect(icon.locator(".nav-letter")).toHaveCSS("opacity", "0");
 });
