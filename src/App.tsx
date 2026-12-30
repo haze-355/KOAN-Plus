@@ -3067,7 +3067,10 @@ const Dashboard = memo(function Dashboard({
   const changesOn = useMemo(() => indexChanges(data.changes), [data.changes]);
   const scheduleByDate = useMemo(() => {
     const dates = new Map<string, ScheduleItem[]>();
-    for (const item of data.schedule) addToBucket(dates, item.date || portalDate, item);
+    for (const item of data.schedule) {
+      if (item.kind === "other" && /^\[(?:アンケート|survey|questionnaire)\]/i.test(item.title)) continue;
+      addToBucket(dates, item.date || portalDate, item);
+    }
     return dates;
   }, [data.schedule, portalDate]);
   const nextClass = useMemo(() => {

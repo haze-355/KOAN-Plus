@@ -1692,6 +1692,32 @@ test("browser history restores daily schedules and communication filters without
   await expect(monday).toHaveAttribute("aria-pressed", "true");
 });
 
+test("daily schedule hides survey entries but keeps other events and the survey section", async ({ page }) => {
+  const value = fixture();
+  const event = { date: "2026-10-05", kind: "other", period: "", room: "" };
+  value.data.koan.schedule = [
+    { ...event, title: "[アンケート]合成調査" },
+    { ...event, title: "アンケート説明会" },
+    { ...event, date: "2026-10-06", title: "[Survey]Demo" },
+    { ...event, date: "2026-10-07", title: "[アンケート]合成調査" },
+    { date: "2026-10-07", title: "合成演習", period: "3限", room: "演習室", kind: "course" },
+  ];
+  value.data.koan.changes = [];
+  value.data.koan.surveys = [{
+    title: "合成調査", courseName: "", slot: "", startAt: demoNow, endAt: "2026-10-10T12:00:00+09:00",
+    status: "回答受付中", responseStatus: "未回答", completed: false, kind: "course",
+  }];
+  await seed(page, value);
+  const panel = page.getByLabel("日別時間割");
+  await panel.getByRole("button", { name: /10月5日/ }).click();
+  await expect(panel).toContainText("アンケート説明会");
+  await expect(panel).toContainText("合成演習");
+  await expect(panel).not.toContainText("合成調査");
+  await expect(page.getByText("合成調査", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: /10月6日/ }).click();
+  await expect(panel).toContainText("選択した日の授業はありません");
+});
+
 test("home previews upcoming dates and shares additional rows on tall screens", async ({ page }) => {
   const value = fixture();
   const lesson = { title: "合成演習", period: "3限", room: "演習室" };
