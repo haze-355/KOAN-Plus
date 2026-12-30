@@ -30,6 +30,9 @@ export function announcementHtml(createPurifier: DOMPurify, body: string) {
     media.replaceWith(link);
   }
 
+  // DOMPurify drops the contents of forbidden media elements, including converted source links.
+  for (const media of document.querySelectorAll("video, audio")) media.replaceWith(...media.childNodes);
+
   // A separate instance keeps these hooks away from other callers.
   const purifier = createPurifier(window);
   purifier.addHook("uponSanitizeAttribute", (node, data) => {
@@ -46,6 +49,11 @@ export function announcementHtml(createPurifier: DOMPurify, body: string) {
   });
   purifier.addHook("afterSanitizeAttributes", node => {
     if (node.localName !== "a" || !node.hasAttribute("href")) return;
+    const href = node.getAttribute("href")?.trim();
+    if (href && !href.startsWith("#")) {
+      const url = webUrl(href);
+      if (url) node.setAttribute("href", url.href);
+    }
     node.setAttribute("target", "_blank");
     node.setAttribute("rel", "noopener noreferrer");
   });

@@ -766,6 +766,9 @@ test("opening a CLE announcement contacts no third party and keeps its content r
       <a href="https://link.example/"><img src="https://img.example/c.png" alt="図つきリンク"></a>
       <picture><source srcset="https://img.example/d.png"><img src="//img.example/e.png" alt="別の図"></picture>
       <video src="https://video.example/a.mp4" poster="https://video.example/p.png"></video>
+      <video><source src="https://video.example/b.mp4"></video>
+      <audio><source src="https://audio.example/c.mp3"></audio>
+      <a href="/fixture.pdf">配布資料</a>
       <svg><image href="https://svg.example/a.png"/></svg>
       <img src="/fixture.png" alt="CLEの図">`,
   }] });
@@ -777,6 +780,10 @@ test("opening a CLE announcement contacts no third party and keeps its content r
   await expect(body.getByRole("link", { name: "外部の図" })).toHaveAttribute("href", "https://img.example/a.png");
   await expect(body.getByRole("link", { name: "図つきリンク" })).toHaveAttribute("target", "_blank");
   await expect(body.getByRole("link", { name: "https://video.example/a.mp4" })).toBeVisible();
+  for (const url of ["https://video.example/b.mp4", "https://audio.example/c.mp3"]) {
+    await expect(body.getByRole("link", { name: url })).toHaveAttribute("href", url);
+  }
+  await expect(body.getByRole("link", { name: "配布資料" })).toHaveAttribute("href", "https://www.cle.osaka-u.ac.jp/fixture.pdf");
   await expect(body.locator("img")).toHaveAttribute("src", "https://www.cle.osaka-u.ac.jp/fixture.png");
   await expect.poll(() => requests).toContain("www.cle.osaka-u.ac.jp");
   await page.waitForLoadState("networkidle");

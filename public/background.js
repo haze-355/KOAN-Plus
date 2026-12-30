@@ -2267,6 +2267,7 @@ async function submitIdp(auth, mode) {
     if (globalThis._submitCtrl !== true) return { started: false, method: "submit-ctrl-not-ready" };
     if (location.origin !== auth || !location.pathname.startsWith("/idp/")) return stopped;
   }
+  let savedForm;
   const button = document.querySelector('input[name="cmdForm.Submit"]');
   if (mode === "check") {
     const form = button?.form;
@@ -2311,15 +2312,16 @@ async function submitIdp(auth, mode) {
   } else if (mode === "saved") {
     // Never send saved credentials when the page posts them somewhere unexpected.
     const form = document.forms?.namedItem?.("cmdForm") || button?.form;
-    if (form instanceof HTMLFormElement) {
-      try {
-        if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
-            new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== auth ||
-            (button?.hasAttribute("formaction") && new URL(button.formAction).origin !== auth)) return stopped;
-      } catch {
-        return stopped;
-      }
+    if (!(form instanceof HTMLFormElement) || (button?.form && button.form !== form)) return stopped;
+    try {
+      if ((button?.hasAttribute("formmethod") && button.formMethod !== "post") ||
+          Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+          new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== auth ||
+          (button?.hasAttribute("formaction") && new URL(button.formAction).origin !== auth)) return stopped;
+    } catch {
+      return stopped;
     }
+    savedForm = form;
   } else return stopped;
 
   if (typeof globalThis.LoginSubmit === "function") {
@@ -2339,13 +2341,10 @@ async function submitIdp(auth, mode) {
     return { started: true, method: "button-click" };
   }
   // Only the existing saved-credential flow permits a form fallback.
-  if (mode === "saved") {
-    const form = document.forms.namedItem("cmdForm") || document.querySelector("form");
-    if (form instanceof HTMLFormElement) {
-      if (typeof form.requestSubmit === "function") form.requestSubmit();
-      else HTMLFormElement.prototype.submit.call(form);
-      return { started: true, method: "form-submit" };
-    }
+  if (savedForm) {
+    if (typeof savedForm.requestSubmit === "function") savedForm.requestSubmit();
+    else HTMLFormElement.prototype.submit.call(savedForm);
+    return { started: true, method: "form-submit" };
   }
   return stopped;
 }
@@ -3007,16 +3006,16 @@ async function handleAuthResponse(message, sender) {
         const submit = document.getElementById("entry-login") || document.querySelector('button[name="login"], input[name="login"]');
         if (!(submit instanceof HTMLElement)) return { started: false, method: "no-target" };
         const form = submit.form;
-        if (form instanceof HTMLFormElement) {
-          try {
-            if (Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
-                new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== origin ||
-                (submit.hasAttribute("formaction") && new URL(submit.formAction).origin !== origin)) {
-              return { started: false, method: "wrong-destination" };
-            }
-          } catch {
+        if (!(form instanceof HTMLFormElement)) return { started: false, method: "no-target" };
+        try {
+          if ((submit.hasAttribute("formmethod") && submit.formMethod !== "post") ||
+              Reflect.get(HTMLFormElement.prototype, "method", form) !== "post" ||
+              new URL(Reflect.get(HTMLFormElement.prototype, "action", form)).origin !== origin ||
+              (submit.hasAttribute("formaction") && new URL(submit.formAction).origin !== origin)) {
             return { started: false, method: "wrong-destination" };
           }
+        } catch {
+          return { started: false, method: "wrong-destination" };
         }
         submit.click();
         return { started: true, method: "button-click" };

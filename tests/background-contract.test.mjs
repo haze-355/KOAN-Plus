@@ -696,9 +696,10 @@ describe("IdP page initialization and password reservations", () => {
     vi.useFakeTimers();
     const location = new URL("https://ou-idp.auth.osaka-u.ac.jp/idp/fixture");
     const events = new EventTarget();
+    class Form { get action() { return location.href; } get method() { return "post"; } }
     const page = vm.createContext({
-      location, document: { readyState: "interactive", querySelector: () => null },
-      Date, setTimeout, clearTimeout, HTMLFormElement: class {},
+      URL, location, document: { readyState: "interactive", querySelector: () => null, forms: { namedItem: () => new Form() } },
+      Date, setTimeout, clearTimeout, HTMLFormElement: Form,
       addEventListener: events.addEventListener.bind(events),
       removeEventListener: events.removeEventListener.bind(events),
       _submitCtrl: outcome !== "waiting",
@@ -725,9 +726,16 @@ describe("IdP page initialization and password reservations", () => {
     ["the CLE form", "https://www.cle.osaka-u.ac.jp/webapps/login/", "post", true],
     ["another origin", "https://example.invalid/", "post", false],
     ["GET", "https://www.cle.osaka-u.ac.jp/webapps/login/", "get", false],
-  ])("checks the destination before submitting saved CLE credentials: %s", async (_, action, method, started) => {
+    ["missing form", null, "post", false],
+    ["button GET", "https://www.cle.osaka-u.ac.jp/webapps/login/", "post", false, "get"],
+  ])("checks the destination before submitting saved CLE credentials: %s", async (_, action, method, started, override) => {
     class Form { get action() { return action; } get method() { return method; } }
-    class Button { form = new Form(); click = vi.fn(); hasAttribute() { return false; } }
+    class Button {
+      form = action ? new Form() : null;
+      click = vi.fn();
+      formMethod = override;
+      hasAttribute(name) { return name === "formmethod" && !!override; }
+    }
     const button = new Button();
     const url = "https://www.cle.osaka-u.ac.jp/webapps/login/";
     const page = vm.createContext({ URL, HTMLElement: Button, HTMLFormElement: Form, location: new URL(url),
@@ -1102,6 +1110,8 @@ describe("one-shot credential check", () => {
     expect((await context.submitIdp(origin, undefined)).started).toBe(false);
     expect((await context.submitIdp("https://example.invalid", "saved")).started).toBe(false);
     expect(LoginSubmit).not.toHaveBeenCalled();
+    expect((await context.submitIdp(origin, "saved")).started).toBe(false);
+    context.document.forms.namedItem = () => context.document.forms[0];
     expect(await context.submitIdp(origin, "saved")).toEqual({ started: true, method: "LoginSubmit" });
     expect(LoginSubmit).toHaveBeenCalledOnce();
   });
@@ -1110,6 +1120,7 @@ describe("one-shot credential check", () => {
     ["another origin", f => { f.form.actualAction = "https://example.invalid/"; }],
     ["GET", f => { f.form.actualMethod = "get"; }],
     ["a button override", f => { f.action.formAction = "https://example.invalid/"; f.action.hasAttribute = key => key === "formaction"; }],
+    ["a method override", f => { f.action.formMethod = "get"; f.action.hasAttribute = key => key === "formmethod"; }],
   ])("does not send saved credentials to an unexpected destination (%s)", async (_, mutate) => {
     const fixture = makeForm();
     mutate(fixture);

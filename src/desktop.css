@@ -174,6 +174,10 @@
     stroke-dasharray: 1 2;
     animation: nav-check 460ms ease-in-out;
   }
+  .app-nav button:is(:hover, :focus-visible) .nav-flap {
+    transform-origin: 12px 5px;
+    animation: nav-flap 540ms ease-in-out;
+  }
   .app-nav button:is(:hover, :focus-visible) .nav-wave { animation: nav-wave 520ms ease-in-out; }
   .app-nav button:is(:hover, :focus-visible) .nav-bar { animation: nav-bar 440ms ease-in-out; }
   .app-nav button:is(:hover, :focus-visible) .nav-track { animation: nav-track 540ms ease-in-out; }
@@ -208,6 +212,10 @@
   30% { stroke-dashoffset: 1.05; opacity: 0; }
   40% { opacity: 1; }
   100% { stroke-dashoffset: 0; }
+}
+@keyframes nav-flap {
+  44% { transform: scaleY(-.55); }
+  78% { transform: scaleY(1.1); }
 }
 @keyframes nav-wave {
   35% { transform: translateX(1.5px) scaleY(2.2); opacity: .25; }

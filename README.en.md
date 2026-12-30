@@ -8,7 +8,7 @@ KOAN Plus is an **unofficial browser extension for viewing KOAN and CLE informat
 
 Choose Japanese, English, Simplified Chinese, Traditional Chinese or Korean during setup or in Settings. When KOAN Plus detects bilingual text on a KOAN notice detail page, it shows the Japanese or English original to match your selection. Chinese and Korean settings show both originals. KOAN Plus does not translate notices.
 
-The source code is available under the MIT license. This README describes repository version **2.1.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
+The source code is available under the MIT license. This README describes repository version **2.2.0**, which supports Chrome and desktop Firefox 140+. The published store version may differ.
 
 Chrome **1.6.0** was the published version on December 13, 2026. See the [changelog](./CHANGELOG.md), [Firefox development guide](./docs/firefox-verification.md), and [previous release records](./docs/archive/).
 
